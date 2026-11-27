@@ -7,6 +7,7 @@ export * from './assets/world-index';
 export * from './world/directory';
 export * from './world/prepare';
 export * from './world/simtile';
+export * from './world/fields';
 export * from './sun';
 export * from './weather';
 export * from './transit';

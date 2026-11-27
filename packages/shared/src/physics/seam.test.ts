@@ -4,15 +4,18 @@ import {
   ANG_TOL, BANK_Z, compare, haveTerrainBin, inWorld, POS_TOL, realCutout, runScript, scenarios, subGrid, synthTerrain, windowRuns,
   type Deviation, type Layout, type Run, type Sample,
 } from './seam.test-util';
+import { TERRAIN_RING } from '../world/simtile';
 import { terrainCollider } from './world';
 
 /**
- * Chunk-seam spike (tiled world, stage 2; report: .superpowers/sdd/2026-11-27-stage-2/seam-spike-report.md).
+ * Chunk seams (tiled world, stage 2; the spike's report: .superpowers/sdd/2026-11-27-tiled-world-stage-2-tiles/
+ * seam-spike-report.md).
  *
- * The layout that holds: one heightfield per 200 m chunk reaching OVERLAP cells beyond its border, and every dynamic
- * body (a car's chassis) in contact with one field only, the one of the chunk its centre is in, switching HYSTERESIS m
- * past the border. Fields that only share the border row and column are enough for walking, riding and the cars'
- * ray-cast wheels, but not where a body itself touches the ground across a seam (see the third test).
+ * The layout that holds, as TerrainFields builds it: one heightfield per 200 m chunk reaching TERRAIN_RING cells
+ * beyond its border, and every dynamic body (a car's chassis) in contact with one field only, the one of the chunk its
+ * centre is in, switching FIELD_HYSTERESIS m past the border. Fields that only share the border row and column are
+ * enough for walking, riding and the cars' ray-cast wheels, but not where a body itself touches the ground across a
+ * seam (see the third test).
  *
  * How it is measured: scripted walks, rides and drives over seams, along an edge and over a corner run once in the
  * world of one heightfield (today), recording inputs and states. Then prediction-like windows (K ticks from every
@@ -23,18 +26,17 @@ import { terrainCollider } from './world';
  * controls give each case its noise floor; a layout passes a case if it stays within the tolerance or within twice
  * the floor.
  *
- * Experiments: SEAM_OVERLAP=n (with SEAM_OWNED=1, SEAM_HYST=m), SEAM_WINDOW=r or SEAM_CROP=n pick another layout;
+ * Experiments: SEAM_OVERLAP=n (plain fields, no owner), SEAM_WINDOW=r or SEAM_CROP=n pick another layout;
  * SEAM_ONLY=text filters the cases; SEAM_REPORT=1 prints every case (and the long-run deviation without windows).
  */
-const OVERLAP = 8, HYSTERESIS = 3;
-const RECOMMENDED: Layout = { kind: 'chunks', overlap: OVERLAP, owned: true, hysteresis: HYSTERESIS };
+const RECOMMENDED: Layout = { kind: 'fields' };
 const env = process.env;
 const LAYOUT: Layout = env.SEAM_CROP
   ? { kind: 'single', crop: Number(env.SEAM_CROP) }
   : env.SEAM_WINDOW
     ? { kind: 'window', r: Number(env.SEAM_WINDOW) }
     : env.SEAM_OVERLAP
-      ? { kind: 'chunks', overlap: Number(env.SEAM_OVERLAP), owned: !!env.SEAM_OWNED, hysteresis: Number(env.SEAM_HYST ?? 0) }
+      ? { kind: 'chunks', overlap: Number(env.SEAM_OVERLAP) }
       : RECOMMENDED;
 const VERBOSE = !!env.SEAM_REPORT;
 /** Prediction-like windows: K ticks (250 ms) from the reference state, one every STRIDE ticks. */
@@ -106,6 +108,23 @@ describe('chunk seams: one heightfield per chunk drives like one heightfield', (
     expect(failures(res.filter((r) => !r.name.includes('bank')))).toEqual([]);
   }, 300_000);
 
+  test('the order the fields were added in does not matter: reverse order changes a window by at most 1 cm', async () => {
+    const t = synthTerrain();
+    const worst = { pos: 0, ang: 0 };
+    for (const { name, script } of scenarios(0, 0, BANK_Z)) {
+      if (!/over the corner|bank|along the edge/.test(name) || (env.SEAM_ONLY && !name.includes(env.SEAM_ONLY))) continue;
+      const ref = await inWorld(t, { kind: 'single' }, (pw) => runScript(pw, t, script));
+      const a = await inWorld(t, RECOMMENDED, (pw) => windowRuns(pw, t, script, ref, K, STRIDE));
+      const b = await inWorld(t, { kind: 'fields', reverse: true }, (pw) => windowRuns(pw, t, script, ref, K, STRIDE));
+      const d = compare(a, b);
+      worst.pos = Math.max(worst.pos, d.pos);
+      worst.ang = Math.max(worst.ang, d.ang);
+      if (VERBOSE) process.stdout.write(`load order | ${name} | ${cm(d.pos)} | ${mrad(d.ang)}\n`);
+    }
+    expect(worst.pos).toBeLessThanOrEqual(POS_TOL);
+    expect(worst.ang).toBeLessThanOrEqual(ANG_TOL);
+  }, 300_000);
+
   test('vertical rays on and next to the seams hit as on the single field', async () => {
     const t = synthTerrain();
     for (const layout of [{ kind: 'single' }, { kind: 'chunks', overlap: 0 }, RECOMMENDED] as Layout[]) {
@@ -136,7 +155,7 @@ describe('chunk seams: one heightfield per chunk drives like one heightfield', (
     await inWorld(t, { kind: 'single' }, (pw) => {
       const body = pw.world.createRigidBody(pw.rapier.RigidBodyDesc.fixed());
       const med = (a: number[]) => a.sort((x, y) => x - y)[a.length >> 1]!;
-      for (const [what, n] of [['shared border', 201], [`${OVERLAP} m overlap`, 201 + 2 * OVERLAP], ['3×3 chunk window', 601]] as const) {
+      for (const [what, n] of [['shared border', 201], [`${TERRAIN_RING} m overlap`, 201 + 2 * TERRAIN_RING], ['3×3 chunk window', 601]] as const) {
         const add: number[] = [], step: number[] = [], remove: number[] = [];
         for (let i = 0; i < 20; i++) {
           const t0 = performance.now();

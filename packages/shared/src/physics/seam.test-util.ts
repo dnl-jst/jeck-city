@@ -1,14 +1,16 @@
 /// <reference types="node" />
 /**
- * Chunk-seam spike (tiled world, stage 2): the same terrain as one heightfield (today) and as one heightfield per
- * CHUNK_SIZE chunk, and scripted walks, rides and drives run in both, sampled every tick. Test code only: the real
- * per-chunk access layer comes later.
+ * Chunk seams (tiled world, stage 2): the same terrain as one heightfield and as one heightfield per CHUNK_SIZE
+ * chunk (TerrainFields, or the spike's other layouts), and scripted walks, rides and drives run in both, sampled every
+ * tick.
  */
 import type RAPIER from '@dimforge/rapier3d-compat';
 import { existsSync, readFileSync } from 'node:fs';
 import type { CollisionAsset } from '../assets/collision';
 import { CHUNK_SIZE } from '../assets/manifest';
 import { decodeTerrain, heightAt, type TerrainGrid } from '../assets/terrain';
+import { TerrainFields } from '../world/fields';
+import { TERRAIN_RING } from '../world/simtile';
 import { RiddenBike, type BikeInput, type BikeState } from './bike';
 import { Character, type CharacterInput, type CharacterState } from './character';
 import { Vehicle, type VehicleInput, type VehicleState } from './vehicle';
@@ -72,19 +74,18 @@ export function subGrid(t: TerrainGrid, c0: number, r0: number, cols: number, ro
  * The terrain layout under test.
  * - single: one heightfield over the whole grid (today). crop: without the last `crop` columns and rows, i.e. the same
  *   field centred elsewhere (the control: what rounding alone does, no seam).
- * - chunks: one heightfield per chunk. overlap: each reaches this many 1 m cells beyond its chunk's border (0: neighbours
- *   share exactly the border row and column). owned: a dynamic body has contacts with one field only, the one of the
- *   chunk its centre is in (a contact-pair hook; needs overlap ≥ the body's reach beyond its centre).
+ * - fields: TerrainFields with tiles cut from the grid (TERRAIN_RING cells beyond each chunk, one owning field per
+ *   dynamic body): the layout the game uses. reverse: the tiles added in reverse order.
+ * - chunks: one plain heightfield per chunk, no owner. overlap: each reaches this many 1 m cells beyond its chunk's
+ *   border (0: neighbours share exactly the border row and column).
  * - window: one heightfield over the (2r+1)² chunks around the chunk the moving body is in, rebuilt when it changes
  *   chunk (the field that moves with the active set).
  */
 export type Layout =
   | { kind: 'single'; crop?: number }
-  | { kind: 'chunks'; overlap: number; owned?: boolean; hysteresis?: number }
+  | { kind: 'fields'; reverse?: boolean }
+  | { kind: 'chunks'; overlap: number }
   | { kind: 'window'; r: number };
-
-/** One chunk's field: its collider and the chunk (ix, iz). */
-export type ChunkField = { collider: RAPIER.Collider; ix: number; iz: number };
 
 /** Chunk ix, iz's samples plus `overlap` cells beyond on every side, clamped to t (null if nothing is left). */
 function chunkGrid(t: TerrainGrid, ix0: number, iz0: number, ix1: number, iz1: number, overlap: number, size: number): TerrainGrid | null {
@@ -97,62 +98,28 @@ function chunkGrid(t: TerrainGrid, ix0: number, iz0: number, ix1: number, iz1: n
  * One fixed heightfield collider per chunk of `size` m (x0/z0 of t must be whole metres), each covering its chunk's
  * samples including the border row and column, plus `overlap` cells beyond on every side (clamped to t).
  */
-export function addChunkFields(pw: PhysicsWorld, t: TerrainGrid, overlap = 0, size = CHUNK_SIZE): ChunkField[] {
+export function addChunkFields(pw: PhysicsWorld, t: TerrainGrid, overlap = 0, size = CHUNK_SIZE): void {
   const body = pw.world.createRigidBody(pw.rapier.RigidBodyDesc.fixed());
-  const out: ChunkField[] = [];
-  const x1 = t.x0 + t.cols - 1, z1 = t.z0 + t.rows - 1;
-  for (let iz = Math.floor(t.z0 / size); iz * size < z1; iz++) {
-    for (let ix = Math.floor(t.x0 / size); ix * size < x1; ix++) {
-      const g = chunkGrid(t, ix, iz, ix, iz, overlap, size);
-      if (g) out.push({ collider: pw.world.createCollider(terrainCollider(g), body), ix, iz });
-    }
+  for (const { ix, iz } of chunksOf(t, size)) {
+    const g = chunkGrid(t, ix, iz, ix, iz, overlap, size);
+    if (g) pw.world.createCollider(terrainCollider(g), body);
   }
+}
+
+/** The chunks (ix, iz) with cells of t (x0/z0 of t whole metres). */
+function chunksOf(t: TerrainGrid, size = CHUNK_SIZE): { ix: number; iz: number }[] {
+  const out: { ix: number; iz: number }[] = [];
+  const x1 = t.x0 + t.cols - 1, z1 = t.z0 + t.rows - 1;
+  for (let iz = Math.floor(t.z0 / size); iz * size < z1; iz++) for (let ix = Math.floor(t.x0 / size); ix * size < x1; ix++) out.push({ ix, iz });
   return out;
 }
 
-/**
- * Gives every dynamic body contacts with one chunk field only: the one of the chunk its centre is in. The owners are
- * worked out before each step (inside the step, Rapier objects cannot be asked: "recursive use"), and a contact-pair
- * hook leaves every other field without impulses (SolverFlags.EMPTY). Spike only: patches pw.world.step to pass the hook.
- */
-export function ownFields(pw: PhysicsWorld, fields: readonly ChunkField[], hysteresis = 0, size = CHUNK_SIZE): void {
-  const R = pw.rapier;
-  const byChunk = new Map(fields.map((f) => [`${f.ix},${f.iz}`, f]));
-  const byHandle = new Map(fields.map((f) => [f.collider.handle, f]));
-  for (const f of fields) f.collider.setActiveHooks(R.ActiveHooks.FILTER_CONTACT_PAIRS);
-  /** Body handle → its field's collider handle (kept from step to step: the hysteresis needs the last owner). */
-  const owner = new Map<number, number>();
-  const hooks: RAPIER.PhysicsHooks = {
-    filterContactPair: (c1, c2, b1, b2) => {
-      const field = byHandle.has(c1) ? c1 : c2, body = field === c1 ? b2 : b1;
-      const o = owner.get(body);
-      return o === undefined || o === field ? R.SolverFlags.COMPUTE_IMPULSE : R.SolverFlags.EMPTY;
-    },
-    filterIntersectionPair: () => true,
-  };
-  // (rapier.js only passes the hooks on when the step also gets an event queue)
-  const events = new R.EventQueue(true);
-  const step = pw.world.step.bind(pw.world);
-  pw.world.step = (q, h) => {
-    // every dynamic body, also asleep (it may be woken inside the step, and forEachActiveRigidBody does not know a body
-    // woken before the step yet); one asleep keeps its owner. (The real layer would track the bodies that can touch the
-    // ground, cars and fallen props, instead of walking all of them.)
-    pw.world.forEachRigidBody((b) => {
-      if (!b.isDynamic() || (owner.has(b.handle) && b.isSleeping())) return;
-      const p = b.translation();
-      // the last owner stays while the centre is within `hysteresis` m of its chunk
-      const last = byHandle.get(owner.get(b.handle) ?? -1);
-      if (last) {
-        const dx = Math.max(last.ix * size - p.x, 0, p.x - (last.ix + 1) * size), dz = Math.max(last.iz * size - p.z, 0, p.z - (last.iz + 1) * size);
-        if (Math.max(dx, dz) <= hysteresis) return;
-      }
-      const f = byChunk.get(`${Math.floor(p.x / size)},${Math.floor(p.z / size)}`);
-      if (f) owner.set(b.handle, f.collider.handle);
-      else owner.delete(b.handle);
-    });
-    step(q ?? events, h ?? hooks);
-    events.clear();
-  };
+/** t cut into sim tiles' terrain, as the pipeline cuts it: each chunk's cells plus TERRAIN_RING on every side, clipped to t. */
+export function tilesOf(t: TerrainGrid): { ix: number; iz: number; terrain: TerrainGrid }[] {
+  return chunksOf(t).map(({ ix, iz }) => ({
+    ix, iz,
+    terrain: chunkGrid(t, ix, iz, ix, iz, TERRAIN_RING, CHUNK_SIZE) ?? { x0: ix * CHUNK_SIZE, z0: iz * CHUNK_SIZE, cols: 0, rows: 0, datum: t.datum, heights: new Float32Array(0) },
+  }));
 }
 
 /**
@@ -197,9 +164,12 @@ export async function terrainWorld(t: TerrainGrid, layout: Layout): Promise<Phys
   }
   const pw = await createPhysicsWorld(NO_CITY);
   if (layout.kind === 'window') windowField(pw, t, layout.r);
+  else if (layout.kind === 'chunks') addChunkFields(pw, t, layout.overlap);
   else {
-    const fields = addChunkFields(pw, t, layout.overlap);
-    if (layout.owned) ownFields(pw, fields, layout.hysteresis);
+    const fields = new TerrainFields(pw);
+    const tiles = tilesOf(t);
+    if (layout.reverse) tiles.reverse();
+    for (const tile of tiles) fields.add(tile.ix, tile.iz, tile.terrain);
   }
   pw.world.step(); // broad phase, so queries see the new fields
   return pw;
