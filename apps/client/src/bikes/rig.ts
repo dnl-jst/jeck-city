@@ -256,9 +256,12 @@ export class BikeLights {
 }
 
 /** Indices of the bikes within `radius` of (x, z), without those in `skip` (the ridden ones). */
-export function visibleBikes(poses: readonly { x: number; z: number }[], x: number, z: number, radius: number, skip: ReadonlySet<number>): number[] {
+export function visibleBikes(
+  poses: readonly { x: number; z: number }[], x: number, z: number, radius: number, skip: ReadonlySet<number>, ids?: readonly number[],
+): number[] {
   const out: number[] = [];
-  poses.forEach((p, i) => {
+  poses.forEach((p, k) => {
+    const i = ids ? ids[k]! : k;
     if (!skip.has(i) && (p.x - x) ** 2 + (p.z - z) ** 2 <= radius * radius) out.push(i);
   });
   return out;

@@ -1,7 +1,7 @@
 import { Quaternion, Vector3, type Object3D, type PerspectiveCamera, type Scene } from 'three';
 import { WATER_TIME } from './materials/street';
 import {
-  BIKE_SPECS, bikeGroundPose, CHARACTER_VARIANTS, headingOf, headingPose, KNOCKDOWN_S, staticWorldFilter, TUNING, type BikeState, type BikeType, type CarPose, type CharacterVariant, type PlayerInput,
+  BIKE_SPECS, BIKE_TYPES, bikeGroundPose, carTypeOf, CHARACTER_VARIANTS, headingOf, headingPose, KNOCKDOWN_S, staticWorldFilter, TUNING, type BikeState, type BikeType, type CarPose, type CharacterVariant, type PlayerInput,
   type PlayerSnapshot, type SimEvent, type SnapshotCar, type StationId, type WorldManifest,
   plateText, boardingPath, CAR_SEATS, CAR_SPECS, DRIVER_SEAT, fromCarPoint, standPoint, toCarPoint, VEHICLE_REST_Y, type CarPoint,
 } from '@nn/shared';
@@ -52,6 +52,8 @@ export type GameContext = {
   /** Player character models (WorldLoader.characterModels) and the stored choice's template, if it loaded. */
   characters?: CharacterModels;
   character?: Object3D | null;
+  /** The ground height under racks; null where it is not loaded (a tiled world). Default: the sim's rack heights. */
+  ground?: (x: number, z: number) => number | null;
 };
 
 
@@ -162,15 +164,23 @@ export class Game {
     this.fly = new FreeFly(camera, input);
     const heading = devCam ? devCam.yawDeg * DEG : m.spawn.heading;
     this.figure.heading = heading;
-    this.cars = new ParkedCars(scene, sim.cars, ctx.carModels);
+    // Task 9: instance capacities from the whole world's lists (a tiled sim holds only the loaded chunks' objects), and
+    // the types and colours of cars and bikes the sim does not hold (in manifest.json's tile order: see inTileOrder)
+    const tiled = sim.tiled !== null;
+    const carsOf = (t: string) => m.parked.filter((c) => carTypeOf(c.type) === t).length;
+    const bikesOf = (t: string) => m.bikes.filter((b) => BIKE_TYPES[b.type] === t).length;
+    this.cars = new ParkedCars(scene, sim.cars, ctx.carModels, tiled ? carsOf : undefined);
     this.transit = m.transit ? new TransitView(scene, m.transit, ctx.characters, sim.trains?.model) : null;
-    if (ctx.bikeModels) this.bikeView = new BikeView(scene, ctx.bikeModels.bikes, ctx.bikeModels.racks, sim.bikes, m.bikeRacks, sim.racks.ys);
+    const ground = ctx.ground, rackY = ground ? (i: number) => ground(m.bikeRacks[i]!.x, m.bikeRacks[i]!.z) : (i: number) => sim.racks.ys[i] ?? null;
+    if (ctx.bikeModels) this.bikeView = new BikeView(scene, ctx.bikeModels.bikes, ctx.bikeModels.racks, sim.bikes, m.bikeRacks, rackY, tiled ? bikesOf : undefined);
+    const carType = (i: number) => sim.cars.typeOf(i) ?? carTypeOf(m.parked[i]?.type), carColor = (i: number) => sim.cars.colorOf(i) ?? m.parked[i]?.color ?? 0xffffff;
+    const bikeType = (i: number) => sim.bikes.typeOf(i) ?? BIKE_TYPES[m.bikes[i]?.type ?? 0] ?? 'dutch', bikeColor = (i: number) => sim.bikes.colorOf(i) ?? m.bikes[i]?.color ?? 0xffffff;
     this.follow = new FollowCamera(camera, sim.pw);
     this.follow.yaw = heading;
     this.remotes = session.remote ? new RemotePlayers(scene, this.cars, {
-      me: session.me, colorOf: (i) => sim.cars.colorOf(i)!, typeOf: (i) => sim.cars.typeOf(i)!,
+      me: session.me, colorOf: carColor, typeOf: carType,
       carModels: ctx.carModels, figureModel: ctx.character ?? null, figureFor: (v) => this.figureFor(v),
-      bikeModels: ctx.bikeModels?.bikes, bikeTypeOf: (i) => sim.bikes.typeOf(i)!, bikeColorOf: (i) => sim.bikes.colorOf(i)!,
+      bikeModels: ctx.bikeModels?.bikes, bikeTypeOf: bikeType, bikeColorOf: bikeColor,
       // other riders have no physics bike here: their wheels are probed against the static city and terrain
       bikeGroundPose: (type, s) => bikeGroundPose(sim.pw, BIKE_SPECS[type].wheelbase, s, STATIC_ONLY),
       ragdolls: this.ragdolls,

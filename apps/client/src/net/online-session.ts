@@ -8,7 +8,7 @@ import { carriedTo, fallOf } from '@nn/shared';
 
 /** The trains' clock (see transitLead): taken over at once when more than LEAD_SNAP ticks off, else after LEAD_SETTLE snapshots in a row that differ. */
 const LEAD_SNAP = 6, LEAD_SETTLE = 40;
-import type { RenderOffset, Session } from '../session';
+import type { RenderOffset, Session, StepGate } from '../session';
 import type { ServerClock } from './clock';
 import type { NetState, Welcome } from './connection';
 import { bikeOps, CatchUp, poseOps, riderOps, SnapshotBuffer } from './interp';
@@ -104,6 +104,8 @@ export class OnlineSession implements Session {
   correction = 0;
   /** Reconciliations so far: replayed, skipped (the prediction at ackSeq matched the server), set hard. */
   readonly reconciles = { replayed: 0, skipped: 0, hard: 0 };
+  /** The last frame held: no steps, no inputs sent (see StepGate); corrections still apply. */
+  held = false;
   /**
    * The trains' clock: how many ticks the server is ahead of the input it has just applied. It wavers by a tick or two
    * with the network; the trains here run on a settled value of it (a train that jumped a tick forth and back with
@@ -158,10 +160,22 @@ export class OnlineSession implements Session {
   /** Lamps down in the prediction world → the step the server last reported them fallen (or they fell locally). */
   private readonly lampSeen = new Map<number, number>();
   private readonly now: () => number;
+  private readonly gate: StepGate;
+  private readonly want: (kind: 'car' | 'bike', id: number) => void;
   private readonly unsubscribe: (() => void)[];
 
-  constructor(readonly sim: WorldSim, private readonly link: NetLink, opts: { now?: () => number } = {}) {
+  /**
+   * gate: whether the prediction may step (tiles: the ground around the own figure is loaded); while it holds, the own
+   * figure freezes where the last correction put it. want: a car or bike the prediction needs but does not hold (its
+   * chunk never loaded here: the own correction into it, or one the server streams), to be adopted from its tile.
+   */
+  constructor(
+    readonly sim: WorldSim, private readonly link: NetLink,
+    opts: { now?: () => number; gate?: StepGate; want?: (kind: 'car' | 'bike', id: number) => void } = {},
+  ) {
     this.me = link.welcome.slot;
+    this.gate = opts.gate ?? (() => true);
+    this.want = opts.want ?? (() => {});
     // bikes fall over on the server; the fall arrives with their streamed or resting pose
     sim.bikes.decideFalls = false;
     this.now = opts.now ?? (() => performance.now());
@@ -278,7 +292,9 @@ export class OnlineSession implements Session {
     this.jump ||= input.jump;
     this.bell ||= input.bell === true;
     const sent: Pending[] = [];
-    this.stepper.advance(dt, () => {
+    // (held: nothing is predicted or sent; the server keeps the figure where it is, as without input)
+    this.held = !this.gate();
+    if (!this.held) this.stepper.advance(dt, () => {
       const i: PlayerInput = { ...input, use: this.use, jump: this.jump, bell: this.bell };
       this.use = this.jump = this.bell = false;
       const seq = ++this.seq;
@@ -413,6 +429,10 @@ export class OnlineSession implements Session {
     } else {
       this.sim.replay(this.me, server, this.pending.map((p) => p.input), (k) => Object.assign(this.pending[k]!, this.ownSample()), transitAck);
     }
+    // a car or bike this client never loaded: the correction waited for it (see WorldSim.missing)
+    const lack = this.sim.missing();
+    for (const c of lack.cars) this.want('car', c);
+    for (const b of lack.bikes) this.want('bike', b);
     const after = this.ownPose();
     this.onCorrection?.();
 
@@ -469,6 +489,8 @@ export class OnlineSession implements Session {
     for (const w of walkers.values()) if (w.slot !== this.me) feet.set(w.slot, w);
     const poses = new Map<number, CarPose>();
     for (const c of cars.values()) poses.set(c.id, poseOf(c));
+    // streamed from a chunk this client never loaded: no stand-in until it is adopted
+    for (const i of poses.keys()) if (!this.sim.cars.has(i)) this.want('car', i);
     this.streamedCars = new Set(poses.keys());
     const drivers = new Map<number, PlayerId>();
     const { names, variants, cars: info, mapPos, seats } = this.rosterNow;
@@ -519,6 +541,7 @@ export class OnlineSession implements Session {
     const bikePoses = new Map<number, BikePose>();
     for (const b of bikes.values()) bikePoses.set(b.id, bikePoseOf(b));
     for (const r of riders.values()) if (r.slot !== this.me) bikePoses.set(r.bikeId, bikePoseOf(r));
+    for (const i of bikePoses.keys()) if (!this.sim.bikes.has(i)) this.want('bike', i);
     // as cars: only a resting pose not seen before (one seen while ridden or streamed is from before it moved)
     this.streamedBikes = new Set(bikePoses.keys());
     this.sim.setBikeProxies(bikePoses, (i) => {

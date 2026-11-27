@@ -2,8 +2,8 @@ import {
   ACESFilmicToneMapping, Mesh, PCFShadowMap, PerspectiveCamera, PlaneGeometry, Scene, Timer, WebGLRenderer,
 } from 'three';
 import {
-  CHARACTER_VARIANTS, decodeCollision, decodeTerrain, heightAt, localToWgs84, parseManifest, parseMapData, parseTimeOverride, SECTION_STRIDE, sectionStates, sunState, surfaceY, withTransitCollision, UNKNOWN_WEATHER, weatherPreset, worldHash, WorldSim,
-  type ChatChannel, type MapData, type SunState, type TerrainGrid, type Weather, type WorldManifest,
+  CHARACTER_VARIANTS, localToWgs84, parseManifest, parseMapData, parseTimeOverride, SECTION_STRIDE, sectionStates, sunState, surfaceY, UNKNOWN_WEATHER, weatherPreset, worldHash,
+  type ChatChannel, type MapData, type SunState, type Weather, type WorldManifest,
 } from '@nn/shared';
 import { NoWebGLError } from './errors';
 import { fadeOutIntroMusic } from './intro-music';
@@ -20,6 +20,8 @@ import { WeatherBadge } from './weather/badge';
 import { RestartBanner, restartSecondsLeft } from './restart-banner';
 import { reloadWhenRestarted, RESTART_TEXT, restartPending } from './restart-reload';
 import { Props } from './props';
+import { inTileOrder } from './manifest-bridge';
+import { Adopter, browserDecoder, groundNotice, groundOf, loadTiledSim, TileStreamer, undergroundAt, type ClientTileSource } from './sim-tiles';
 import { BoundaryGlow } from './boundary-glow';
 import { loadTreeVariants } from './trees';
 import { CAMERA_FOV } from './camera';
@@ -248,10 +250,16 @@ if (debug) {
 
 let lighting: Lighting | null = null;
 let precip: Precipitation | null = null;
-/** 0..1: the player is below the ground (eased), and the terrain to tell by. */
+/** 0..1: the player is below the ground (eased), and the loaded ground to tell by (null where none is loaded). */
 let underground = 0;
-let terrainNow: TerrainGrid | null = null;
+let groundNow: ((x: number, z: number) => number | null) | null = null;
 let boundaryGlow: BoundaryGlow | null = null;
+/** Keeps the sim tiles around the players (set once the world is up); its source's failures for the notice. */
+let streamer: TileStreamer | null = null;
+let tileSource: ClientTileSource | null = null;
+let streamRevision = -1;
+/** s the own figure has been held (its ground not loaded), for the notice. */
+let heldFor = 0;
 /** Applies the current quality level to the renderer, lights, shadows, view distance, chunks, trees, cars and rain/snow (all live but MSAA). */
 function applyQuality(): void {
   const q = QUALITY[qualityLevel];
@@ -306,13 +314,21 @@ renderer.setAnimationLoop((t: number) => {
       mapOpen: game.map.open, muted: gameAudio.isMuted, flying: game.flying,
     });
     touch.tick(dt);
-    // underground (a station, the tunnel): no rain or snow, no city ambience, and lights on as at night
+    // underground (a station, the tunnel): no rain or snow, no city ambience, and lights on as at night (where the
+    // ground is not loaded the last value stays)
     {
-      const f = game.focus(), below = terrainNow && f.y < heightAt(terrainNow, f.x, f.z) - 2.5 ? 1 : 0;
-      underground += (below - underground) * Math.min(1, dt * 3);
+      const f = game.focus(), below = groundNow ? undergroundAt(f.y, groundNow(f.x, f.z)) : 0;
+      if (below !== null) underground += (below - underground) * Math.min(1, dt * 3);
       game.underground = underground;
     }
+    // the sim tiles around the players: a little each frame (one ensure at a time)
+    streamer?.update();
     game.frame(dt, Math.max(nightFactor, underground));
+    {
+      const s = game.session as { held?: boolean };
+      heldFor = s.held ? heldFor + dt : 0;
+      hud.setGroundNotice(tileSource ? groundNotice(heldFor, tileSource.failing(), performance.now()) : '');
+    }
     for (const i of game.takeFallenLamps()) {
       props.knockDown(i);
       lighting.lampOut(i);
@@ -323,7 +339,7 @@ renderer.setAnimationLoop((t: number) => {
       props.standUp(i);
       lighting.lampOn(i);
     }
-    props.syncFallen((i) => game!.session.sim.props.lampPose(i)!);
+    props.syncFallen((i) => game!.session.sim.props.lampPose(i));
     radioWheel.render({ ...game.wheelState, current: gameAudio.station });
     if (maps) {
       const flying = game.flying;
@@ -341,9 +357,15 @@ renderer.setAnimationLoop((t: number) => {
       if (open) maps.bigMap.update(game.mapInput, { x: p.x, z: p.z, yaw }, others);
     }
     world.update(camera.position);
-    if (world.revision !== propsRevision) {
+    // (lamps, trees and shelters need their chunk's ground: rebuilt when the drawn chunks or the sim's tiles change)
+    const tilesChanged = streamer !== null && streamer.revision !== streamRevision;
+    if (world.revision !== propsRevision || tilesChanged) {
       propsRevision = world.revision;
       props.rebuild(world.loadedKeys());
+    }
+    if (tilesChanged) {
+      streamRevision = streamer!.revision;
+      boundaryGlow?.refresh();
     }
     props.updateTrees(camera.position.x, camera.position.z);
     sunAge += dt;
@@ -377,26 +399,21 @@ renderer.setAnimationLoop((t: number) => {
   renderer.render(scene, camera);
 });
 
-/** manifest.json, parsed for the chunk loader and the simulation. */
+/**
+ * manifest.json (version 2), parsed for the chunk loader and, Task 9, the views' whole-world object lists (the
+ * simulation runs on the version 3 manifest and the sim tiles).
+ */
 const manifestLoad: Promise<WorldManifest> = files.fetch('manifest.json').then(async (r) => parseManifest(await r.json()));
-/** manifest + collision.bin + terrain.bin → the simulated world (built while the spawn chunks stream in). */
+/** The version 3 manifest and the sim tiles around the start → the simulated world (built while the spawn chunks stream in). */
 let physicsLoading = true;
 let worldStatus = '';
 const showStatus = (): void => hud.setStatus(physicsLoading ? `${worldStatus} · Physik …` : worldStatus);
-async function loadSim(): Promise<{ sim: WorldSim; terrain: TerrainGrid; boundary: Float32Array }> {
-  // the manifest first: it gates the spawn chunks, so it gets the bandwidth to itself
-  const manifest = await manifestLoad;
-  const [collision, terrain] = await Promise.all([
-    files.fetch('collision.bin').then(async (r) => withTransitCollision(manifest, decodeCollision(await r.arrayBuffer()),
-      async (file) => (await files.fetch(file)).arrayBuffer())),
-    files.fetch('terrain.bin').then(async (r) => decodeTerrain(await r.arrayBuffer())),
-  ]);
-  // in slices: the page (name field, loading screen) stays responsive while the city's colliders are built
-  // only the city around the player gets colliders (the whole city takes far too long and too much memory on a phone)
-  const sim = await WorldSim.create({ manifest, collision, terrain }, { sliceMs: 12, streamCity: start ? [start] : [] });
+async function loadSim(): Promise<Awaited<ReturnType<typeof loadTiledSim>>> {
+  // tiles decode in a worker; only their colliders are built here, in slices of 12 ms
+  const t = await loadTiledSim((name) => files.fetch(name), start, browserDecoder(), 12);
   physicsLoading = false; // only once the world is built
   showStatus();
-  return { sim, terrain, boundary: collision.boundary };
+  return t;
 }
 
 /** map.json → minimap and big map; a failure only means no map. */
@@ -468,8 +485,13 @@ async function connect(): Promise<Connection | null> {
 }
 
 const start = devCamParam ? { x: devCamParam.x, z: devCamParam.z } : undefined;
-Promise.all([world.init((p) => hud.setProgress(p), start, (s) => { worldStatus = s; showStatus(); }, manifestLoad), loadSim(), loadMap(), connect()]).then(async ([m, { sim, terrain, boundary }, mapData, conn]) => {
+Promise.all([world.init((p) => hud.setProgress(p), start, (s) => { worldStatus = s; showStatus(); }, manifestLoad), loadSim(), loadMap(), connect()]).then(async ([m2, { sim, manifest: m3, dir, source }, mapData, conn]) => {
   connection = conn;
+  // Task 9: the views' lists in the sim's id order
+  const m = inTileOrder(m2, dir);
+  const ground = groundOf(sim);
+  const tiles = new TileStreamer(sim);
+  const adopter = new Adopter(sim, source, dir);
   // bikes still ride without their models (unseen), so a failed model download is not fatal
   const characters = world.characterModels(m);
   const [bikeModels, character] = await Promise.all([
@@ -490,27 +512,31 @@ Promise.all([world.init((p) => hud.setProgress(p), start, (s) => { worldStatus =
   hud.setAttribution(m.attribution);
   farGround.position.y = m.farGroundY;
   farGround.visible = true;
-  terrainNow = terrain;
-  props = new Props(scene, m, terrain, await loadTreeVariants());
-  lighting = new Lighting(
-    scene, m.lamps, props.lampGlass, props.halo, world.facade.userData.nightFactor, world.facade.userData.sky,
-    (x, z) => heightAt(terrain, x, z),
-  );
+  groundNow = ground;
+  props = new Props(scene, m, ground, await loadTreeVariants());
+  lighting = new Lighting(scene, m.lamps, props.lampGlass, props.halo, world.facade.userData.nightFactor, world.facade.userData.sky, ground);
   precip = new Precipitation(scene);
-  boundaryGlow = new BoundaryGlow(scene, boundary, (x, z) => heightAt(terrain, x, z));
+  boundaryGlow = new BoundaryGlow(
+    scene, new Float32Array(m3.boundary.flatMap(([x, , z]) => [x, z])), ground, new Float32Array(m3.boundary.map(([, y]) => y)),
+  );
   // online, the local figure starts where the server most likely spawned it; the first snapshot sets it exactly
   const allowed = devAllowed(conn ? 'online' : 'offline', conn?.welcome ?? null, debug, import.meta.env.DEV);
   const devCam = allowed.cam ? devCamParam : null;
   if (allowed.weather) weatherOverride = weatherPreset(params.get('weather'), Date.now());
   let session: Session;
+  // the prediction holds while the ground around the own figure is not loaded (a far correction, a teleport, a tile
+  // that failed): the figure stands still, a notice says why
+  const me0 = conn ? conn.welcome.slot : OFFLINE_ME;
+  const gate = (): boolean => { const p = sim.player(me0).pos; return tiles.groundAt(p.x, p.z); };
+  let offlineSession: OfflineSession | null = null;
   if (conn) {
     // online, ?cam / fly / write hooks need a dev-mode server (?cam then teleports once)
     sim.addPlayer(conn.welcome.slot, devCam ? start : undefined);
     if (devCam) conn.sendTeleport(devCam.x, devCam.z);
-    session = onlineSession = new OnlineSession(sim, conn);
+    session = onlineSession = new OnlineSession(sim, conn, { gate, want: (kind, id) => void adopter.want(kind, id) });
   } else {
     sim.addPlayer(OFFLINE_ME, start);
-    session = new OfflineSession(sim, OFFLINE_ME);
+    session = offlineSession = new OfflineSession(sim, OFFLINE_ME, gate);
     // offline with ?time=HH:MM: the trains' timetable runs from that time of today (the sun does too)
     const at = parseTimeOverride(timeOverride);
     if (at) {
@@ -519,16 +545,23 @@ Promise.all([world.init((p) => hud.setProgress(p), start, (s) => { worldStatus =
     }
   }
   // dev only: T in free-fly puts the figure below the camera (online the dev-mode server does it, as for ?cam)
-  const me = session.me;
+  // the target's tiles load meanwhile (offline the figure goes there once they are in; online the server moves it and
+  // the prediction holds until they are)
   const teleport = !allowed.fly ? undefined : conn
-    ? (x: number, z: number) => conn.sendTeleport(x, z)
+    ? (x: number, z: number) => {
+      const release = tiles.focus({ x, z });
+      conn.sendTeleport(x, z);
+      void tiles.settle().catch(console.error).finally(() => setTimeout(release, 10_000));
+    }
     : (x: number, z: number) => {
-      sim.removePlayer(me);
-      sim.addPlayer(me, { x, z });
+      const release = tiles.focus({ x, z });
+      offlineSession!.moveTo({ x, z }, tiles.settle()).catch(console.error).finally(release);
     };
-  game = new Game(session, m, { scene, camera, input, hud, flyAllowed: allowed.fly, devCam, teleport, audio: gameAudio, bikeModels, carModels, characters, character });
+  game = new Game(session, m, { scene, camera, input, hud, flyAllowed: allowed.fly, devCam, teleport, audio: gameAudio, bikeModels, carModels, characters, character, ground });
+  streamer = tiles;
+  tileSource = source;
   applyQuality(); // before the first frame with the world's lights: materials compile once, for this level
-  if (devCam && allowed.fly && devCam.y - heightAt(terrain, devCam.x, devCam.z) > 20) {
+  if (devCam && allowed.fly && devCam.y - (ground(devCam.x, devCam.z) ?? devCam.y) > 20) {
     // an aerial debug link: open in free-fly at that camera instead of dropping the player onto a roof
     camera.position.set(devCam.x, devCam.y, devCam.z);
     game.fly.setHeading(devCam.yawDeg * DEG, devCam.pitchDeg * DEG);
@@ -586,7 +619,10 @@ Promise.all([world.init((p) => hud.setProgress(p), start, (s) => { worldStatus =
     }
     return out.sort((a, b) => Math.hypot(a.x - x, a.z - z) - Math.hypot(b.x - x, b.z - z)).slice(0, n);
   };
-  window.__nnSurfaceY = (x, z) => surfaceY(sim.pw, x, z, heightAt(terrain, x, z) + 100);
+  window.__nnSurfaceY = (x, z) => {
+    const g = ground(x, z);
+    return g === null ? null : surfaceY(sim.pw, x, z, g + 100);
+  };
   stopDownloadMeter();
   hud.hideLoading();
   fadeOutIntroMusic();

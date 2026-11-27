@@ -20,12 +20,14 @@ const RISE = (2 * Math.PI * 210) / LOOP_S; // rad/s, bands up the wall
 /**
  * The curtain's geometry: one vertical quad strip along the closed ring `b` (x,z pairs), from `ground(x, z) - sink`
  * up to `ground + height`, with pieces at most `step` long. uv: u = metres along the ring, v = 0 at the ground, 1 on top.
+ * Where ground is null (a tiled world: the chunk is not loaded) the foot follows the ring's own heights `ys` (one per
+ * point, linear between them; 0 without them).
  */
 export function boundaryCurtain(
-  b: Float32Array, ground: (x: number, z: number) => number, step = GLOW_STEP, height = GLOW_HEIGHT,
+  b: Float32Array, ground: (x: number, z: number) => number | null, step = GLOW_STEP, height = GLOW_HEIGHT, ys?: Float32Array,
 ): BufferGeometry {
   const n = b.length / 2;
-  const xs: number[] = [], zs: number[] = [], us: number[] = [];
+  const xs: number[] = [], zs: number[] = [], us: number[] = [], rys: number[] = [];
   let u = 0;
   for (let i = 0; i < n; i++) {
     const j = (i + 1) % n; // the ring is closed: the last point connects back to the first
@@ -33,10 +35,12 @@ export function boundaryCurtain(
     const len = Math.hypot(x1 - x0, z1 - z0);
     if (len < 1e-6) continue; // repeated closing point
     const k = Math.ceil(len / step);
+    const y0 = ys?.[i] ?? 0, y1 = ys?.[j] ?? 0;
     for (let s = 0; s < k; s++) {
       xs.push(x0 + ((x1 - x0) * s) / k);
       zs.push(z0 + ((z1 - z0) * s) / k);
       us.push(u + (len * s) / k);
+      rys.push(y0 + ((y1 - y0) * s) / k);
     }
     u += len;
   }
@@ -45,11 +49,12 @@ export function boundaryCurtain(
     xs.push(xs[0]!);
     zs.push(zs[0]!);
     us.push(u);
+    rys.push(rys[0]!);
   }
   const cols = xs.length;
   const pos = new Float32Array(cols * 2 * 3), uv = new Float32Array(cols * 2 * 2);
   for (let c = 0; c < cols; c++) {
-    const y = ground(xs[c]!, zs[c]!);
+    const y = ground(xs[c]!, zs[c]!) ?? rys[c]!;
     pos.set([xs[c]!, y - GLOW_SINK, zs[c]!, xs[c]!, y + height, zs[c]!], c * 6);
     uv.set([us[c]!, -GLOW_SINK / height, us[c]!, 1], c * 4);
   }
@@ -76,7 +81,14 @@ export class BoundaryGlow {
   readonly mesh: Mesh;
   private readonly mat: ShaderMaterial;
 
-  constructor(scene: Scene, boundary: Float32Array, ground: (x: number, z: number) => number) {
+  /**
+   * ground: see boundaryCurtain; ys: the ring's heights where it is not known. A tiled world calls refresh() when the
+   * loaded ground changed.
+   */
+  constructor(
+    scene: Scene, private readonly boundary: Float32Array, private readonly ground: (x: number, z: number) => number | null,
+    private readonly ys?: Float32Array,
+  ) {
     this.mat = new ShaderMaterial({
       uniforms: {
         time: { value: 0 },
@@ -117,10 +129,17 @@ export class BoundaryGlow {
       side: DoubleSide,
       fog: false,
     });
-    this.mesh = new Mesh(boundaryCurtain(boundary, ground), this.mat);
+    this.mesh = new Mesh(boundaryCurtain(boundary, ground, GLOW_STEP, GLOW_HEIGHT, ys), this.mat);
     this.mesh.frustumCulled = false; // one mesh around the whole city: its bounding sphere always meets the view
     this.mesh.renderOrder = 2; // after the opaque city and the other transparent surfaces it overlaps
     scene.add(this.mesh);
+  }
+
+  /** Builds the curtain again on the ground known now. */
+  refresh(): void {
+    const old = this.mesh.geometry;
+    this.mesh.geometry = boundaryCurtain(this.boundary, this.ground, GLOW_STEP, GLOW_HEIGHT, this.ys);
+    old.dispose();
   }
 
   /** dt: s; (x, z): where the player is; night 0..1: an additive glow needs more in the daylight to show. */

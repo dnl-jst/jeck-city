@@ -1,9 +1,11 @@
 import { describe, expect, test, vi } from 'vitest';
 import {
-  buildSnapshot, decodeInputs, decodeSnapshot, encodeInputs, encodeSnapshot, headingOf, Interest, NEUTRAL_INPUT,
+  buildSnapshot, ChunkDirectory, decodeInputs, decodeSnapshot, encodeInputs, encodeSnapshot, headingOf, Interest, NEUTRAL_INPUT,
   WorldSim, type BikePose, type CarPose, type InputPacket, type PlayerInput, type SimEvent, type WorldAssets,
 } from '@nn/shared';
-import { fixtureAssets } from '../../../../packages/shared/src/sim/fixture.test-util';
+import { fixtureAssets, fixtureWorld } from '../../../../packages/shared/src/sim/fixture.test-util';
+import { Adopter, ClientTileSource, decodeHere, TileStreamer } from '../sim-tiles';
+import { stripAssets, tileFiles } from '../tile-world.test-util';
 import { ServerClock } from './clock';
 import type { NetState } from './connection';
 import { OnlineSession, remoteList, type NetLink } from './online-session';
@@ -644,4 +646,83 @@ describe('remoteList', () => {
       { slot: 4, name: '', x: 50, z: 51, mode: 'drive' },
     ]);
   });
+});
+
+describe('OnlineSession on tiles (a players client of an all server)', () => {
+  /** Server: every chunk of the strip; client: active players, tiles from a source that answers only while open. */
+  async function tiled(at: { x: number; z: number }) {
+    const w = tileFiles(), dir = new ChunkDirectory(w.manifest.chunks);
+    let open = true;
+    const waiting: (() => void)[] = [];
+    const read = async (f: string) => {
+      if (!open) await new Promise<void>((r) => waiting.push(r));
+      return w.files.get(f)!.slice(0);
+    };
+    const server = await WorldSim.create(fixtureWorld(stripAssets()), { active: 'all' });
+    const client = await WorldSim.create({ manifest: w.manifest, source: new ClientTileSource(read, dir, decodeHere) }, { active: 'players', streamCity: [at] });
+    server.addPlayer(ME, at);
+    client.addPlayer(ME, at);
+    const net = new FakeNet(server, 40);
+    const streamer = new TileStreamer(client);
+    // (the adopter has a source of its own that always answers)
+    const adopter = new Adopter(client, new ClientTileSource(async (f) => w.files.get(f)!.slice(0), dir, decodeHere), dir);
+    const wanted: string[] = [];
+    const session = new OnlineSession(client, net.link, {
+      now: () => net.t,
+      gate: () => { const p = client.player(ME).pos; return streamer.groundAt(p.x, p.z); },
+      want: (kind, id) => { wanted.push(`${kind}:${id}`); void adopter.want(kind, id); },
+    });
+    const stall = () => { open = false; };
+    const release = () => { open = true; for (const r of waiting.splice(0)) r(); };
+    return { w, server, client, net, session, streamer, wanted, stall, release };
+  }
+
+  /** Frames of ~16 ms for `ms`, the streamer updated and pending promises run between them. */
+  async function frames(t: Awaited<ReturnType<typeof tiled>>, ms: number, rnd: () => number, input: () => PlayerInput = () => N) {
+    const out: { held: boolean; steps: number; x: number; y: number; mode: string }[] = [];
+    const end = t.net.t + ms;
+    while (t.net.t < end) {
+      play(t.net, t.session, 16, input, rnd);
+      t.streamer.update();
+      await new Promise((r) => setTimeout(r, 0));
+      const p = t.client.player(ME);
+      out.push({ held: t.session.held, steps: t.session.steps, x: p.pos.x, y: p.pos.y, mode: p.mode });
+    }
+    return out;
+  }
+
+  test('teleported by the server into a car 1.4 km away: the car is adopted, the prediction holds until the ground there is loaded, then drives on from there', async () => {
+    const t = await tiled({ x: 0, z: -40 });
+    const rnd = prng(21);
+    await frames(t, 500, rnd);
+    const car = t.w.ids.car(2); // at x = 1400 (chunk 7_0), never loaded by the client
+    expect(t.client.cars.has(car)).toBe(false);
+    t.stall();
+    // the dev teleport on the server, and getting into the car there
+    t.server.removePlayer(ME);
+    t.server.addPlayer(ME, leftOf(t.server.cars.pose(car)!, 2.5));
+    for (let k = 0; k < 10; k++) t.server.step(new Map());
+    t.server.step(new Map([[ME, { ...N, use: true }]]));
+    for (let k = 0; k < 400; k++) t.server.step(new Map());
+    expect(t.server.player(ME).carId).toBe(car);
+    const held = await frames(t, 1500, rnd);
+    expect(t.wanted).toContain(`car:${car}`);
+    expect(t.client.cars.has(car)).toBe(true);
+    // the correction applied once the car was there; the ground is not: no steps, the car where the server has it
+    const last = held[held.length - 1]!;
+    expect(last.held).toBe(true);
+    expect(last.mode).toBe('drive');
+    expect(held.slice(-30).every((f) => f.steps === last.steps)).toBe(true);
+    const s = t.server.player(ME).pos;
+    expect(Math.hypot(last.x - s.x, last.y - s.y)).toBeLessThan(0.5);
+    t.release();
+    const after = await frames(t, 2000, rnd, () => ({ ...N, forward: 1, yaw: -Math.PI / 2 }));
+    expect(after[after.length - 1]!.held).toBe(false);
+    expect(after[after.length - 1]!.steps).toBeGreaterThan(last.steps + 60);
+    // it drove on from x ≈ 1400: never back towards where it was before the teleport
+    expect(Math.min(...after.map((f) => f.x))).toBeGreaterThan(1300);
+    expect(after.every((f) => f.mode === 'drive' && Math.abs(f.y - s.y) < 1.5)).toBe(true);
+    const c = t.client.player(ME).pos, v = t.server.player(ME).pos;
+    expect(Math.hypot(c.x - v.x, c.z - v.z)).toBeLessThan(3);
+  }, 120_000);
 });

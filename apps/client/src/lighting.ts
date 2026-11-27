@@ -197,8 +197,8 @@ export class Lighting {
     private readonly halo: PointsMaterial,
     private readonly facadeNight: IUniform<number>,
     private readonly facadeSky: IUniform<Color>,
-    /** Ground height under a lamp (terrain). */
-    private readonly groundY: (x: number, z: number) => number = () => 0,
+    /** Ground height under a lamp; null while it is not known (a tiled world: the chunk is not loaded). */
+    private readonly groundY: (x: number, z: number) => number | null = () => 0,
   ) {
     scene.fog = this.fog;
     scene.background = null;
@@ -318,8 +318,11 @@ export class Lighting {
       const idx = nearestLamps(this.lamps, cameraPos.x, cameraPos.z, this.lampCount, this.out);
       this.pool.forEach((l, i) => {
         const lamp = idx[i] !== undefined ? this.lamps[idx[i]!] : undefined;
-        if (lamp) l.position.set(lamp[0], this.groundY(lamp[0], lamp[1]) + LAMP_LIGHT_Y - 0.25, lamp[1]);
+        const y = lamp ? this.groundY(lamp[0], lamp[1]) : null;
+        if (lamp && y !== null) l.position.set(lamp[0], y + LAMP_LIGHT_Y - 0.25, lamp[1]);
         else l.position.set(0, -100, 0);
+        // (a lamp whose ground is not loaded yet: dark for now, the pool is assigned again next frame)
+        if (lamp && y === null) this.poolAt = null;
       });
     }
     for (const l of this.pool) l.intensity = 160 * night;

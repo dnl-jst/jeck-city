@@ -30,4 +30,17 @@ describe('boundaryCurtain', () => {
     const closed = boundaryCurtain(new Float32Array([0, 0, 10, 0, 10, 10, 0, 10, 0, 0]), () => 0, 4, 4);
     expect(closed.getAttribute('position').count).toBe(pos.count);
   });
+
+  test('where the ground is not loaded the foot follows the ring\'s own heights', () => {
+    // the ring at y 0, 10, 20, 30 at its corners; ground known only for x < 5
+    const g2 = boundaryCurtain(ring, (x) => (x < 5 ? 100 : null), 5, 4, new Float32Array([0, 10, 20, 30]));
+    const p = g2.getAttribute('position');
+    const at = (x: number, z: number) => {
+      for (let c = 0; c < p.count / 2; c++) if (p.getX(2 * c) === x && p.getZ(2 * c) === z) return p.getY(2 * c + 1) - 4;
+      return NaN;
+    };
+    expect(at(0, 0)).toBeCloseTo(100); // known
+    expect(at(10, 0)).toBeCloseTo(10); // the corner's height
+    expect(at(10, 5)).toBeCloseTo(15); // half way between 10 and 20
+  });
 });

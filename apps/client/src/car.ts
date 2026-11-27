@@ -516,13 +516,19 @@ export const CAR_RENDER_RADIUS = 150;
 /** …and that set is rebuilt only after the camera moved more than this since the last rebuild (m). */
 export const CAR_REBUILD_MOVE = 20;
 
-/** Indices (ascending) of the cars within `radius` of (x, z), plus the `always` ones (physics-active, occupied). */
-export function visibleCars(poses: readonly XZ[], x: number, z: number, radius = CAR_RENDER_RADIUS, always: Iterable<number> = []): number[] {
+/**
+ * Ids (ascending) of the cars within `radius` of (x, z), plus the `always` ones (physics-active, occupied); poses[k]
+ * is the pose of car ids[k] (default: car k).
+ */
+export function visibleCars(
+  poses: readonly XZ[], x: number, z: number, radius = CAR_RENDER_RADIUS, always: Iterable<number> = [], ids?: readonly number[],
+): number[] {
   const keep = new Set(always);
   const out: number[] = [];
   const r2 = radius * radius;
-  for (let i = 0; i < poses.length; i++) {
-    const dx = poses[i]!.x - x, dz = poses[i]!.z - z;
+  for (let k = 0; k < poses.length; k++) {
+    const i = ids ? ids[k]! : k;
+    const dx = poses[k]!.x - x, dz = poses[k]!.z - z;
     if (keep.has(i) || dx * dx + dz * dz <= r2) out.push(i);
   }
   return out;
@@ -572,14 +578,18 @@ export class ParkedCars {
   private readonly platePose = new Map<CarType, Matrix4[]>();
   private readonly plateSlot: Int32Array;
 
-  constructor(scene: Scene, private readonly pool: CarPool, models?: CarModels) {
+  /**
+   * capacity: instances per car type (default: the cars of that type in the pool now, the whole world). A tiled
+   * world's pool holds only the loaded chunks: the caller passes the world's numbers (Task 9: per chunk instead).
+   */
+  constructor(scene: Scene, private readonly pool: CarPool, models?: CarModels, capacity?: (type: CarType) => number) {
     const n = pool.count;
     this.slots = new Int32Array(n).fill(-1);
     this.plateSlot = new Int32Array(n).fill(-1);
     this.level = new Uint8Array(n);
     this.drawn = new Array<CarPose | null>(n).fill(null);
     for (const [type, m] of models ?? []) {
-      const count = Math.max(1, pool.ids().filter((i) => pool.typeOf(i) === type).length);
+      const count = Math.max(1, capacity?.(type) ?? pool.ids().filter((i) => pool.typeOf(i) === type).length);
       const make = (model: Object3D, tag: string): Level => {
         const parts = modelParts(model);
         const meshes = parts.map((part, k) => {
@@ -626,7 +636,7 @@ export class ParkedCars {
   /** Cars that must have an instance slot regardless of distance: those with physics (near a player) or a driver. */
   private always(): number[] {
     const out: number[] = [];
-    for (let i = 0; i < this.pool.count; i++) if (this.pool.vehicle(i) || this.pool.driverOf(i) !== null) out.push(i);
+    for (const i of this.pool.ids()) if (this.pool.vehicle(i) || this.pool.driverOf(i) !== null) out.push(i);
     return out;
   }
 
@@ -653,8 +663,9 @@ export class ParkedCars {
 
   private rebuild(x: number, z: number, always: number[]): void {
     this.lastRebuild = { x, z };
-    // (the whole world: ids 0 … count − 1 are all here)
-    this.shown = visibleCars(Array.from({ length: this.pool.count }, (_, i) => this.pool.pose(i)!), x, z, this.radius, always);
+    // (the cars here: a tiled world holds those of the loaded chunks and the displaced ones)
+    const ids = this.pool.ids();
+    this.shown = visibleCars(ids.map((i) => this.pool.pose(i)!), x, z, this.radius, always, ids);
     this.slots.fill(-1);
     this.plateSlot.fill(-1);
     let plates = 0;
@@ -667,6 +678,7 @@ export class ParkedCars {
       // the margin keeps cars on the full model until the next rebuild, however the camera moved meanwhile
       const near = Math.hypot(s.x - x, s.z - z) < CAR_LOD_NEAR + CAR_REBUILD_MOVE;
       const l = lv[near ? 0 : 1];
+      if (l.meshes.length > 0 && l.used >= l.meshes[0]!.instanceMatrix.count) continue; // (full: the capacity was short)
       const k = l.used++;
       this.slots[i] = k;
       this.level[i] = near ? 0 : 1;

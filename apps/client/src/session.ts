@@ -50,18 +50,44 @@ export interface Session {
 export type RenderOffset = { x: number; y: number; z: number; qx: number; qy: number; qz: number; qw: number };
 const NO_OFFSET: RenderOffset = Object.freeze({ x: 0, y: 0, z: 0, qx: 0, qy: 0, qz: 0, qw: 1 });
 
+/**
+ * Whether the simulation may step this frame: false while the ground around the own figure is not loaded (a tiled
+ * world; see TileStreamer.groundAt). The session then holds (the figure freezes) instead of letting it fall.
+ */
+export type StepGate = () => boolean;
+
 /** Single player without a server: the local WorldSim is stepped directly at 60 Hz. */
 export class OfflineSession implements Session {
   steps = 0;
   onStep: (() => void) | null = null;
   onCorrection: (() => void) | null = null;
+  /** The last frame held (see StepGate). */
+  held = false;
   private readonly stepper = new FixedStepper(TUNING.world.dt, 5);
   /** use/jump/bell pressed but not yet sent in a step. */
   private use = false;
   private jump = false;
   private bell = false;
+  /** A move (dev teleport) waiting for its ground: done after the first step once `ready`. */
+  private move: { at: { x: number; z: number }; ready: boolean; done: () => void } | null = null;
 
-  constructor(readonly sim: WorldSim, readonly me: PlayerId) {}
+  constructor(readonly sim: WorldSim, readonly me: PlayerId, private readonly gate: StepGate = () => true) {}
+
+  /**
+   * Puts the own figure at (x, z) once `ground` (the chunks there loaded) has resolved and one step has run since:
+   * scene queries (the spawn ray onto a kerb or deck) see new colliders only after a step. Until then the figure plays
+   * on where it is. Resolves when it stands there; a later moveTo replaces an earlier one that has not happened yet.
+   */
+  moveTo(at: { x: number; z: number }, ground: Promise<void>): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const m = { at: { x: at.x, z: at.z }, ready: false, done: resolve };
+      this.move = m;
+      ground.then(() => { m.ready = true; }, (err: unknown) => {
+        if (this.move === m) this.move = null;
+        reject(err);
+      });
+    });
+  }
 
   get alpha(): number {
     return this.stepper.alpha;
@@ -77,11 +103,20 @@ export class OfflineSession implements Session {
     this.jump ||= input.jump;
     this.bell ||= input.bell === true;
     const ev: SimEvent[] = [];
+    this.held = !this.gate();
+    if (this.held) return ev;
     this.stepper.advance(dt, () => {
       const i: PlayerInput = { ...input, use: this.use, jump: this.jump, bell: this.bell };
       this.use = this.jump = this.bell = false;
       for (const e of this.sim.step(new Map([[this.me, i]]))) ev.push(e);
       this.steps++;
+      const m = this.move;
+      if (m?.ready) {
+        this.move = null;
+        this.sim.removePlayer(this.me);
+        this.sim.addPlayer(this.me, m.at);
+        m.done();
+      }
       this.onStep?.();
     });
     return ev;

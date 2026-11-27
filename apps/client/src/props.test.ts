@@ -1,7 +1,7 @@
 import { expect, test } from 'vitest';
 import { Matrix4 } from 'three';
 import type { TerrainGrid } from '@nn/shared';
-import { LAMP_LIGHT_Y, lampMatrix, needsTreeRebuild, signCorners, TREE_REBUILD_MOVE, TREE_RENDER_RADIUS, TREE_SHADOW_RADIUS, treeMatrix, treeSets } from './props';
+import { gridGround, LAMP_LIGHT_Y, lampMatrix, needsTreeRebuild, signCorners, TREE_REBUILD_MOVE, TREE_RENDER_RADIUS, TREE_SHADOW_RADIUS, treeMatrix, treeSets } from './props';
 
 /** 101 × 101 m grid from (0, 0) with h = 0.1·x. */
 function slope(): TerrainGrid {
@@ -14,13 +14,20 @@ function slope(): TerrainGrid {
 test('lamps and trees sit on terrain', () => {
   const t = slope();
   const m = new Matrix4();
-  const lamp = lampMatrix(t, 20, 30, m);
+  const lamp = lampMatrix(gridGround(t), 20, 30, m)!;
   expect(lamp.light.y).toBeCloseTo(2 + LAMP_LIGHT_Y, 5);
   expect(m.elements[12]).toBeCloseTo(20);
   expect(m.elements[13]).toBeCloseTo(2.0, 5);
   expect(m.elements[14]).toBeCloseTo(30);
-  treeMatrix(t, 55, 10, m);
+  treeMatrix(gridGround(t), 55, 10, m);
   expect(m.elements[13]).toBeCloseTo(5.5, 5);
+});
+
+test('a lamp or tree whose ground is not loaded is left out (null), the matrix untouched', () => {
+  const m = new Matrix4().makeTranslation(1, 2, 3);
+  expect(lampMatrix(() => null, 20, 30, m)).toBeNull();
+  expect(treeMatrix(() => null, 20, 30, m)).toBeNull();
+  expect([m.elements[12], m.elements[13], m.elements[14]]).toEqual([1, 2, 3]);
 });
 
 test('sign uses sign.y', () => {

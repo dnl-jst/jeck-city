@@ -1,0 +1,247 @@
+import {
+  ChunkDirectory, decodeSimTile, GROUND_MARGIN, parseManifestV3, TILE_MANIFEST_FILE, WorldSim, type SimTile, type TileObjects, type TileSource,
+  type WorldManifestV3,
+} from '@nn/shared';
+import { RETRY_DELAYS_MS } from './loader';
+import type { DecodeReply, DecodeRequest } from './sim-tile-decode';
+
+export { answerDecode, tileTransfers, type DecodeReply, type DecodeRequest } from './sim-tile-decode';
+
+type XZ = { x: number; z: number };
+
+/** Decodes a downloaded sim tile (`file` names it in errors): in a worker in the browser, here in tests. */
+export type DecodeTile = (buf: ArrayBuffer, file: string) => Promise<SimTile>;
+
+/** Decodes on the calling thread (tests; a browser without module workers). */
+export const decodeHere: DecodeTile = async (buf, file) => decodeSimTile(buf, file);
+
+/** What workerDecoder needs of a Worker. */
+export type WorkerLike = {
+  postMessage(m: DecodeRequest, transfer: Transferable[]): void;
+  onmessage: ((e: { data: DecodeReply }) => void) | null;
+  onerror?: ((e: unknown) => void) | null;
+};
+
+/**
+ * Decodes tiles in `worker` (the downloaded buffer is moved there, the decoded arrays moved back): the main thread does
+ * not spend the decode time, only the collider building. A worker that fails as a whole fails every open request.
+ */
+export function workerDecoder(worker: WorkerLike): DecodeTile {
+  let next = 0;
+  const open = new Map<number, { resolve: (t: SimTile) => void; reject: (e: Error) => void }>();
+  worker.onmessage = (e) => {
+    const r = e.data, p = open.get(r.id);
+    if (!p) return;
+    open.delete(r.id);
+    if ('error' in r) p.reject(new Error(r.error));
+    else p.resolve(r.tile);
+  };
+  worker.onerror = (e) => {
+    const err = new Error(`sim tile worker: ${(e as { message?: string } | null)?.message ?? String(e)}`);
+    for (const p of open.values()) p.reject(err);
+    open.clear();
+  };
+  return (buf, file) => new Promise<SimTile>((resolve, reject) => {
+    const id = next++;
+    open.set(id, { resolve, reject });
+    worker.postMessage({ id, file, buf }, [buf]);
+  });
+}
+
+/** The browser's decoder: a module worker, or this thread where workers cannot be made. */
+export function browserDecoder(): DecodeTile {
+  try {
+    return workerDecoder(new Worker(new URL('./sim-tiles.worker.ts', import.meta.url), { type: 'module' }) as unknown as WorkerLike);
+  } catch (err) {
+    console.error(err);
+    return decodeHere;
+  }
+}
+
+/** Wait (ms) before the retry after the n-th failure of a tile in a row (the loader's backoff; the last one repeats). */
+export const retryDelayMs = (failures: number): number => RETRY_DELAYS_MS[Math.min(failures, RETRY_DELAYS_MS.length) - 1]!;
+
+/**
+ * The client's sim tiles: downloaded through `read` (WorldFiles: the bucket or /world/), decoded by `decode`. A tile
+ * that failed is not asked for again before its backoff (5, 15, 45 s, then every 45 s) is over: until then load rejects
+ * at once, so the simulation's ensure calls (every frame) do not hammer the server.
+ */
+export class ClientTileSource implements TileSource {
+  private readonly failed = new Map<string, { count: number; retryAt: number }>();
+
+  constructor(
+    private readonly read: (file: string) => Promise<ArrayBuffer>, private readonly dir: ChunkDirectory, private readonly decode: DecodeTile,
+    private readonly now: () => number = () => performance.now(),
+  ) {}
+
+  async load(key: string): Promise<SimTile> {
+    const e = this.dir.entry(key);
+    if (!e) throw new Error(`sim tile ${key}: not in the chunk directory`);
+    const f = this.failed.get(key);
+    if (f && this.now() < f.retryAt) throw new Error(`sim tile ${key}: failed ${f.count}×, next try in ${Math.ceil((f.retryAt - this.now()) / 1000)} s`);
+    let t: SimTile;
+    try {
+      t = await this.decode(await this.read(e.sim.file), e.sim.file);
+      if (t.ix !== e.ix || t.iz !== e.iz) throw new Error(`${e.sim.file} holds chunk ${t.ix}_${t.iz}`);
+    } catch (err) {
+      const count = (f?.count ?? 0) + 1;
+      this.failed.set(key, { count, retryAt: this.now() + retryDelayMs(count) });
+      throw new Error(`sim tile ${key}: ${err instanceof Error ? err.message : String(err)}`, { cause: err });
+    }
+    this.failed.delete(key);
+    return t;
+  }
+
+  /** Tiles whose last download failed: how often in a row, and when (now() clock) they are tried again. */
+  failing(): ReadonlyMap<string, { count: number; retryAt: number }> {
+    return this.failed;
+  }
+}
+
+/** m: the simulation holds while the ground within this distance of the own figure is not loaded (see TileStreamer.groundAt). */
+export const HOLD_MARGIN = GROUND_MARGIN;
+/** ms per frame for building the chunks within the want distance ahead of time (see WorldSim.ensureAround). */
+export const WANT_BUDGET_MS = 4;
+
+/**
+ * Keeps the simulation's tiles around the players (active 'players'): one ensureAround at a time, started every frame,
+ * with a small budget for the want chunks; extra points (a teleport's target) stay loaded while focused. revision
+ * counts chunk adds and removals (views that follow the loaded ground rebuild on a change).
+ */
+export class TileStreamer {
+  revision = 0;
+  /** The last ensure's error (a needed tile failed), null after one that succeeded. */
+  error: unknown = null;
+  private busy = false;
+  private readonly extra = new Map<number, XZ>();
+  private nextFocus = 0;
+
+  constructor(private readonly sim: WorldSim, private readonly budgetMs = WANT_BUDGET_MS) {
+    const tw = sim.tiled;
+    if (tw) {
+      const inner = tw.onChunk;
+      tw.onChunk = (key, added, tile) => {
+        inner(key, added, tile);
+        this.revision++;
+      };
+    }
+  }
+
+  /** Starts the next ensure unless one is running (call every frame). */
+  update(): void {
+    if (this.busy || !this.sim.tiled) return;
+    this.busy = true;
+    this.sim.ensureAround([...this.extra.values()], this.budgetMs).then(
+      () => { this.error = null; },
+      (err: unknown) => { this.error = err; },
+    ).finally(() => { this.busy = false; });
+  }
+
+  /** An ensure that starts now (after any running one); rejects if a needed tile failed. */
+  settle(): Promise<void> {
+    return this.sim.ensureAround([...this.extra.values()], this.budgetMs);
+  }
+
+  /** Keeps the chunks around `p` loaded (as if a player stood there) until the returned function is called. */
+  focus(p: XZ): () => void {
+    const id = this.nextFocus++;
+    this.extra.set(id, { x: p.x, z: p.z });
+    return () => { this.extra.delete(id); };
+  }
+
+  /**
+   * Whether every chunk within HOLD_MARGIN of (x, z) is loaded (always in the whole world): where it is, a correction
+   * replays its inputs (WorldSim.replay) and the prediction may step.
+   */
+  groundAt(x: number, z: number): boolean {
+    return this.sim.tiled?.ready([{ x, z }], HOLD_MARGIN) ?? true;
+  }
+}
+
+/**
+ * Cars and bikes the simulation needs but does not hold (a correction into a car whose chunk this client never loaded,
+ * a car the server streams from far away): their home tile is loaded through the source and the entry adopted
+ * (CarPool.adopt, ParkedBikes.adopt); the next correction applies. One request per object at a time.
+ */
+export class Adopter {
+  private readonly asked = new Set<string>();
+
+  constructor(private readonly sim: WorldSim, private readonly source: TileSource, private readonly dir: ChunkDirectory) {}
+
+  want(kind: 'car' | 'bike', id: number): Promise<void> {
+    const pool = kind === 'car' ? this.sim.cars : this.sim.bikes, tag = `${kind}:${id}`;
+    if (pool.has(id) || this.asked.has(tag) || !this.sim.tiled) return Promise.resolve();
+    let at: { key: string; index: number };
+    try {
+      at = this.dir.locate(kind, id);
+    } catch (err) {
+      console.error(err);
+      return Promise.resolve();
+    }
+    this.asked.add(tag);
+    return this.source.load(at.key).then((t) => adopt(this.sim, kind, id, t.objects, at.index), (err: unknown) => console.error(err))
+      .finally(() => this.asked.delete(tag));
+  }
+
+  /** Everything sim.missing() names. */
+  missing(m: { cars: readonly number[]; bikes: readonly number[] }): void {
+    for (const c of m.cars) void this.want('car', c);
+    for (const b of m.bikes) void this.want('bike', b);
+  }
+}
+
+function adopt(sim: WorldSim, kind: 'car' | 'bike', id: number, o: TileObjects, index: number): void {
+  if (kind === 'car') {
+    const c = o.parked[index];
+    if (c && !sim.cars.has(id)) sim.cars.adopt(id, c);
+  } else {
+    const b = o.bikes[index];
+    if (b && !sim.bikes.has(id)) sim.bikes.adopt(id, b);
+  }
+}
+
+/** The terrain height of the loaded tiles at (x, z); null where none is loaded (cosmetic callers skip then). */
+export function groundOf(sim: WorldSim): (x: number, z: number) => number | null {
+  const f = sim.tiled?.fields;
+  if (!f) return () => null;
+  return (x, z) => (f.covers(x, z) ? f.heightAt(x, z) : null);
+}
+
+/** m: a figure this far below the terrain is underground (a station, the tunnel). */
+export const UNDERGROUND_DEPTH = 2.5;
+
+/** Whether a point at height y is underground (1) or not (0); null where the ground is not loaded (keep the last value). */
+export function undergroundAt(y: number, ground: number | null): 0 | 1 | null {
+  return ground === null ? null : y < ground - UNDERGROUND_DEPTH ? 1 : 0;
+}
+
+/** s: the figure must have stood still this long before the notice shows (a short wait for a tile is not worth it). */
+export const NOTICE_AFTER_S = 0.5;
+
+/**
+ * The notice while the simulation holds (heldS: for how long): loading, or, when a tile failed, when it is tried again
+ * (retryAtMs on the now() clock of the source).
+ */
+export function groundNotice(heldS: number, failing: ReadonlyMap<string, { retryAt: number }>, nowMs: number): string {
+  if (heldS < NOTICE_AFTER_S) return '';
+  let next = Infinity;
+  for (const f of failing.values()) next = Math.min(next, f.retryAt);
+  if (next === Infinity) return 'Umgebung lädt …';
+  return `Umgebung konnte nicht geladen werden – neuer Versuch in ${Math.max(1, Math.ceil((next - nowMs) / 1000))} s`;
+}
+
+/**
+ * The simulation the client starts with: the version 3 manifest, then (WorldSim.create, active 'players') the sim tiles
+ * needed around the manifest's spawn and `start` (a ?cam link), the ones wanted around them fetched ahead. Nothing of
+ * the whole world: no collision.bin, terrain.bin or transit-collision.bin. fetchFile: WorldFiles.fetch.
+ */
+export async function loadTiledSim(
+  fetchFile: (name: string) => Promise<Response>, start: XZ | undefined, decode: DecodeTile, sliceMs?: number,
+): Promise<{ sim: WorldSim; manifest: WorldManifestV3; dir: ChunkDirectory; source: ClientTileSource }> {
+  const manifest = parseManifestV3(await (await fetchFile(TILE_MANIFEST_FILE)).json());
+  const dir = new ChunkDirectory(manifest.chunks);
+  const source = new ClientTileSource(async (f) => (await fetchFile(f)).arrayBuffer(), dir, decode);
+  // in slices: the page (name field, loading screen) stays responsive while the colliders are built
+  const sim = await WorldSim.create({ manifest, source }, { active: 'players', sliceMs, streamCity: start ? [start] : [] });
+  return { sim, manifest, dir, source };
+}

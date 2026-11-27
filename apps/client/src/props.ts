@@ -40,21 +40,30 @@ export const LAMP_LIGHT_Y = 5.55;
 const UP = new Vector3(0, 1, 0);
 const tq = new Quaternion(), ts = new Vector3(), tp = new Vector3();
 
-/** Instance matrix of a lamp at (x, z) standing on the terrain; `light` is where its lantern glows. */
-export function lampMatrix(t: TerrainGrid, x: number, z: number, out: Matrix4): { light: { x: number; y: number; z: number } } {
-  const y = heightAt(t, x, z);
+/** Ground height at (x, z), null where it is not known (a tiled world: the chunk is not loaded). */
+export type Ground = (x: number, z: number) => number | null;
+
+/** The whole terrain grid as a Ground. */
+export const gridGround = (t: TerrainGrid): Ground => (x, z) => heightAt(t, x, z);
+
+/** Instance matrix of a lamp at (x, z) standing on the ground; `light` is where its lantern glows; null without ground. */
+export function lampMatrix(ground: Ground, x: number, z: number, out: Matrix4): { light: { x: number; y: number; z: number } } | null {
+  const y = ground(x, z);
+  if (y === null) return null;
   out.makeTranslation(x, y, z);
   return { light: { x, y: y + LAMP_LIGHT_Y, z } };
 }
 
 /**
- * Instance matrix of a tree at (x, z) on the terrain: random yaw and size from the position hash (overall scale
- * treeScale, the same as the trunk collider of StreetProps).
+ * Instance matrix of a tree at (x, z) on the ground: random yaw and size from the position hash (overall scale
+ * treeScale, the same as the trunk collider of StreetProps); null without ground.
  */
-export function treeMatrix(t: TerrainGrid, x: number, z: number, out: Matrix4): Matrix4 {
+export function treeMatrix(ground: Ground, x: number, z: number, out: Matrix4): Matrix4 | null {
+  const y = ground(x, z);
+  if (y === null) return null;
   const k = treeScale(x, z);
   tq.setFromAxisAngle(UP, hash(x, z, 2) * Math.PI * 2);
-  return out.compose(tp.set(x, heightAt(t, x, z), z), tq, ts.set(k * (0.9 + 0.2 * hash(x, z, 3)), k, k * (0.9 + 0.2 * hash(x, z, 4))));
+  return out.compose(tp.set(x, y, z), tq, ts.set(k * (0.9 + 0.2 * hash(x, z, 3)), k, k * (0.9 + 0.2 * hash(x, z, 4))));
 }
 
 type Sign = NonNullable<WorldManifest['shops'][number]['sign']>;
@@ -299,7 +308,11 @@ export class Props {
   /** Shop sign boards; their lettering glows at night (setNight). */
   private readonly signMat = new MeshStandardMaterial({ color: 0xffffff, emissive: 0xffffff, emissiveIntensity: 0, roughness: 0.55 });
 
-  constructor(private readonly scene: Scene, private readonly manifest: WorldManifest, private readonly terrain: TerrainGrid, treeVariants: readonly TreeVariant[]) {
+  /**
+   * ground: the height under lamps, trees and shelters; where it is null (a tiled world: the chunk's sim tile is not
+   * loaded) they are left out until a rebuild finds it.
+   */
+  constructor(private readonly scene: Scene, private readonly manifest: WorldManifest, private readonly ground: Ground, treeVariants: readonly TreeVariant[]) {
     const signs = buildShopSigns(manifest.shops, this.signMat);
     if (signs) scene.add(signs);
     const lg = this.lampGeo = lampGeometries();
@@ -364,10 +377,11 @@ export class Props {
     return [...this.fallen.keys()];
   }
 
-  /** Moves the knocked-down lamps to their physics poses (origin at the foot of the post). */
-  syncFallen(pose: (i: number) => PropPose): void {
+  /** Moves the knocked-down lamps to their physics poses (origin at the foot of the post); undefined: left where it is. */
+  syncFallen(pose: (i: number) => PropPose | undefined): void {
     for (const [i, g] of this.fallen) {
       const p = pose(i);
+      if (!p) continue;
       g.position.set(p.x, p.y, p.z);
       g.quaternion.set(p.qx, p.qy, p.qz, p.qw);
     }
@@ -383,7 +397,9 @@ export class Props {
     let i = 0;
     for (const [k, [x, z]] of this.manifest.lamps.entries()) {
       if (!inside(x, z) || this.fallen.has(k)) continue;
-      const { light } = lampMatrix(this.terrain, x, z, m);
+      const at = lampMatrix(this.ground, x, z, m);
+      if (!at) continue;
+      const { light } = at;
       this.lamps[0].setMatrixAt(i, m);
       this.lamps[1].setMatrixAt(i, m);
       halo.setXYZ(i, light.x, light.y, light.z);
@@ -397,10 +413,11 @@ export class Props {
     if (this.lastTrees) this.writeTrees(this.lastTrees.x, this.lastTrees.z);
 
     for (const [k, stop] of this.manifest.tramStops.entries()) {
-      const want = inside(stop.x, stop.z);
+      const y = inside(stop.x, stop.z) ? this.ground(stop.x, stop.z) : null;
+      const want = y !== null;
       const have = this.stops.get(k);
       if (want && !have) {
-        const g = stopGroup(stop, heightAt(this.terrain, stop.x, stop.z), this.stopFrame, this.stopGlass);
+        const g = stopGroup(stop, y, this.stopFrame, this.stopGlass);
         this.scene.add(g);
         this.stops.set(k, g);
       } else if (!want && have) {
@@ -445,17 +462,19 @@ export class Props {
       this.trees.forEach((v, vi) => {
         const [bark, leaves] = v[which];
         const idx = byVariant[vi]!;
-        idx.forEach((ti, i) => {
+        let i = 0;
+        for (const ti of idx) {
           const [tx, tz] = this.manifest.trees[ti]!;
-          treeMatrix(this.terrain, tx, tz, m);
+          if (!treeMatrix(this.ground, tx, tz, m)) continue;
           bark.setMatrixAt(i, m);
           leaves.setMatrixAt(i, m);
           // leaf texture is already green: tint only slightly (hue, brightness)
           c.setHSL(0.2 + 0.08 * hash(tx, tz, 5), 0.35 + 0.2 * hash(tx, tz, 6), 0.78 + 0.18 * hash(tx, tz, 7));
           leaves.setColorAt(i, c);
-        });
+          i++;
+        }
         for (const im of [bark, leaves]) {
-          im.count = idx.length;
+          im.count = i;
           im.instanceMatrix.needsUpdate = true;
           im.computeBoundingSphere();
         }
