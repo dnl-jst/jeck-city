@@ -76,19 +76,26 @@ export class TiledWorld {
       throw new Error(`tiled world: chunk ${key}'s tile has ${o.parked.length}/${o.bikes.length}/${o.lamps.length} cars/bikes/lamps, the directory ${e.cars}/${e.bikes}/${e.lamps}`);
     }
     const { rapier: R, world } = this.pw;
-    this.fields.add(tile.ix, tile.iz, tile.terrain);
     const colliders: RAPIER.Collider[] = [];
-    if (tile.pieces.length > 0) {
-      const scratch = new Int32Array(tile.vertices.length / 3).fill(-1);
-      for (const p of tile.pieces) {
-        const mesh = compactMesh(tile.vertices, p.idx, scratch);
-        // (as CityTiles.build: the same collider for the same triangles)
-        colliders.push(world.createCollider(R.ColliderDesc.trimesh(mesh.vertices, mesh.indices, R.TriMeshFlags.DELETE_DEGENERATE_TRIANGLES), this.body));
+    try {
+      this.fields.add(tile.ix, tile.iz, tile.terrain);
+      if (tile.pieces.length > 0) {
+        const scratch = new Int32Array(tile.vertices.length / 3).fill(-1);
+        for (const p of tile.pieces) {
+          const mesh = compactMesh(tile.vertices, p.idx, scratch);
+          // (as CityTiles.build: the same collider for the same triangles)
+          colliders.push(world.createCollider(R.ColliderDesc.trimesh(mesh.vertices, mesh.indices, R.TriMeshFlags.DELETE_DEGENERATE_TRIANGLES), this.body));
+        }
       }
-    }
-    for (const s of this.walls.get(key) ?? []) {
-      const { bottom, height } = wallSpan(s, tile.terrain);
-      colliders.push(world.createCollider(boundaryWall(s.x0, s.z0, s.x1, s.z1, bottom, height), this.body));
+      for (const s of this.walls.get(key) ?? []) {
+        const { bottom, height } = wallSpan(s, tile.terrain);
+        colliders.push(world.createCollider(boundaryWall(s.x0, s.z0, s.x1, s.z1, bottom, height), this.body));
+      }
+    } catch (err) {
+      // never half a chunk: take out what was built
+      for (const c of colliders) world.removeCollider(c, false);
+      this.fields.remove(tile.ix, tile.iz);
+      throw new Error(`tiled world: chunk ${key}: ${err instanceof Error ? err.message : String(err)}`, { cause: err });
     }
     this.chunks.set(key, { ix: tile.ix, iz: tile.iz, colliders });
     this.fetched.delete(key);
@@ -166,8 +173,17 @@ export class TiledWorld {
     const got = await Promise.allSettled(missing.map((k) => this.fetched.get(k) ?? this.fetch(k)));
     let failed: unknown = null;
     got.forEach((r, i) => {
+      const key = missing[i]!;
       if (r.status === 'rejected') failed ??= r.reason;
-      else if (!this.chunks.has(missing[i]!)) this.addChunk(r.value);
+      else if (!this.chunks.has(key)) {
+        // (one bad tile must not keep the other needed ones out)
+        try {
+          this.addChunk(r.value);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          failed ??= msg.includes(key) ? err : new Error(`sim tile ${key}: ${msg}`, { cause: err });
+        }
+      }
     });
 
     const t0 = performance.now();

@@ -1,9 +1,14 @@
 import { describe, expect, test } from 'vitest';
-import { NEUTRAL_INPUT, type PlayerInput } from '../net/codec';
+import { decodeSnapshot, encodeSnapshot, NEUTRAL_INPUT, type PlayerInput, type Snapshot } from '../net/codec';
+import { Interest } from '../net/interest';
 import { memorySource } from '../world/source';
 import type { WorldAssets } from './assets';
+import { ChunkDirectory } from '../world/directory';
+import type { TileObjects } from '../world/simtile';
 import { fixtureAssets, fixtureWorld, type WorldIds } from './fixture.test-util';
-import { snapshotRound } from './snapshot';
+import { ownStateOf, type OwnState } from './replay';
+import { headingOf, type CarPose } from './rules';
+import { buildSnapshot, snapshotRound } from './snapshot';
 import { WorldSim, type TiledWorldSource } from './world-sim';
 
 const N = NEUTRAL_INPUT(0);
@@ -12,7 +17,7 @@ const USE: PlayerInput = { ...N, use: true };
 /**
  * A strip of flat ground x −200..1600, z −100..100 (chunks −1..7 × −1..0): car 0 at (190, 0) facing +x (10 m before
  * the chunk line x = 200), car 1 at (100, 20), a bike at (50, −20), lamp 0 at (60, 30) and a tree beside it in chunk
- * 0_0; car 2 and lamp 1 at x = 1400 (chunk 7_0).
+ * 0_0; car 2 (facing −x) and lamp 1 at x = 1400 (chunk 7_0).
  */
 function strip(): WorldAssets {
   const a = fixtureAssets();
@@ -23,7 +28,7 @@ function strip(): WorldAssets {
   a.manifest.parked = [
     { x: 190, z: 0, heading: Math.PI / 2, color: 0xff0000 },
     { x: 100, z: 20, heading: 0, color: 0x00ff00 },
-    { x: 1400, z: 0, heading: 0, color: 0x0000ff },
+    { x: 1400, z: 0, heading: -Math.PI / 2, color: 0x0000ff },
   ];
   a.manifest.bikes = [{ x: 50, z: -20, heading: 0, type: 0, color: 0x3366cc }];
   a.manifest.lamps = [[60, 30], [1400, 30]];
@@ -155,5 +160,208 @@ describe('WorldSim on tiles, active players', () => {
     // (a source without the failure loads it)
     const again = await WorldSim.create({ ...w, source: memorySource(w.tiles) }, { active: 'all' });
     expect(again.cars.has(id.car(2))).toBe(true);
+  }, 60_000);
+});
+
+/** As replay.test: the largest allowed prediction error (m). */
+const MAX_PREDICTION_ERROR = 0.02;
+
+/** The own part of a snapshot for player id, through the codec. */
+function snapOwn(sim: WorldSim, id: number): Snapshot['own'] {
+  return decodeSnapshot(encodeSnapshot(buildSnapshot(sim, id, new Interest(), 0, [], (i) => i)))!.own;
+}
+
+/** Point d m to the left of a car (left = (cos h, −sin h)). */
+const leftOf = (c: CarPose, d: number) => ({ x: c.x + Math.cos(headingOf(c)) * d, z: c.z - Math.sin(headingOf(c)) * d });
+
+/** The chunks a client drops during a run (wraps its TiledWorld's onChunk). */
+function dropsOf(sim: WorldSim): string[] {
+  const out: string[] = [], tw = sim.tiled!, inner = tw.onChunk;
+  tw.onChunk = (key, added, tile) => {
+    if (!added) out.push(key);
+    inner(key, added, tile);
+  };
+  return out;
+}
+
+/**
+ * As replay.test's prediction runs, on the strip: a server sim (every chunk) and a client prediction sim (active
+ * players, ensureAround every 30 ticks, as the browser will) run the same inputs; after every 3rd tick the snapshot goes
+ * through the codec and the client reconciles at once. Returns the largest position error and the chunks the client
+ * dropped.
+ */
+async function predict(at: { x: number; z: number }, ticks: number, input: (t: number, s: WorldSim) => PlayerInput) {
+  const w = fixtureWorld(strip());
+  const server = await WorldSim.create(w, { active: 'all' }), client = await WorldSim.create(w, { active: 'players', streamCity: [at] });
+  const dropped = dropsOf(client);
+  server.addPlayer(1, at);
+  client.addPlayer(1, at);
+  let err = 0;
+  for (let t = 0; t < ticks; t++) {
+    if (t % 30 === 0) await client.ensureAround();
+    const i = input(t, client);
+    server.step(new Map([[1, i]]));
+    client.step(new Map([[1, i]]));
+    if (server.tick % 3 !== 0) continue;
+    const own = ownStateOf(snapOwn(server, 1));
+    const p = client.player(1).pos, q = own.car ?? own.bike ?? own.char;
+    err = Math.max(err, Math.hypot(p.x - q.x, p.y - q.y, p.z - q.z));
+    client.replay(1, { ...own, ignition: client.player(1).carId !== null ? client.ignition(client.player(1).carId!).save() : undefined, use: i.use, jump: i.jump }, []);
+  }
+  expect(client.player(1).mode).toBe(server.player(1).mode);
+  return { err, dropped, server, client, w };
+}
+
+describe('prediction on tiles: a players client that drops chunks against an all server', () => {
+  test('walking', async () => {
+    // the client loaded the spawn's chunks too: 600 m away, they go at its first ensureAround
+    const { err, dropped } = await predict({ x: 600, z: 0 }, 600, () => ({ ...N, forward: 1, run: true, yaw: Math.PI / 2 }));
+    expect(dropped.length).toBeGreaterThan(0);
+    expect(err).toBeLessThan(MAX_PREDICTION_ERROR);
+  }, 60_000);
+
+  test('driving away from the start until the chunks behind are dropped', async () => {
+    const { err, dropped, server, w } = await predict(BY_CAR, 1800, (t, s) => {
+      if (t === 5) return USE;
+      const p = s.player(1);
+      return { ...N, forward: t > 100 ? 1 : 0, yaw: p.car ? headingOf(p.car) : 0 };
+    });
+    expect(server.cars.pose(w.ids.car(0))!.x).toBeGreaterThan(450); // (chunk −1_0 is then more than 400 m behind)
+    expect(dropped).toContain('-1_0');
+    expect(err).toBeLessThan(MAX_PREDICTION_ERROR);
+  }, 120_000);
+});
+
+/** The tile entry of car or bike `id` (what Task 8's client will read from its home tile). */
+function entry<K extends 'parked' | 'bikes'>(w: ReturnType<typeof fixtureWorld>, kind: K, id: number): TileObjects[K][number] {
+  const { key, index } = new ChunkDirectory(w.manifest.chunks).locate(kind === 'parked' ? 'car' : 'bike', id);
+  return w.tiles.find((t) => `${t.ix}_${t.iz}` === key)!.objects[kind][index]!;
+}
+
+describe('objects a players client never loaded', () => {
+  /** Server and client with player 1 at x = 1000 (the client holds chunks 4 and 5, not car 2's home 7_0). */
+  async function apart() {
+    const w = fixtureWorld(strip());
+    const server = await WorldSim.create(w, { active: 'all' });
+    const here = { x: 1000, z: -10 };
+    const client = await WorldSim.create(w, { active: 'players', streamCity: [here] });
+    await client.ensureAround([here]);
+    for (const s of [server, client]) s.addPlayer(1, here);
+    return { w, server, client, here };
+  }
+
+  test('a car driven over from a far chunk: the correction into it waits for the car, then replays and matches; its chunk loading later changes nothing', async () => {
+    const { w, server, client } = await apart();
+    const car = w.ids.car(2);
+    expect(client.cars.has(car)).toBe(false);
+    // player 2 (server only) drives car 2 from x = 1400 towards the client and gets out
+    server.addPlayer(2, leftOf(server.cars.pose(car)!, 2.5));
+    run(server, 10);
+    server.step(new Map([[2, USE]]));
+    run(server, 360);
+    for (let t = 0; t < 3000 && server.cars.pose(car)!.x > 1030; t++) server.step(new Map([[2, { ...N, forward: 1, yaw: -Math.PI / 2 }]]));
+    run(server, 300, () => new Map([[2, { ...N, brake: true }]]));
+    server.step(new Map([[2, USE]]));
+    run(server, 120);
+    server.removePlayer(2);
+    const parked = server.cars.pose(car)!;
+    expect(parked.x).toBeLessThan(1100);
+    // player 1 walks up to it (both sims) and presses E: the server puts them in, the client has no such car
+    const door = leftOf(parked, 2.5);
+    for (const s of [server, client]) { s.removePlayer(1); s.addPlayer(1, door); }
+    await client.ensureAround();
+    run(server, 10);
+    run(client, 10);
+    server.step(new Map([[1, USE]]));
+    client.step(new Map([[1, USE]]));
+    expect(server.player(1).carId).toBe(car);
+    expect(client.player(1).mode).toBe('walk');
+    const from: OwnState = { ...ownStateOf(snapOwn(server, 1)), use: true };
+    expect(() => client.replay(1, from, [])).not.toThrow();
+    expect(client.missing()).toEqual({ cars: [car], bikes: [] });
+    expect(client.player(1).mode).toBe('walk'); // pending: nothing applied
+    // adopted from its tile entry: the next correction applies
+    client.cars.adopt(car, entry(w, 'parked', car));
+    client.cars.adopt(car, entry(w, 'parked', car)); // (no-op)
+    client.replay(1, from, []);
+    expect(client.missing()).toEqual({ cars: [], bikes: [] });
+    expect(client.player(1).carId).toBe(car);
+    let err = 0;
+    for (let t = 0; t < 600; t++) {
+      const i = t > 360 ? { ...N, forward: 1, yaw: Math.PI / 2 } : N;
+      server.step(new Map([[1, i]]));
+      client.step(new Map([[1, i]]));
+      if (server.tick % 3 !== 0) continue;
+      const own = ownStateOf(snapOwn(server, 1)), p = client.player(1).pos;
+      err = Math.max(err, Math.hypot(p.x - own.car!.x, p.y - own.car!.y, p.z - own.car!.z));
+      client.replay(1, { ...own, ignition: client.ignition(car).save(), use: false, jump: false }, []);
+    }
+    expect(err).toBeLessThan(MAX_PREDICTION_ERROR);
+    // its home chunk loads later: still one car with one body
+    const v = client.cars.vehicle(car);
+    await client.ensureAround([{ x: 1450, z: 0 }]);
+    expect(client.tiled!.loaded('7_0')).toBe(true);
+    expect(client.cars.vehicle(car)).toBe(v);
+    expect(client.cars.ids().filter((i) => i === car)).toHaveLength(1);
+    expect(client.cars.homePose(car)).toEqual(server.cars.homePose(car));
+  }, 120_000);
+
+  test('a bike moved over from a far chunk: mounting it on the server waits on the client until it is adopted', async () => {
+    const { w, server, client } = await apart();
+    const bike = w.ids.bike(0); // home (50, −20), chunk 0_0: far from the client
+    expect(client.bikes.has(bike)).toBe(false);
+    server.bikes.place(bike, { x: 1003, y: 0, z: -10, heading: 0, fall: 0 });
+    for (const s of [server, client]) { s.removePlayer(1); s.addPlayer(1, { x: 1002, z: -10 }); }
+    run(server, 30);
+    run(client, 30);
+    server.step(new Map([[1, USE]]));
+    client.step(new Map([[1, USE]]));
+    expect(server.player(1).bikeId).toBe(bike);
+    const from: OwnState = { ...ownStateOf(snapOwn(server, 1)), use: true };
+    expect(() => client.replay(1, from, [])).not.toThrow();
+    expect(client.missing()).toEqual({ cars: [], bikes: [bike] });
+    client.bikes.adopt(bike, entry(w, 'bikes', bike));
+    client.replay(1, from, []);
+    expect(client.missing()).toEqual({ cars: [], bikes: [] });
+    expect(client.player(1).bikeId).toBe(bike);
+    let err = 0;
+    for (let t = 0; t < 300; t++) {
+      const i = { ...N, forward: 1 };
+      server.step(new Map([[1, i]]));
+      client.step(new Map([[1, i]]));
+      if (server.tick % 3 !== 0) continue;
+      const own = ownStateOf(snapOwn(server, 1)), p = client.player(1).pos;
+      err = Math.max(err, Math.hypot(p.x - own.bike!.x, p.y - own.bike!.y, p.z - own.bike!.z));
+      client.replay(1, { ...own, use: false, jump: false }, []);
+    }
+    expect(err).toBeLessThan(MAX_PREDICTION_ERROR);
+    // its home chunk loads: one bike
+    await client.ensureAround([{ x: 50, z: -20 }]);
+    expect(client.tiled!.loaded('0_-1')).toBe(true);
+    expect(client.bikes.ids().filter((i) => i === bike)).toHaveLength(1);
+    expect(client.bikes.riderOf(bike)).toBe(1);
+  }, 120_000);
+
+  test('a correction far into unloaded ground, with an E press among the inputs, waits for ensureAround, then replays', async () => {
+    const w = fixtureWorld(strip());
+    const server = await WorldSim.create(w, { active: 'all' }), client = await WorldSim.create(w, { active: 'players' });
+    const car = w.ids.car(2);
+    client.addPlayer(1, { x: 0, z: -10 });
+    // on the server, player 1 sits in car 2 at x = 1400, 1.4 km from what the client has loaded
+    server.addPlayer(1, leftOf(server.cars.pose(car)!, 2.5));
+    run(server, 10);
+    server.step(new Map([[1, USE]]));
+    run(server, 400);
+    const from = ownStateOf(snapOwn(server, 1));
+    expect(from.carId).toBe(car);
+    client.cars.adopt(car, entry(w, 'parked', car));
+    const inputs = [N, N, USE, N, N];
+    expect(() => client.replay(1, from, inputs)).not.toThrow();
+    expect(client.groundReady()).toBe(false);
+    expect(client.player(1).carId).toBe(car); // the state is set, the steps wait
+    await client.ensureAround();
+    expect(client.groundReady()).toBe(true);
+    client.replay(1, from, inputs);
+    expect(client.player(1).mode).toBe('walk'); // got out with the E press
   }, 60_000);
 });

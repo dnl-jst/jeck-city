@@ -114,6 +114,13 @@ export class ParkedBikes {
     });
   }
 
+  /** Registers bike `id` from its tile entry without its chunk being loaded, as CarPool.adopt. No-op if it is here. */
+  adopt(id: number, b: TileObjects['bikes'][number]): void {
+    if (this.bikes.has(id)) return;
+    this.put(id, { x: b.x, y: b.y, z: b.z, heading: b.heading, fall: b.down ? 1 : 0 }, b.type, b.color);
+    this.bikes.get(id)!.loaded = false;
+  }
+
   /** The chunk of bikes firstId … firstId + n − 1 unloads: bikes at home go (with their body); displaced ones stay. */
   removeChunk(firstId: number, n: number): void {
     for (let id = firstId; id < firstId + n; id++) {

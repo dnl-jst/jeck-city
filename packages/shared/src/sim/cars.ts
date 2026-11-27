@@ -71,6 +71,17 @@ export class CarPool {
     });
   }
 
+  /**
+   * Registers car `id` from its tile entry without its chunk being loaded (a client whose pool never held a car the
+   * server has moved near it): a displaced car, as if its chunk had been loaded and unloaded, so place, follow and enter
+   * work; its chunk loading later finds it here. No-op if the car is here. Back home unoccupied, it is forgotten again.
+   */
+  adopt(id: number, c: TileObjects['parked'][number]): void {
+    if (this.cars.has(id)) return;
+    this.put(id, { x: c.x, y: c.y, z: c.z, qx: c.qx, qy: c.qy, qz: c.qz, qw: c.qw }, c.type, c.color);
+    this.cars.get(id)!.loaded = false;
+  }
+
   /** The chunk of cars firstId … firstId + n − 1 unloads: cars at home go (with their body); displaced ones stay. */
   removeChunk(firstId: number, n: number): void {
     for (let id = firstId; id < firstId + n; id++) {

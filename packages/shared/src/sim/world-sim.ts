@@ -146,6 +146,8 @@ export class WorldSim {
    * tick its next input will be applied in (setTransitTick), so the train a player stands in is where the server has it.
    */
   private transitAt: number | null = null;
+  /** The cars and bikes the last correction (replay) needed but this sim does not hold (see missing). */
+  private lacking: { cars: number[]; bikes: number[] } = { cars: [], bikes: [] };
 
   private constructor(
     readonly pw: PhysicsWorld, readonly cars: CarPool, readonly props: StreetProps, readonly bikes: ParkedBikes, readonly racks: BikeRacks,
@@ -464,11 +466,20 @@ export class WorldSim {
    * re-applies `inputs` (the unacknowledged ones) step by step with pw.step(): only this player's input and getting
    * in/out, no rules for anyone else, no events, no tick advance. Every other dynamic body (pose, velocities, sleep)
    * and every lamp is put back afterwards, so only the own entity ends up on the new state. onStep(k) runs after
-   * input k.
+   * input k. Tiles: a state that needs a car or bike this sim does not hold is not applied (see missing); one in ground
+   * that is not loaded is set without the steps (see groundReady). Neither throws.
    */
   replay(id: PlayerId, from: OwnState, inputs: readonly PlayerInput[], onStep?: (k: number) => void, transitTick?: number): void {
     const pl = this.list.get(id);
     if (!pl) throw new Error(`no player ${id}`);
+    // a car or bike this sim never held (a client that did not load its chunk): the correction waits (see missing)
+    const cars = [from.mode === 'drive' && from.car ? from.carId : null, from.mode === 'sit' ? from.pass?.car ?? null : null];
+    const bikes = [from.mode === 'ride' && from.bike ? from.bikeId ?? null : null];
+    this.lacking = {
+      cars: cars.filter((c): c is number => c !== null && !this.cars.has(c)),
+      bikes: bikes.filter((b): b is number => b !== null && !this.bikes.has(b)),
+    };
+    if (this.lacking.cars.length > 0 || this.lacking.bikes.length > 0) return;
     // the trains as they were when the server made `from`; they run along with the replayed steps
     if (transitTick !== undefined) {
       this.transitAt = transitTick;
@@ -477,6 +488,12 @@ export class WorldSim {
     this.setOwn(id, pl, from);
     // a correction may move the player far (a teleport, a respawn): the city there must exist before the replay
     this.pw.city?.update(this.playerPoints(), 0);
+    // tiles not loaded there: the state is set, the steps wait (getting out would ask the ground there; see groundReady)
+    if (!this.groundReady()) {
+      this.cars.sync();
+      this.bikes.sync();
+      return;
+    }
     // the own car; a ridden bike is kinematic and never among the saved bodies
     const ownBody = (): number => (pl.car !== null ? this.cars.vehicle(pl.car)!.chassis.handle : -1);
     const saved = saveDynamicBodies(this.pw.world, new Set([ownBody()]));
@@ -499,6 +516,29 @@ export class WorldSim {
     for (const i of this.props.takeFallen()) this.props.standUp(i);
     this.cars.sync();
     this.bikes.sync();
+  }
+
+  /**
+   * The cars and bikes the last replay needed but this sim does not hold (a 'players' client that never loaded their
+   * chunks). While any are listed, that correction was not applied and its prediction is skipped; the caller adopts them
+   * (CarPool.adopt, ParkedBikes.adopt, from their tile entries) and the next replay applies.
+   */
+  missing(): { cars: number[]; bikes: number[] } {
+    return { cars: [...this.lacking.cars], bikes: [...this.lacking.bikes] };
+  }
+
+  /**
+   * Whether the chunks around every player are loaded (always in the whole world and with active 'all'). False after a
+   * correction into unloaded ground: replay then set the state without its steps; await ensureAround.
+   */
+  groundReady(): boolean {
+    if (!this.tiled || this.active === 'all') return true;
+    const pts: XZ[] = [];
+    for (const pl of this.list.values()) {
+      const v = pl.car !== null ? this.cars.vehicle(pl.car) : null;
+      pts.push(v ? v.pose() : this.whereIs(pl));
+    }
+    return this.tiled.ready(pts);
   }
 
   player(id: PlayerId): PlayerSnapshot {

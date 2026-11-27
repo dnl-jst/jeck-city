@@ -171,6 +171,23 @@ describe('TiledWorld', () => {
     pw.world.free();
   });
 
+  test('a tile that does not match the directory rejects ensure naming the chunk; the other need chunks are added', async () => {
+    const { pw, tw } = await world((tiles) => {
+      const ok = memorySource(tiles);
+      // chunk 0_1's tile holds a lamp the directory does not count
+      return { load: async (k) => (k === '0_1' ? { ...(await ok.load(k)), objects: { ...NONE, lamps: [{ x: 10, y: 0, z: 210 }] } } : ok.load(k)) };
+    });
+    const start = colliders(pw);
+    await expect(tw.ensure([{ x: 100, z: 100 }], 0)).rejects.toThrow(/0_1/);
+    expect(tw.loaded('0_1')).toBe(false);
+    expect(tw.fields.has(0, 1)).toBe(false);
+    // every need chunk after it in the list is there too
+    for (const k of ['0_0', '-1_0', '1_0', '0_-1', '1_1', '-1_1', '1_-1', '-1_-1']) expect(tw.loaded(k), k).toBe(true);
+    await tw.ensure([], 0);
+    expect(colliders(pw)).toBe(start);
+    pw.world.free();
+  });
+
   test('loadAll loads every chunk of the directory, also one beyond the terrain (0 × 0 grid)', async () => {
     const { pw, tw, tiles } = await world();
     await tw.loadAll();
