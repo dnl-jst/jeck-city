@@ -118,3 +118,20 @@ test('bike and rack buffers: sized by the 9 loaded chunks of a 1000-chunk world,
   expect(s.bikeCapacity).toBeLessThanOrEqual(160);
   expect(s.rackCapacity).toBeLessThanOrEqual(48);
 });
+
+test('a chunk the simulation drops takes its bikes out of the view on the next update (no rebuild of the drawn chunks needed)', () => {
+  const scene = new Scene();
+  const poses = new Map([[10, { x: 0, y: 0, z: 0, heading: 0 }], [42, { x: 4, y: 0, z: 0, heading: 0 }]]);
+  const side = new Map([[10, 0], [42, 0]]);
+  const src: BikeSource = {
+    ids: () => [...poses.keys()], pose: (i) => poses.get(i), typeOf: (i) => (poses.has(i) ? 'dutch' : undefined),
+    colorOf: (i) => (poses.has(i) ? 0xff0000 : undefined), riddenIds: () => [], activeIds: () => [...poses.keys()], fallSide: (i) => side.get(i) ?? 0,
+  };
+  const view = new BikeView(scene, new Map<BikeType, Group>([['dutch', model()]]), new Map(), src, () => []);
+  view.update(0, 0, 0.016);
+  side.set(42, 1);
+  expect(view.update(0, 0, 0.016)).toEqual([{ x: 4, z: 0 }]); // (42 falls over: re-placed every update)
+  poses.delete(42); // its chunk unloads in the simulation
+  expect(() => view.update(0, 0, 0.016)).not.toThrow();
+  expect(counts(scene)).toEqual(expect.arrayContaining([['bike_dutch_frame', 1]]));
+});

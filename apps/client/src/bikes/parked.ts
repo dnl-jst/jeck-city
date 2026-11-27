@@ -163,18 +163,20 @@ export class BikeView {
     for (const i of this.src.riddenIds()) ridden.add(i);
     const key = [...ridden].join();
     const moved = !this.last || Math.hypot(camX - this.last.x, camZ - this.last.z) > BIKE_REBUILD_MOVE;
-    if (moved || key !== this.lastRidden) {
+    // (a drawn bike can leave the source between rebuilds: the simulation dropped its chunk)
+    if (moved || key !== this.lastRidden || [...this.slots.keys()].some((i) => this.src.pose(i) === undefined)) {
       this.last = { x: camX, z: camZ };
       this.lastRidden = key;
       this.rebuild(camX, camZ, ridden);
     } else {
       const touched = new Set<BikeType>();
       for (const i of new Set([...this.src.activeIds(), ...this.falling.keys()])) {
-        if (!this.slots.has(i)) continue;
+        const t = this.src.typeOf(i);
+        if (!this.slots.has(i) || t === undefined) continue;
         this.write(i);
-        touched.add(this.src.typeOf(i)!);
+        touched.add(t);
       }
-      for (const t of touched) for (const b of this.byType.get(t)!.blocks) b.mesh.instanceMatrix.needsUpdate = true;
+      for (const t of touched) for (const b of this.byType.get(t)?.blocks ?? []) b.mesh.instanceMatrix.needsUpdate = true;
     }
     return this.fell;
   }
@@ -205,12 +207,12 @@ export class BikeView {
     const before = this.shownFall;
     this.slots = new Map();
     this.shownFall = new Map();
-    const ids = this.src.ids();
+    const ids = this.src.ids().filter((i) => this.src.pose(i) !== undefined);
     const shown = visibleBikes(ids.map((i) => this.src.pose(i)!), x, z, BIKE_RENDER_RADIUS, ridden, ids);
     const byType = new Map<BikeType, number[]>();
     for (const i of shown) {
-      const t = this.src.typeOf(i)!;
-      if (!this.byType.has(t)) continue;
+      const t = this.src.typeOf(i);
+      if (t === undefined || !this.byType.has(t)) continue;
       const list = byType.get(t);
       if (list) list.push(i);
       else byType.set(t, [i]);
@@ -238,10 +240,9 @@ export class BikeView {
   private readonly colour = new Color();
 
   private write(i: number): void {
-    const k = this.slots.get(i);
-    const e = this.byType.get(this.src.typeOf(i)!);
-    if (k === undefined || !e) return;
-    const s = this.src.pose(i)!;
+    const k = this.slots.get(i), type = this.src.typeOf(i), s = this.src.pose(i);
+    const e = type === undefined ? undefined : this.byType.get(type);
+    if (k === undefined || !e || !s) return;
     const side = Math.sign(this.src.fallSide?.(i) ?? 0);
     // a bike lying since it was first drawn just lies; one that falls (or is set down) while drawn falls over
     const shown = this.shownFall.get(i);
