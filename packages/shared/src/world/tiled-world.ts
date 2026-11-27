@@ -79,8 +79,10 @@ export class TiledWorld {
     }
     const { rapier: R, world } = this.pw;
     const colliders: RAPIER.Collider[] = [];
+    let field = false;
     try {
       this.fields.add(tile.ix, tile.iz, tile.terrain);
+      field = true;
       if (tile.pieces.length > 0) {
         const scratch = new Int32Array(tile.vertices.length / 3).fill(-1);
         for (const p of tile.pieces) {
@@ -96,7 +98,7 @@ export class TiledWorld {
     } catch (err) {
       // never half a chunk: take out what was built
       for (const c of colliders) world.removeCollider(c, false);
-      this.fields.remove(tile.ix, tile.iz);
+      if (field) this.fields.remove(tile.ix, tile.iz); // (only the field this call added)
       throw new Error(`tiled world: chunk ${key}: ${err instanceof Error ? err.message : String(err)}`, { cause: err });
     }
     this.chunks.set(key, { ix: tile.ix, iz: tile.iz, colliders });
@@ -157,10 +159,12 @@ export class TiledWorld {
     this.update(points, budgetMs);
     const got = await Promise.allSettled(mine.map((k) => this.fetching.get(k) ?? Promise.resolve()));
     this.apply(0);
+    // (a chunk a newer call no longer needs is not waited for: its failure is not this call's)
+    const needed = new Set(this.active.plan(this.points).need);
     let failed: unknown = null;
     got.forEach((r, i) => {
       const k = mine[i]!;
-      if (this.chunks.has(k) || failed !== null) return;
+      if (this.chunks.has(k) || !needed.has(k) || failed !== null) return;
       if (r.status === 'rejected') failed = r.reason;
       else if (this.broken.has(k)) failed = this.broken.get(k);
     });

@@ -220,6 +220,50 @@ describe('TiledWorld', () => {
     pw.world.free();
   });
 
+  test('a tile that fails inside the build (after its field and a collider exist) leaves nothing of the chunk behind', async () => {
+    const { pw, tw, tiles, events } = await world();
+    const start = colliders(pw);
+    const tile = tiles.find((x) => x.ix === 0 && x.iz === 0)!;
+    const bad = { x0: 0, z0: 0, size: 100, get idx(): Uint32Array { throw new Error('piece on fire'); } };
+    expect(() => tw.addChunk({ ...tile, pieces: [tile.pieces[0]!, bad] })).toThrow(/0_0.*piece on fire/);
+    expect(colliders(pw)).toBe(start);
+    expect([tw.loaded('0_0'), tw.fields.has(0, 0)]).toEqual([false, false]);
+    expect(events).toEqual([]);
+    tw.addChunk(tile); // (and it can be built afterwards)
+    expect(tw.loaded('0_0')).toBe(true);
+    // a field that was there before the failing call (added by someone else) stays
+    tw.fields.add(1, 0, tiles.find((x) => x.ix === 1 && x.iz === 0)!.terrain);
+    expect(() => tw.addChunk(tiles.find((x) => x.ix === 1 && x.iz === 0)!)).toThrow(/1_0.*already loaded/);
+    expect(tw.fields.has(1, 0)).toBe(true);
+    pw.world.free();
+  });
+
+  test('ensure rejects with the need chunk\'s error, not with that of a want chunk that failed too', async () => {
+    const { pw, tw } = await world((tiles) => {
+      const ok = memorySource(tiles);
+      // (−2_0 is wanted from (−100, 100): 100 m beyond its edge… 0_1 is needed)
+      return { load: (k) => (k === '-2_0' ? Promise.reject(new Error('want broke')) : k === '0_1' ? Promise.reject(new Error('need broke')) : ok.load(k)) };
+    });
+    await expect(tw.ensure([{ x: 0, z: 100 }], Infinity)).rejects.toThrow(/0_1.*need broke/);
+    await tw.settled();
+    await expect(tw.ensure([{ x: 0, z: 100 }], Infinity)).rejects.toThrow(/0_1.*need broke/);
+    pw.world.free();
+  });
+
+  test('ensure does not reject for a need tile that failed after a newer call stopped needing it', async () => {
+    let fail: (() => void) | null = null;
+    const { pw, tw } = await world((tiles) => {
+      const ok = memorySource(tiles);
+      return { load: (k) => (k === '0_0' ? new Promise((_, reject) => { fail = () => reject(new Error('late failure')); }) : ok.load(k)) };
+    });
+    const slow = tw.ensure([{ x: 100, z: 100 }], 0);
+    await new Promise((r) => setTimeout(r, 0));
+    await tw.ensure([{ x: -300, z: 100 }], 0); // (0_0 is 300 m away now: not needed)
+    fail!();
+    await expect(slow).resolves.toBeUndefined();
+    pw.world.free();
+  });
+
   test('loadAll loads every chunk of the directory, also one beyond the terrain (0 × 0 grid)', async () => {
     const { pw, tw, tiles } = await world();
     await tw.loadAll();
