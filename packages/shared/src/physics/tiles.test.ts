@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'vitest';
 import { compactMesh, createPhysicsWorld, tileTriangles } from './world';
+import { syntheticMesh } from '../world/prepare.test-util';
 
 /** A flat square grid of n×n cells (side `cell` m), two triangles each, from (0, 0). */
 function grid(n: number, cell: number): { vertices: Float32Array; indices: Uint32Array; boundary: Float32Array } {
@@ -70,5 +71,18 @@ describe('streamed city', () => {
     const near = city.built;
     expect(city.update([{ x: 950, z: 950 }], Infinity)).toBe(0);
     expect(near).toBeGreaterThan(0);
+  });
+});
+
+describe('pinned collision preparation', () => {
+  // Recorded from the code before prepareCollision was extracted: pieces in row order, triangles per piece.
+  const PINNED = [128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 458, 758, 758, 1258, 32, 32, 32, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 41, 20, 20];
+
+  test('createPhysicsWorld builds one collider per piece with the recorded triangle counts', async () => {
+    const pw = await createPhysicsWorld({ ...syntheticMesh(), boundary: new Float32Array() });
+    expect(pw.world.colliders.len()).toBe(PINNED.length);
+    const sliced = await createPhysicsWorld({ ...syntheticMesh(), boundary: new Float32Array() }, undefined, { sliceMs: 0, stream: [{ x: 0, z: 0 }] });
+    expect(sliced.city!.count).toBe(PINNED.length);
+    expect((sliced.city as unknown as { pieces: { idx: Uint32Array }[] }).pieces.map((p) => p.idx.length / 3)).toEqual(PINNED);
   });
 });
