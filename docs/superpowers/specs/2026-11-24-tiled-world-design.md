@@ -177,7 +177,9 @@ Modelle (Autos, Räder, Figuren, Ersatzgebäude, Stadtbahn) wie heute, `manifest
   auf 1 cm quantisiert. Die dekodierten Höhen sind dieselben wie vorher in `terrain.bin`.
 - **Kollision:** die Dreiecke dieses Chunks, fertig aufbereitet (ohne flächenlose Dreiecke, große unterteilt, in
   Stücke bis höchstens 1500 Dreiecke zerlegt – das erledigt heute `createPhysicsWorld` beim Laden für die ganze
-  Stadt). Die Kollision der Stadtbahn ist enthalten; `transit-collision.bin` entfällt.
+  Stadt). Die Kollision der Stadtbahn ist enthalten; `transit-collision.bin` entfällt. *(Nachtrag 27.11.2026: „heute“
+  ist der Stand vom 24.11.; seit Stufe 2 bereitet die Pipeline die Kollision mit `prepareCollision` aus
+  `packages/shared` auf, `createPhysicsWorld` baut nur noch eine leere Welt.)*
   Bordsteine und Gehwege werden heute für die ganze Welt in einem Zug verfeinert, und die Verfeinerung kann sich
   über Chunk-Grenzen fortpflanzen. Pro Chunk gerechnet darf an den Grenzen keine spürbare Stufe entstehen: Die
   Abweichung der Kollisionsfläche vom gedrapten Gelände bleibt innerhalb der heutigen Werte (2 cm Toleranz; heute
@@ -323,31 +325,92 @@ nicht bytegleich mit einem vollen Lauf). Entscheidungen:
 - **D7 IDs:** Summe der Anzahlen aller Chunks davor im Verzeichnis (nach `iz`, dann `ix`) plus Index im Chunk; das
   Lastenrad am Spawn nennt das Manifest (`spawnBike`). Eine ID, deren Chunk nicht geladen und deren Objekt nicht
   verstellt ist, ist „unbekannt“ (nicht die Lage aus der Kachel); unbekannte verstellte Objekte holt der Client über
-  ihre Heimatkachel.
+  ihre Heimatkachel: gestreamte und die der eigenen Korrektur, und ruhende aus dem Raum-Zustand (ein Auto oder Rad,
+  das ein anderer Spieler abgestellt hat), sobald ihre Lage auf hier geladenem Boden liegt; ein ruhendes Objekt
+  außerhalb davon wird gesetzt, sobald seine Heimatkachel geladen wird. Eine liegende Laterne in einem hier nicht
+  geladenen Chunk wird erst mit diesem Chunk umgelegt. (Bis zur letzten Korrektur galt das nur für gestreamte Objekte
+  und Korrekturen; ein ruhendes fehlte, wo es stand, und stand an seiner Heimat.)
 - **D8** Altes und neues Format standen von Aufgabe 3 bis zur letzten Aufgabe nebeneinander, sodass das Spiel nach
   jeder Aufgabe lief.
 - Chunks jenseits des Geländes bekommen Kacheln mit 0 × 0-Gelände (30 nur mit Laternen, einer nur mit Kollision).
   Die Grenzwände entstehen je Chunk aus dessen Gelände (Höhen nur an den Ringpunkten ließen Lücken bis 2,75 m).
-  `GROUND_MARGIN` 48 m (schnellstes Fahrzeug × längste Wiederholung + Reichweite), Zeitlimit eines Kachel-Downloads
-  20 s, `/healthz` antwortet mit 503 und `loading: true`, bis die Welt geladen ist.
+  `GROUND_MARGIN` 70 m (schnellstes Fahrzeug × längste Wiederholung + Reichweite + Aussteigen, dazu 21,3 m, so weit
+  ein Kollisionsdreieck – Kanten ≤ 32 m, nach Schwerpunkt verteilt – aus seinem Chunk ragt; bis zur letzten Korrektur
+  48 m ohne diesen Anteil), Zeitlimit eines Kachel-Downloads 20 s, `/healthz` antwortet mit 503 und `loading: true`,
+  bis die Welt geladen ist. Ein Teleport im Entwicklungsmodus an eine Stelle ohne Gelände wird ignoriert
+  (`WorldSim.canPlace`); eine Kachel, die geladen, aber nicht gebaut werden kann, gilt als fehlgeschlagen (Hinweis,
+  Wartezeit wie beim Download); eine beim Start fehlgeschlagene Kachel am Spawn wird nach der Wartezeit erneut
+  versucht, statt den Start abzubrechen.
 - Client: Gezeichnet werden die Chunks, deren GLB geladen ist; für ihre Objekte wird die ganze Kachel geholt (die
   Objekte sind ≈ 2 % davon; eine eigene Objektdatei je Chunk ist ein Vorschlag für später). Die Kartenübersicht
   enthält alle befahrbaren Straßen, Grünflächen und Plätze (keine Gebäude und Fußwege); die große Karte wechselt ab
   0,5 px/m auf die Kacheln.
 - Bekannt und bis Stufe 3 hingenommen: `syncState` des Raums prüft jeden dritten Tick jede Auto- und Rad-ID und ist
-  über die nach ID geführten Pools langsamer (Tick-p95 ohne Spieler +1…1,5 ms; unter Last kein Rückschritt). Das
-  steht am Anfang von Stufe 3 („keine Schleife über die Welt“).
+  über die nach ID geführten Pools langsamer. Das steht am Anfang von Stufe 3 („keine Schleife über die Welt“). Die
+  Tick-Zeit des Servers ist **schlechter als vorher**, im Leerlauf und unter Last (Zahlen unten); das Budget „nicht
+  mehr als 10 % schlechter“ ist nicht nachgewiesen eingehalten.
+- Tests: Rund 90 direkte Aufrufe von `testWorld` in 9 Testdateien (mit den Hilfsfunktionen, die es aufrufen, zählte
+  die Durchsicht ≈ 130 Aufrufstellen: Rad, Straßenmöbel, geparkte Räder, `physics.test`, Teile von `cars.test`,
+  Ragdoll) laufen auf einer Testwelt mit einem einzigen Höhenfeld über das ganze Raster; das Spiel baut eine solche
+  Welt nirgends mehr. Das Verhalten auf Kacheln prüfen `seam.test.ts`, `fields.test.ts`, `tiled-world.test.ts` und die
+  Kachel-Suiten der Simulation (`world-sim-tiled.test.ts`, die Kachel-Fälle von `online-session.test.ts`).
+- Die Gleichheitstests auf der echten Welt (`realWorld()`, `haveRealWorld`) laufen nur, wo `data/reference/world-s2`
+  (oder `NN_TILE_WORLD`) liegt, also auf dem Entwicklungsrechner. In der CI liegt dort keine Welt; dort werden sie
+  übersprungen, und „Gleichheit von Client und Server“ stützt sich dort nur auf die Testwelten.
 
 Gemessen (Entwicklungsrechner; „vorher“ = Stand vor Stufe 2, aus den Berichten der Aufgaben übernommen, nicht neu
-gemessen): Download vor dem Start (Weltdateien) ≈ 216 MB → 41 MB. JS-Heap nach dem Flug (38 m/s, nach einer
-Speicherbereinigung) 272–276 MB bei niedriger Qualität, 387–388 MB bei hoher; zwei Flüge nacheinander über dieselbe
-Strecke wachsen nicht (276 → 272 MB, 388 → 387 MB). Server: Start 6,2–6,6 s → 6,4 s, RSS im Leerlauf ≈ 1,8 GB →
-1,70 GB, Tick-p95 mit 60 Bots 11,80 ms → 13,2 / 13,9 ms (zwei Läufe; nach Aufgabe 7 waren es 11,04 ms – der Anstieg ist nicht untersucht, das Budget von 16,7 ms hält). Pipeline ≈ 2,1 GB / 350–400 s → 2,33 GB / 446 s. Welt
-1166 Dateien / 1664 MiB → 2290 Dateien / 1686 MiB (davon 1046 `sim`-Kacheln 192 MiB, 82 Kartendateien 19 MiB);
-Welt-Hash `3803f144a4b7`. Alle Chunk-, Modell- und Stadtbahn-GLBs sind bytegleich mit der letzten Welt im alten
-Format (`4f2df36c7e41`). Ein Flug bei niedriger Qualität hat ein Bild über 50 ms (65 ms, das erste Zeichnen eines
-Stadt-GLBs, schon vorher so); bei hoher Qualität zeichnet der Headless-Browser nur ≈ 11 Bilder/s, dort ist das
-50-ms-Maß nicht auswertbar.
+gemessen, wo nicht anders gesagt): Download vor dem Start (Weltdateien) ≈ 216 MB → 41 MB. JS-Heap nach dem Flug
+(38 m/s, nach einer Speicherbereinigung) 272–276 MB bei niedriger Qualität, 387–388 MB bei hoher; zwei Flüge
+nacheinander über dieselbe Strecke wachsen nicht (276 → 272 MB, 388 → 387 MB). Server: Start 6,2–6,6 s → 6,4 s, RSS
+im Leerlauf ≈ 1,8 GB → 1,70 GB. Pipeline ≈ 2,1 GB / 350–400 s → 2,33 GB / 446 s. Welt 1166 Dateien / 1664 MiB → 2290
+Dateien / 1686 MiB (davon 1046 `sim`-Kacheln 192 MiB, 82 Kartendateien 19 MiB); Welt-Hash `3803f144a4b7`. Alle
+Chunk-, Modell- und Stadtbahn-GLBs sind bytegleich mit der letzten Welt im alten Format (`4f2df36c7e41`).
+
+*Tick-Zeit des Servers.* Leerlauf (ohne Spieler), Tick-p95: zu Beginn der Stufe 6,3–7,1 ms, am Ende 8,8–9,0 ms. Unter
+Last ein gepaarter Vergleich (27.11.2026, derselbe Rechner): abwechselnd A = `main` (34500fc, alte Welt) und B = diese
+Stufe (de8bd30, Welt `3803f144a4b7`), je 60 Bots, 4 min, Seed 1, immer nur ein Server; der Rechner stand dabei unter
+Speicherdruck (Auslagerung durchgehend in Gebrauch, 4,6–4,8 von 6 GB). Tick-p95 (p95 der 10-s-Fenster):
+
+| Paar | A | B | B gegen A |
+|---|---|---|---|
+| 1 | 11,07 ms | 14,96 ms | +35 % |
+| 2 | 10,86 ms | 15,48 ms | +43 % |
+| 3 | 11,53 ms | 12,26 ms | +6,3 % |
+
+Mittel A 11,15 ms (Streuung 0,67 ms), B 14,23 ms (Streuung 3,22 ms). Die beiden großen Abstände fallen mit dem
+Auslagern des Server-Speichers durch das System zusammen (RSS fiel in B1 von 1155 auf 787 MB, in B2 von 1092 auf
+397 MB); nur Paar 3 lief ohne. Der Median der 10-s-Fenster ist in jedem Paar höher, im Mittel um 15 %. Im Leerlauf mit
+beiden Servern gleichzeitig: 3,7 ms (A) gegen 7,0 ms (B). Ein CPU-Profil unter Last zeigt im Mittel gleich lange Ticks
+(8,23 gegen 8,29 ms), weil die Bots andere Fahrzeuge bekommen (die IDs sind neu nummeriert) und dadurch weniger
+Fahrzeug-Arbeit anfiel. Die eigenen Mehrkosten der Stufe sind ≈ +0,75 ms je Tick: Physikschritt mit Kontakt-Hook und
+Ereignis-Queue +0,26, `syncState` +0,19, Entfernen der Körper geparkter Räder +0,11 und Rapiers
+`unmapRemovedColliders` +0,13, Zuordnung der Geländefelder +0,08 ms. Ergebnis: **Das Budget „Tick-Zeit nicht mehr als
+10 % schlechter“ ist nicht nachgewiesen eingehalten.** Die gemessenen Mehrkosten sind ≈ 9 % des mittleren Ticks; der
+saubere Vergleich (Paar 3) liegt bei +6,3 %, die beiden anderen weit darüber; ein Paar ist keine Streuung. Alle Anteile
+liegen in Code, den Stufe 3 umbaut (keine Durchläufe über die Welt in `syncState`, Körper nur nahe an Spielern).
+Bericht: `.superpowers/sdd/2026-11-27-tiled-world-stage-2-tiles/ab-loadtest.md`. (Bis dahin stand hier „unter Last
+kein Rückschritt“ und 11,80 → 13,2 / 13,9 ms aus zwei ungepaarten Läufen; das war nicht haltbar.)
+
+*Bildzeiten im Client.* **Das Maß „kein Einzelbild über 50 ms durch Laden“ ist nicht erreicht.** Ein Flug bei
+niedriger Qualität (38 m/s, 50 s) hat auf dem unbelasteten Rechner ein Bild über 50 ms: ≈ 65 ms beim ersten Zeichnen
+eines neu geladenen Stadt-GLBs. Das gab es schon vor dieser Stufe, es ist aber durch Laden verursacht. Unter Last des
+Rechners (andere Läufe nebenher) hatten 7 Bilder über 50 ms, 4 davon mit einem Kachelbau, bis 55 ms. Nach einem
+Teleport oder Neustart werden die nötigen Chunks in einem Bild gebaut, nicht in Zeitscheiben (Entscheidung T8-b);
+dieses Bild kann weit über 50 ms liegen. Bei hoher Qualität zeichnet der Headless-Browser nur ≈ 11 Bilder/s; dort ist
+das Maß nicht gemessen und nicht auswertbar.
+
+*Für Daniel zur Bestätigung* (in dieser Stufe entschieden, ändern Aussagen dieser Spezifikation):
+- **D1** Nähte: 8 Rasterpunkte Rand (217 × 217 statt 201 × 201) und genau ein Feld je Körper (Hysterese 3 m).
+- **D2** Toleranz des Naht-Tests: innerhalb 1 cm / 0,002 rad *oder* innerhalb des doppelten gemessenen
+  Rauschbodens – schwächt das Anti-Ziel „vergleichen auf 1 cm“ für diesen Test ab.
+- **T3-c** Die Bytes einer Kachel hängen vom globalen `base` ab (D3); „Unabhängigkeit von der Fläche“ gilt für die
+  dekodierte Kachel, nicht für die Datei („erhält dieselbe Datei“ ist so nicht erfüllt). Ein `base` je Kachel
+  entscheidet Stufe 3.
+- **T7-a / T7-b** Tick-Zeit: im Leerlauf +1,7…2,7 ms (6,3–7,1 → 8,8–9,0 ms), unter Last das 10-%-Budget nicht
+  nachgewiesen (A/B oben: +35 / +43 / +6,3 %, Mehrkosten ≈ 9 %), hingenommen bis Stufe 3. Kosten bis dahin: ≈ 0,75 ms
+  weniger Spielraum je Tick von 16,7 ms und mehr Empfindlichkeit auf einem Rechner mit knappem Speicher.
+- **T8-b** Ausnahme vom 50-ms-Maß: nach Teleport und Neustart werden die nötigen Chunks in einem Bild gebaut.
+- **`--transit-only`** ist schon in Stufe 2 entfallen (geplant war „bleibt bis Stufe 3“), Begründung oben.
 
 **Stufe 3 – Server lädt nach Spielern; nur Geändertes bauen.**
 Aktive Menge um Spieler, keine Schleifen über die Welt, Laden in Zeitscheiben. Die Pipeline überspringt Gebautes
@@ -365,7 +428,9 @@ damit der Bytevergleich mit der Referenzwelt erhalten bleibt; die absolute Rundu
 Stufe 2. Plan: `docs/superpowers/plans/2026-11-25-tiled-world-stage-4-terrain.md`.
 
 *Umgesetzt (25.11.2026):* Kein Pipeline-Code legt mehr ein Feld mit einem Eintrag je Rasterpunkt an (ein Test prüft
-das an den Quellen). Die Fassungen T0–T3 sind Dateien im Format von `terrain.bin` in einem Arbeitsordner je Lauf;
+das an den Quellen). Die Fassungen T0–T3 sind Dateien im Format von `terrain.bin` in einem Arbeitsordner je Lauf
+*(Nachtrag 27.11.2026: `terrain.bin` ist mit Stufe 2 als Weltdatei entfallen; das Format besteht für diese
+Arbeitsdateien der Pipeline fort)*;
 T0 entsteht Band für Band aus den DGM-Kacheln, Einschnitte, Flussbett und Aufschüttungen sind dünne Änderungen, die
 beim Schreiben der nächsten Fassung eingerechnet werden, Wasser liegt in dünnen Rastern, und jeder Leser holt sich
 Fenster (höchstens 4 Mio. Punkte, sonst Fehler) oder Punktabfragen über einen Block-Cache. Die Welt bleibt bytegleich
