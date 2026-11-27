@@ -4,6 +4,8 @@ export * from './assets/map';
 export * from './assets/collision';
 export * from './assets/terrain';
 export * from './assets/world-index';
+export * from './world/directory';
+export * from './world/simtile';
 export * from './sun';
 export * from './weather';
 export * from './transit';

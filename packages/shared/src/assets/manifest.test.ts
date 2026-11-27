@@ -1,5 +1,5 @@
 import { expect, test } from 'vitest';
-import { chunkKey, parseManifest, SIGN_Y, type WorldManifest } from './manifest';
+import { chunkKey, parseAnyManifest, parseManifest, parseManifestV3, SIGN_Y, type WorldManifest, type WorldManifestV3 } from './manifest';
 
 const valid = (): WorldManifest => ({
   version: 2,
@@ -125,4 +125,56 @@ test('manifest parse: character models, default [] and validated', () => {
   const { characterModels: _c, ...old } = valid();
   expect(parseManifest(old).characterModels).toEqual([]);
   expect(() => parseManifest({ ...valid(), characterModels: [{ variant: 'robot', file: 'x.glb', bytes: 1 }] })).toThrow();
+});
+
+const validV3 = (): WorldManifestV3 => ({
+  version: 3,
+  origin: { e: 356198, n: 5647717 },
+  chunkSize: 200,
+  chunks: [
+    { key: '0_0', ix: 0, iz: 0, glb: { file: 'chunk_0_0.glb', bytes: 1234 }, sim: { file: 'sim_0_0.bin', bytes: 99 }, cars: 3, bikes: 0, lamps: 7 },
+    { key: '1_0', ix: 1, iz: 0, glb: null, sim: { file: 'sim_1_0.bin', bytes: 50 }, cars: 0, bikes: 2, lamps: 0 },
+  ],
+  spawn: { x: 1, y: 0.12, z: 2, heading: 3 },
+  spawnBike: 2,
+  boundary: [[0, 1.5, 0], [1, 1.25, 0], [1, 1, 1]],
+  carModels: [{ type: 'smart', file: 'car_smart.glb', lod: 'car_smart_lod.glb', bytes: 7 }],
+  models: [{ id: 'DENW3', chunk: '0_0', file: 'model_a.glb', bytes: 99 }],
+  bikeModels: [{ type: 'longjohn', file: 'bike_longjohn.glb', bytes: 10 }],
+  rackModels: [{ kind: 0, file: 'rack_hoop.glb', bytes: 5 }],
+  characterModels: [{ variant: 'woman', file: 'character_woman.glb', bytes: 7 }],
+  datum: 47.3,
+  farGroundY: -9.4,
+  transit: { headway: 600, stations: [{ name: 'Ebertplatz', x: 1, y: -10, z: 2 }], tracks: [{ pts: [0, -10, 0, 10, -10, 0], stops: [{ station: 0, s: 5, side: 1 }] }], openings: [[0, 0, 1, 1]] },
+  mapTiles: { size: 1000, tiles: [{ key: '0_0', file: 'map_0_0.json', bytes: 500 }], overview: { file: 'map_overview.json', bytes: 800 } },
+  attribution: '© OpenStreetMap-Mitwirkende (ODbL)',
+});
+
+test('manifest v3 parse accepts a valid manifest (JSON round trip), transit optional', () => {
+  const m = validV3();
+  expect(parseManifestV3(JSON.parse(JSON.stringify(m)))).toEqual(m);
+  const { transit: _t, ...noTransit } = m;
+  expect(parseManifestV3(noTransit)).toEqual(noTransit);
+  expect(parseManifestV3({ ...m, spawnBike: null }).spawnBike).toBeNull();
+});
+
+test('manifest v3 parse rejects bad versions, chunks, boundary and map tiles', () => {
+  expect(() => parseManifestV3({ ...validV3(), version: 2 })).toThrow();
+  expect(() => parseManifestV3(valid())).toThrow();
+  const chunk = validV3().chunks[0]!;
+  expect(() => parseManifestV3({ ...validV3(), chunks: [{ ...chunk, sim: null }] })).toThrow();
+  expect(() => parseManifestV3({ ...validV3(), chunks: [{ ...chunk, cars: -1 }] })).toThrow();
+  expect(() => parseManifestV3({ ...validV3(), chunks: [{ ...chunk, lamps: 1.5 }] })).toThrow();
+  expect(() => parseManifestV3({ ...validV3(), chunks: [{ ...chunk, key: '1_1' }] })).toThrow();
+  expect(() => parseManifestV3({ ...validV3(), boundary: [[0, 0]] })).toThrow();
+  expect(() => parseManifestV3({ ...validV3(), mapTiles: { ...validV3().mapTiles, size: 500 } })).toThrow();
+  expect(() => parseManifestV3({ ...validV3(), spawnBike: undefined })).toThrow();
+  const { carModels: _c, ...noCars } = validV3();
+  expect(() => parseManifestV3(noCars)).toThrow();
+});
+
+test('parseAnyManifest discriminates on version', () => {
+  expect(parseAnyManifest(JSON.parse(JSON.stringify(valid())))).toEqual(valid());
+  expect(parseAnyManifest(JSON.parse(JSON.stringify(validV3())))).toEqual(validV3());
+  expect(() => parseAnyManifest({ ...valid(), version: 4 })).toThrow(/version/);
 });

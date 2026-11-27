@@ -1,6 +1,7 @@
 import { BIKE_TYPES, type BikeType } from '../physics/biketypes';
 import { CAR_TYPES, type CarType } from '../physics/cartypes';
 import type { Transit } from '../transit';
+import type { ChunkEntry } from '../world/directory';
 
 /** Player character models (data/models/character, character_<variant>.glb). */
 export const CHARACTER_VARIANTS = ['man', 'woman'] as const;
@@ -106,6 +107,34 @@ export type WorldManifest = {
   attribution: string;
 };
 
+/**
+ * World manifest version 3 (tiled world): only what is world-wide. Terrain, collision and the objects (lamps, trees,
+ * parked cars, bikes, racks, shops, tram stops) live in the chunks' sim tiles (world/simtile.ts); `chunks` is the chunk
+ * directory (world/directory.ts) in pipeline order (iz, then ix), which defines the ids of cars, bikes and lamps.
+ * boundary: the play area's outline with the terrain height at each point (local y). spawnBike: id of the bike at the
+ * spawn (null when there is none). mapTiles: the map in 1 km tiles (key 'kx_kz' of the tile containing x/1000, z/1000)
+ * plus an overview for the zoomed-out map. The other fields are as in WorldManifest.
+ */
+export type WorldManifestV3 = {
+  version: 3;
+  origin: { e: number; n: number };
+  chunkSize: 200;
+  chunks: ChunkEntry[];
+  spawn: { x: number; y: number; z: number; heading: number };
+  spawnBike: number | null;
+  boundary: [number, number, number][];
+  carModels: WorldManifest['carModels'];
+  models: WorldManifest['models'];
+  bikeModels: WorldManifest['bikeModels'];
+  rackModels: WorldManifest['rackModels'];
+  characterModels: WorldManifest['characterModels'];
+  datum: number;
+  farGroundY: number;
+  transit?: Transit;
+  mapTiles: { size: 1000; tiles: { key: string; file: string; bytes: number }[]; overview: { file: string; bytes: number } };
+  attribution: string;
+};
+
 /** Chunk key 'ix_iz' of the chunk containing world point (x, z). */
 export const chunkKey = (x: number, z: number): string => `${Math.floor(x / CHUNK_SIZE)}_${Math.floor(z / CHUNK_SIZE)}`;
 
@@ -180,16 +209,8 @@ export function parseManifest(json: unknown): WorldManifest {
       }
       return c;
     }),
-    carModels: o.carModels === undefined ? [] : arr(o.carModels, 'carModels', (v, p) => {
-      const c = obj(v, p);
-      const type = str(c.type, `${p}.type`);
-      if (!(CAR_TYPES as readonly string[]).includes(type)) fail(`${p}.type`, `must be one of ${CAR_TYPES.join(', ')}`);
-      return { type: type as CarType, file: str(c.file, `${p}.file`), lod: str(c.lod, `${p}.lod`), bytes: num(c.bytes, `${p}.bytes`) };
-    }),
-    models: o.models === undefined ? [] : arr(o.models, 'models', (v, p) => {
-      const x = obj(v, p);
-      return { id: str(x.id, `${p}.id`), chunk: str(x.chunk, `${p}.chunk`), file: str(x.file, `${p}.file`), bytes: num(x.bytes, `${p}.bytes`) };
-    }),
+    carModels: o.carModels === undefined ? [] : arr(o.carModels, 'carModels', carModel),
+    models: o.models === undefined ? [] : arr(o.models, 'models', model),
     bikeRacks: o.bikeRacks === undefined ? [] : arr(o.bikeRacks, 'bikeRacks', (v, p) => {
       const r = nums(v, p, ['x', 'z', 'heading', 'kind']);
       if (r.kind !== 0 && r.kind !== 1) fail(`${p}.kind`, 'must be 0 or 1');
@@ -202,24 +223,9 @@ export function parseManifest(json: unknown): WorldManifest {
       if (down !== undefined && typeof down !== 'boolean') fail(`${p}.down`, 'must be a boolean');
       return down ? { ...b, down: true } : b;
     }),
-    bikeModels: o.bikeModels === undefined ? [] : arr(o.bikeModels, 'bikeModels', (v, p) => {
-      const b = obj(v, p);
-      const type = str(b.type, `${p}.type`);
-      if (!(BIKE_TYPES as readonly string[]).includes(type)) fail(`${p}.type`, `must be one of ${BIKE_TYPES.join(', ')}`);
-      return { type: type as BikeType, file: str(b.file, `${p}.file`), bytes: num(b.bytes, `${p}.bytes`) };
-    }),
-    rackModels: o.rackModels === undefined ? [] : arr(o.rackModels, 'rackModels', (v, p) => {
-      const r = obj(v, p);
-      const kind = num(r.kind, `${p}.kind`);
-      if (kind !== 0 && kind !== 1) fail(`${p}.kind`, 'must be 0 or 1');
-      return { kind: kind as 0 | 1, file: str(r.file, `${p}.file`), bytes: num(r.bytes, `${p}.bytes`) };
-    }),
-    characterModels: o.characterModels === undefined ? [] : arr(o.characterModels, 'characterModels', (v, p) => {
-      const c = obj(v, p);
-      const variant = str(c.variant, `${p}.variant`);
-      if (!(CHARACTER_VARIANTS as readonly string[]).includes(variant)) fail(`${p}.variant`, `must be one of ${CHARACTER_VARIANTS.join(', ')}`);
-      return { variant: variant as CharacterVariant, file: str(c.file, `${p}.file`), bytes: num(c.bytes, `${p}.bytes`) };
-    }),
+    bikeModels: o.bikeModels === undefined ? [] : arr(o.bikeModels, 'bikeModels', bikeModel),
+    rackModels: o.rackModels === undefined ? [] : arr(o.rackModels, 'rackModels', rackModel),
+    characterModels: o.characterModels === undefined ? [] : arr(o.characterModels, 'characterModels', characterModel),
     terrain: { file: 'terrain.bin', bytes: num(t.bytes, 'terrain.bytes') },
     datum: num(o.datum, 'datum'),
     farGroundY: num(o.farGroundY, 'farGroundY'),
@@ -229,6 +235,101 @@ export function parseManifest(json: unknown): WorldManifest {
     }),
     attribution: str(o.attribution, 'attribution'),
   };
+}
+
+function carModel(v: unknown, p: string): WorldManifest['carModels'][number] {
+  const c = obj(v, p);
+  const type = str(c.type, `${p}.type`);
+  if (!(CAR_TYPES as readonly string[]).includes(type)) fail(`${p}.type`, `must be one of ${CAR_TYPES.join(', ')}`);
+  return { type: type as CarType, file: str(c.file, `${p}.file`), lod: str(c.lod, `${p}.lod`), bytes: num(c.bytes, `${p}.bytes`) };
+}
+function model(v: unknown, p: string): WorldManifest['models'][number] {
+  const x = obj(v, p);
+  return { id: str(x.id, `${p}.id`), chunk: str(x.chunk, `${p}.chunk`), file: str(x.file, `${p}.file`), bytes: num(x.bytes, `${p}.bytes`) };
+}
+function bikeModel(v: unknown, p: string): WorldManifest['bikeModels'][number] {
+  const b = obj(v, p);
+  const type = str(b.type, `${p}.type`);
+  if (!(BIKE_TYPES as readonly string[]).includes(type)) fail(`${p}.type`, `must be one of ${BIKE_TYPES.join(', ')}`);
+  return { type: type as BikeType, file: str(b.file, `${p}.file`), bytes: num(b.bytes, `${p}.bytes`) };
+}
+function rackModel(v: unknown, p: string): WorldManifest['rackModels'][number] {
+  const r = obj(v, p);
+  const kind = num(r.kind, `${p}.kind`);
+  if (kind !== 0 && kind !== 1) fail(`${p}.kind`, 'must be 0 or 1');
+  return { kind: kind as 0 | 1, file: str(r.file, `${p}.file`), bytes: num(r.bytes, `${p}.bytes`) };
+}
+function characterModel(v: unknown, p: string): WorldManifest['characterModels'][number] {
+  const c = obj(v, p);
+  const variant = str(c.variant, `${p}.variant`);
+  if (!(CHARACTER_VARIANTS as readonly string[]).includes(variant)) fail(`${p}.variant`, `must be one of ${CHARACTER_VARIANTS.join(', ')}`);
+  return { variant: variant as CharacterVariant, file: str(c.file, `${p}.file`), bytes: num(c.bytes, `${p}.bytes`) };
+}
+const fileRef = (v: unknown, p: string): { file: string; bytes: number } => {
+  const f = obj(v, p);
+  return { file: str(f.file, `${p}.file`), bytes: num(f.bytes, `${p}.bytes`) };
+};
+const count = (v: unknown, p: string): number => {
+  const n = num(v, p);
+  if (!Number.isInteger(n) || n < 0) fail(p, 'must be a non-negative integer');
+  return n;
+};
+function chunkEntry(v: unknown, p: string): ChunkEntry {
+  const c = obj(v, p);
+  const ix = num(c.ix, `${p}.ix`), iz = num(c.iz, `${p}.iz`), key = str(c.key, `${p}.key`);
+  if (!Number.isInteger(ix) || !Number.isInteger(iz)) fail(p, 'ix and iz must be integers');
+  if (key !== `${ix}_${iz}`) fail(`${p}.key`, `must be '${ix}_${iz}'`);
+  return {
+    key, ix, iz,
+    glb: c.glb === null ? null : fileRef(c.glb, `${p}.glb`),
+    sim: fileRef(c.sim, `${p}.sim`),
+    cars: count(c.cars, `${p}.cars`), bikes: count(c.bikes, `${p}.bikes`), lamps: count(c.lamps, `${p}.lamps`),
+  };
+}
+
+/** Validates parsed JSON against the version 3 manifest schema; throws on any mismatch. */
+export function parseManifestV3(json: unknown): WorldManifestV3 {
+  const o = obj(json, 'manifest');
+  if (o.version !== 3) fail('version', 'must be 3');
+  if (o.chunkSize !== CHUNK_SIZE) fail('chunkSize', `must be ${CHUNK_SIZE}`);
+  const spawnBike = o.spawnBike === null ? null : count(o.spawnBike, 'spawnBike');
+  const mt = obj(o.mapTiles, 'mapTiles');
+  if (mt.size !== 1000) fail('mapTiles.size', 'must be 1000');
+  return {
+    version: 3,
+    origin: nums(o.origin, 'origin', ['e', 'n']),
+    chunkSize: CHUNK_SIZE,
+    chunks: arr(o.chunks, 'chunks', chunkEntry),
+    spawn: nums(o.spawn, 'spawn', ['x', 'y', 'z', 'heading']),
+    spawnBike,
+    boundary: arr(o.boundary, 'boundary', (v, p) => {
+      const a = arr(v, p, num);
+      if (a.length !== 3) fail(p, 'must be [x, y, z]');
+      return [a[0]!, a[1]!, a[2]!] as [number, number, number];
+    }),
+    carModels: arr(o.carModels, 'carModels', carModel),
+    models: arr(o.models, 'models', model),
+    bikeModels: arr(o.bikeModels, 'bikeModels', bikeModel),
+    rackModels: arr(o.rackModels, 'rackModels', rackModel),
+    characterModels: arr(o.characterModels, 'characterModels', characterModel),
+    datum: num(o.datum, 'datum'),
+    farGroundY: num(o.farGroundY, 'farGroundY'),
+    ...(o.transit === undefined ? {} : { transit: parseTransit(o.transit) }),
+    mapTiles: {
+      size: 1000,
+      tiles: arr(mt.tiles, 'mapTiles.tiles', (v, p) => ({ key: str(obj(v, p).key, `${p}.key`), ...fileRef(v, p) })),
+      overview: fileRef(mt.overview, 'mapTiles.overview'),
+    },
+    attribution: str(o.attribution, 'attribution'),
+  };
+}
+
+/** Parses a version 2 or 3 manifest (discriminated on `version`). */
+export function parseAnyManifest(json: unknown): WorldManifest | WorldManifestV3 {
+  const v = obj(json, 'manifest').version;
+  if (v === 2) return parseManifest(json);
+  if (v === 3) return parseManifestV3(json);
+  return fail('version', 'must be 2 or 3');
 }
 
 function parseTimetable(v: unknown, p: string): NonNullable<Transit['tracks'][number]['timetable']> {
