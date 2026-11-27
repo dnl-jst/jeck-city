@@ -70,7 +70,7 @@ describe('mapTiles', () => {
 });
 
 describe('mapOverview', () => {
-  it('holds bounds, boundary, water, tram, tram stops and the main roads only', () => {
+  it('holds bounds, boundary, water, tram, tram stops, greens, squares and the roads down to service ones; no buildings, no paths', () => {
     const o = mapOverview(map);
     expect(o.bounds).toEqual(map.bounds);
     expect(o.boundary).toEqual(map.boundary);
@@ -78,7 +78,10 @@ describe('mapOverview', () => {
     expect(o.tram).toEqual(map.tram);
     expect(o.tramStops).toEqual(map.tramStops);
     expect(o.roads).toEqual(map.roads.filter((r) => OVERVIEW_ROAD_KINDS.includes(r.kind)));
-    expect(o.roads.map((r) => r.kind)).toEqual(['primary', 'secondary']);
-    expect([o.buildings, o.greens, o.squares]).toEqual([[], [], []]);
+    expect(o.roads.map((r) => r.kind)).toEqual(['primary', 'secondary', 'service']);
+    expect(OVERVIEW_ROAD_KINDS).toEqual(['primary', 'secondary', 'tertiary', 'residential', 'unclassified', 'living_street', 'pedestrian', 'service']);
+    expect(o.greens).toEqual(map.greens);
+    expect(o.squares).toEqual(map.squares);
+    expect(o.buildings).toEqual([]);
   });
 });

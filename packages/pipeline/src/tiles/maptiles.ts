@@ -3,11 +3,11 @@ import { parseMapData, type MapData } from '@nn/shared';
 /** Side of a map tile (m). */
 export const MAP_TILE = 1000;
 /**
- * Road kinds in map_overview.json (the zoomed-out big map): those the map style draws widest when zoomed out
- * (client map/style.ts: minPx ≥ 2). Today the client draws every kind at every scale; the overview keeps the main
- * roads only, the tiles carry all of them.
+ * Road kinds in map_overview.json (the zoomed-out big map and the minimap's stand-in for a tile still loading): the
+ * street network down to service roads, as the client draws it at every scale (map/style.ts: minPx ≥ 1); footways,
+ * paths and cycleways (1 px lines when zoomed out, 0.9 MB) come with the tiles only.
  */
-export const OVERVIEW_ROAD_KINDS: readonly string[] = ['primary', 'secondary', 'tertiary'];
+export const OVERVIEW_ROAD_KINDS: readonly string[] = ['primary', 'secondary', 'tertiary', 'residential', 'unclassified', 'living_street', 'pedestrian', 'service'];
 export const MAP_OVERVIEW_FILE = 'map_overview.json';
 export const mapTileFile = (key: string): string => `map_${key}.json`;
 
@@ -61,10 +61,13 @@ export function mapTiles(map: MapData): Map<string, MapData> {
   return out;
 }
 
-/** The zoomed-out map: bounds, boundary, water, tram and tram stops whole, roads of OVERVIEW_ROAD_KINDS; no buildings, greens or squares. */
+/**
+ * The zoomed-out map: bounds, boundary, water, greens, squares, tram and tram stops whole, roads of OVERVIEW_ROAD_KINDS;
+ * no buildings (12.9 of map.json's 15.7 MB).
+ */
 export function mapOverview(map: MapData): MapData {
   return parseMapData({
     version: 1, bounds: map.bounds, boundary: map.boundary, roads: map.roads.filter((r) => OVERVIEW_ROAD_KINDS.includes(r.kind)),
-    buildings: [], greens: [], water: map.water, squares: [], tram: map.tram, tramStops: map.tramStops,
+    buildings: [], greens: map.greens, water: map.water, squares: map.squares, tram: map.tram, tramStops: map.tramStops,
   });
 }
