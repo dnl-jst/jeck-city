@@ -1,0 +1,217 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import {
+  BikeRacks, chunkKey, chunkPieces, ChunkDirectory, CHUNK_SIZE, createPhysicsWorld, decodeSimTile, heightAt as sharedHeightAt, MAX_PIECE_TRIANGLES, ParkedBikes,
+  parkedPose, parseManifestV3, prepareCollision, simTileFile, TERRAIN_RING, type ChunkEntry, type SimTile, type WorldManifest,
+} from '@nn/shared';
+import { assignObjects } from './objects.js';
+import { buildSimTiles, chunkCollision, manifestV3, tileCollision, tileTerrain } from './simtiles.js';
+import { synthWorld, type SynthWorld } from './world.test-util.js';
+
+let dir: string;
+let small: SynthWorld, large: SynthWorld;
+let built: Map<string, { entry: ChunkEntry; data: ArrayBuffer; tile: SimTile }>;
+let builtLarge: Map<string, { entry: ChunkEntry; data: ArrayBuffer; tile: SimTile }>;
+
+async function buildAll(w: SynthWorld): Promise<Map<string, { entry: ChunkEntry; data: ArrayBuffer; tile: SimTile }>> {
+  const out = new Map<string, { entry: ChunkEntry; data: ArrayBuffer; tile: SimTile }>();
+  const input = { terrain: w.file, collision: tileCollision(w.collision).chunks, objects: assignObjects(w.objects).chunks, glbs: w.glbs };
+  for await (const t of buildSimTiles(input)) out.set(t.entry.key, { ...t, tile: decodeSimTile(t.data) });
+  return out;
+}
+
+beforeAll(async () => {
+  dir = mkdtempSync(join(tmpdir(), 'nn-tiles-'));
+  small = synthWorld(dir, 0, 0, 2, 2);
+  large = synthWorld(dir, -1, -1, 3, 3);
+  built = await buildAll(small);
+  builtLarge = await buildAll(large);
+}, 60_000);
+afterAll(() => {
+  small?.file.close();
+  large?.file.close();
+  rmSync(dir, { recursive: true, force: true });
+});
+
+const bits = (a: Float32Array) => Array.from(new Uint32Array(a.buffer, a.byteOffset, a.length));
+
+describe('sim tiles: terrain', () => {
+  it('a tile holds file.window of its cells plus TERRAIN_RING, clipped at the terrain’s edge, decoded bit-identically', () => {
+    for (const [key, { tile }] of built) {
+      const [ix, iz] = key.split('_').map(Number) as [number, number];
+      const c0 = ix * CHUNK_SIZE - TERRAIN_RING, c1 = ix * CHUNK_SIZE + CHUNK_SIZE + TERRAIN_RING;
+      const r0 = iz * CHUNK_SIZE - TERRAIN_RING, r1 = iz * CHUNK_SIZE + CHUNK_SIZE + TERRAIN_RING;
+      const w = small.file.window(c0, r0, c1, r1); // (the small world's grid starts at 0, 0)
+      expect([tile.terrain.x0, tile.terrain.z0, tile.terrain.cols, tile.terrain.rows, tile.terrain.datum]).toEqual([w.x0, w.z0, w.cols, w.rows, w.datum]);
+      expect(bits(tile.terrain.heights)).toEqual(bits(w.heights));
+    }
+    expect(built.get('1_1')!.tile.terrain.cols).toBe(217);
+    expect([built.get('0_0')!.tile.terrain.x0, built.get('0_0')!.tile.terrain.cols]).toEqual([0, 209]);
+    expect(built.get('2_2')!.tile.terrain.cols).toBe(209);
+  });
+
+  it('a chunk beside the grid has an empty terrain', () => {
+    const t = tileTerrain(small.file, 5, 0);
+    expect([t.cols, t.rows, t.heights.length]).toEqual([0, 0, 0]);
+  });
+});
+
+describe('sim tiles: collision', () => {
+  it('grouping by chunk once gives what chunkPieces gives per chunk', () => {
+    const prepared = prepareCollision(small.collision.vertices, small.collision.indices);
+    const groups = chunkCollision(prepared);
+    const keys = new Set(prepared.pieces.map((p) => `${Math.floor(p.x0 / CHUNK_SIZE)}_${Math.floor(p.z0 / CHUNK_SIZE)}`));
+    expect([...groups.keys()].sort()).toEqual([...keys].sort());
+    for (const [key, g] of groups) {
+      const [ix, iz] = key.split('_').map(Number) as [number, number];
+      expect(g).toEqual(chunkPieces(prepared, ix, iz));
+    }
+  });
+
+  it('the tiles hold every prepared triangle once, on the 1 cm lattice, none of zero area, pieces ≤ 1500 triangles', () => {
+    const prepared = prepareCollision(small.collision.vertices, small.collision.indices);
+    const { chunks, dropped, triangles } = tileCollision(small.collision);
+    expect(dropped).toBe(0);
+    let n = 0;
+    for (const [key, { tile }] of built) {
+      const mine = chunks.get(key);
+      expect(bits(tile.vertices)).toEqual(bits(mine?.vertices ?? new Float32Array()));
+      expect(tile.pieces.map((p) => [p.x0, p.z0, p.size, [...p.idx]])).toEqual((mine?.pieces ?? []).map((p) => [p.x0, p.z0, p.size, [...p.idx]]));
+      for (const p of tile.pieces) {
+        expect(p.idx.length / 3).toBeLessThanOrEqual(MAX_PIECE_TRIANGLES);
+        expect(`${Math.floor(p.x0 / CHUNK_SIZE)}_${Math.floor(p.z0 / CHUNK_SIZE)}`).toBe(key);
+        n += p.idx.length / 3;
+        const v = tile.vertices;
+        for (let t = 0; t < p.idx.length; t += 3) {
+          const a = 3 * p.idx[t]!, b = 3 * p.idx[t + 1]!, c = 3 * p.idx[t + 2]!;
+          const ux = v[b]! - v[a]!, uy = v[b + 1]! - v[a + 1]!, uz = v[b + 2]! - v[a + 2]!, wx = v[c]! - v[a]!, wy = v[c + 1]! - v[a + 1]!, wz = v[c + 2]! - v[a + 2]!;
+          expect(uy * wz - uz * wy !== 0 || uz * wx - ux * wz !== 0 || ux * wy - uy * wx !== 0).toBe(true);
+        }
+      }
+      for (const x of tile.vertices) expect(Math.fround(Math.round(x * 100) / 100)).toBe(x);
+    }
+    const all = prepared.pieces.reduce((s, p) => s + p.idx.length / 3, 0);
+    expect(n).toBe(all);
+    expect(triangles).toBe(all);
+    expect(prepared.pieces.some((p) => p.size < 100)).toBe(true); // (the dense patch is split)
+  });
+});
+
+describe('sim tiles: objects', () => {
+  it('the sums of the counts over all tiles equal the planned lists', () => {
+    const tiles = [...built.values()].map((b) => b.tile.objects);
+    const sum = (f: (o: SimTile['objects']) => number) => tiles.reduce((s, o) => s + f(o), 0);
+    const p = small.objects;
+    expect([sum((o) => o.lamps.length), sum((o) => o.trees.length), sum((o) => o.parked.length), sum((o) => o.bikes.length), sum((o) => o.racks.length), sum((o) => o.shops.length), sum((o) => o.tramStops.length)])
+      .toEqual([p.lamps.length, p.trees.length, p.parked.length, p.bikes.length, p.bikeRacks.length, p.shops.length, p.tramStops.length]);
+    for (const { entry, tile } of built.values()) {
+      expect([entry.cars, entry.bikes, entry.lamps]).toEqual([tile.objects.parked.length, tile.objects.bikes.length, tile.objects.lamps.length]);
+      for (const o of [...tile.objects.lamps, ...tile.objects.trees, ...tile.objects.parked, ...tile.objects.bikes, ...tile.objects.racks, ...tile.objects.shops, ...tile.objects.tramStops])
+        expect(chunkKey(o.x, o.z)).toBe(entry.key);
+    }
+  });
+
+  it('an object on a chunk line is in one tile: the chunk it starts', () => {
+    expect(built.get('1_0')!.tile.objects.lamps.filter((l) => l.x === 200 && l.z === 100)).toHaveLength(1);
+    expect(built.get('0_0')!.tile.objects.lamps.filter((l) => l.z === 100).map((l) => l.x)).toEqual([199.99]);
+    expect(built.get('2_1')!.tile.objects.parked.map((c) => c.x)).toEqual([400]);
+    expect(built.get('1_1')!.tile.objects.parked).toEqual([]);
+  });
+
+  it('heights and poses equal what the server computes today (heightAt, parkedPose, surfaceBelow on kerb, deck and terrain)', async () => {
+    const pw = await createPhysicsWorld(small.collision, small.grid);
+    const tiles = [...built.values()].map((b) => b.tile.objects);
+    const mm = (v: number) => Math.round(v * 1000) / 1000 + 0;
+    const g = small.grid;
+    for (const o of tiles) {
+      for (const l of [...o.lamps, ...o.trees, ...o.tramStops]) expect(l.y).toBe(mm(sharedHeightAt(g, l.x, l.z)));
+      for (const c of o.parked) {
+        const p = parkedPose(c.x, c.z, c.heading, g);
+        expect([c.y, c.qx, c.qy, c.qz, c.qw]).toEqual([mm(p.y), Math.fround(p.qx), Math.fround(p.qy), Math.fround(p.qz), Math.fround(p.qw)]);
+      }
+    }
+    // the server: BikeRacks and ParkedBikes on the whole city and terrain
+    const racks = tiles.flatMap((o) => o.racks), bikes = tiles.flatMap((o) => o.bikes);
+    const serverRacks = new BikeRacks(pw, racks.map((r) => ({ x: r.x, z: r.z, heading: r.heading, kind: r.kind as 0 | 1 })), g).ys;
+    const serverBikes = new ParkedBikes(pw, bikes.map((b) => ({ x: b.x, z: b.z, heading: b.heading, type: b.type, color: b.color, down: b.down })), g).poses.map((p) => p.y);
+    // (the same triangles and heights; Rapier's ray against another split of them may differ in the last bits)
+    racks.forEach((r, i) => expect(Math.abs(r.y - serverRacks[i]!)).toBeLessThanOrEqual(0.0005 + 1e-6));
+    bikes.forEach((b, i) => expect(Math.abs(b.y - serverBikes[i]!)).toBeLessThanOrEqual(0.0005 + 1e-6));
+    // and they stand where the fixture put them: on the sidewalk, the low deck, the terrain under the high deck
+    const ground = (x: number, z: number) => sharedHeightAt(g, x, z);
+    const at = (x: number, z: number) => bikes.find((b) => b.x === x && b.z === z)!;
+    expect(at(199.5, 256.25).y - ground(199.5, 256.25)).toBeCloseTo(0.12, 2);
+    expect(at(331.25, 325.75).y - ground(331.25, 325.75)).toBeGreaterThan(0.5);
+    expect(at(360.5, 361.5).y).toBeCloseTo(ground(360.5, 361.5), 3);
+    expect(racks.find((r) => r.x === 201.25)!.y - ground(201.25, 255.5)).toBeCloseTo(0.12, 2);
+    expect(racks.find((r) => r.x === 330.5)!.y - ground(330.5, 330.5)).toBeGreaterThan(0.5);
+    pw.world.free();
+  });
+});
+
+describe('sim tiles: directory', () => {
+  it('every chunk with a GLB, collision or an object, in iz then ix order; glb null without one', () => {
+    const keys = [...built.keys()];
+    const order = keys.map((k) => k.split('_').map(Number) as [number, number]);
+    expect(order).toEqual([...order].sort((a, b) => a[1] - b[1] || a[0] - b[0]));
+    expect(keys.length).toBe(9);
+    expect(built.get('2_0')!.entry.glb).toBeNull();
+    expect(built.get('1_1')!.entry.glb).toEqual({ file: 'chunk_1_1.glb', bytes: 1008 });
+    for (const { entry, data } of built.values()) expect(entry.sim).toEqual({ file: simTileFile(entry.ix, entry.iz), bytes: data.byteLength });
+    const d = new ChunkDirectory([...built.values()].map((b) => b.entry));
+    expect(d.total('bike')).toBe(small.objects.bikes.length);
+    // a chunk without a GLB but with objects or collision only
+  });
+
+  it('a chunk with objects only (beside the terrain) gets an entry without a GLB', async () => {
+    const only = { terrain: small.file, collision: new Map(), objects: assignObjects({ ...small.objects, lamps: [[1234, 50]], trees: [], tramStops: [], shops: [], bikeRacks: [], bikes: [], parked: [] }).chunks, glbs: new Map() };
+    const got: ChunkEntry[] = [];
+    for await (const t of buildSimTiles(only)) got.push(t.entry);
+    expect(got.map((e) => [e.key, e.glb, e.lamps])).toEqual([['6_0', null, 1]]);
+  });
+});
+
+describe('sim tiles: independence from the area', () => {
+  it('the same chunk in a small and in a larger world gives the same bytes', () => {
+    expect(large.file.base).toBe(small.file.base); // (D3: a tile stores the terrain file's base)
+    expect(builtLarge.size).toBe(25);
+    expect(new Uint8Array(builtLarge.get('1_1')!.data)).toEqual(new Uint8Array(built.get('1_1')!.data));
+    // the outer chunks of the small world are cut at its edge, so only the centre is comparable
+    expect(new Uint8Array(builtLarge.get('0_1')!.data)).not.toEqual(new Uint8Array(built.get('0_1')!.data));
+  });
+
+  it('a lone chunk without neighbours works', async () => {
+    const lone = synthWorld(dir, 0, 0, 0, 0);
+    try {
+      const objects = assignObjects({ ...lone.objects, bikes: [{ x: 50.5, z: 60.5, heading: 0, type: 0, color: 1 }] }).chunks;
+      const collision = tileCollision(lone.collision).chunks;
+      const input = { terrain: lone.file, collision: new Map([['0_0', collision.get('0_0')!]]), objects: new Map([['0_0', objects.get('0_0')!]]), glbs: new Map() };
+      const got: SimTile[] = [];
+      for await (const t of buildSimTiles(input)) got.push(decodeSimTile(t.data));
+      expect(got.map((t) => [t.ix, t.iz, t.terrain.cols, t.terrain.rows])).toEqual([[0, 0, 201, 201]]);
+      expect(got[0]!.objects.bikes[0]!.y).toBeCloseTo(sharedHeightAt(lone.grid, 50.5, 60.5), 3);
+    } finally {
+      lone.file.close();
+    }
+  });
+});
+
+describe('manifestV3', () => {
+  it('keeps the world-wide fields of the version 2 manifest, adds the directory, spawnBike, boundary heights and map tiles', () => {
+    const v2: WorldManifest = {
+      version: 2, origin: { e: 1, n: 2 }, chunkSize: 200, chunks: [], spawn: { x: 1, y: 2, z: 3, heading: 0.5 }, boundary: [[0, 0], [10, 0], [10, 10]],
+      lamps: [[1, 1]], trees: [], tramStops: [], shops: [], parked: [], carModels: [], models: [{ id: 'm', chunk: '0_0', file: 'model_m.glb', bytes: 3 }],
+      bikeRacks: [], bikes: [], bikeModels: [], rackModels: [], characterModels: [], terrain: { file: 'terrain.bin', bytes: 9 }, datum: 42, farGroundY: 1.5,
+      transitCollision: { file: 'transit-collision.bin', bytes: 4 }, attribution: '©',
+    };
+    const chunks = [...built.values()].map((b) => b.entry);
+    const mapTiles = { size: 1000 as const, tiles: [{ key: '0_0', file: 'map_0_0.json', bytes: 5 }], overview: { file: 'map_overview.json', bytes: 6 } };
+    const m = manifestV3(v2, { chunks, spawnBike: 3, boundary: [[0, 1.25, 0], [10, 2, 0], [10, 3, 10]], mapTiles });
+    expect(parseManifestV3(JSON.parse(JSON.stringify(m)))).toEqual(m);
+    expect(m).toMatchObject({ version: 3, origin: v2.origin, spawn: v2.spawn, spawnBike: 3, models: v2.models, datum: 42, farGroundY: 1.5, attribution: '©', mapTiles, chunks });
+    for (const k of ['lamps', 'trees', 'parked', 'bikes', 'bikeRacks', 'shops', 'tramStops', 'terrain', 'transitCollision']) expect(m).not.toHaveProperty(k);
+    expect(m).not.toHaveProperty('transit');
+  });
+});
