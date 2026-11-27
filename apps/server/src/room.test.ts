@@ -290,6 +290,41 @@ describe.skipIf(!haveAssets)(haveAssets ? 'nippes room' : `nippes room [SKIPPED:
     await leaveAll();
   });
 
+  it('devTeleport to a spot without terrain (outside the world, a 0 × 0 chunk, a clipped tile\'s missing part) is ignored: the player stays, the room keeps ticking', async () => {
+    const a = await join('Anna');
+    const wa = watch(a);
+    await until(() => !!wa.last);
+    const sim = srv.room.sim, tw = sim.tiled!, slot = slotOf(a);
+    /** Points every 10 m inside a chunk's square. */
+    const inside = (e: { ix: number; iz: number }) => {
+      const out: { x: number; z: number }[] = [];
+      for (let u = 5; u < 200; u += 10) for (let v = 5; v < 200; v += 10) out.push({ x: e.ix * 200 + u, z: e.iz * 200 + v });
+      return out;
+    };
+    const covered = (p: { x: number; z: number }) => tw.fields.covers(p.x, p.z);
+    const empty = tw.dir.chunks.find((e) => inside(e).every((p) => !covered(p)))!;
+    const clipped = tw.dir.chunks.map(inside).find((ps) => ps.some(covered) && ps.some((p) => !covered(p)))!;
+    expect(empty).toBeDefined();
+    expect(clipped).toBeDefined();
+    const targets = [{ x: 1e6, z: -1e6 }, inside(empty)[200]!, clipped.find((p) => !covered(p))!];
+    for (const p of targets) {
+      const before = sim.player(slot).pos;
+      teleport(a, p.x, p.z);
+      await sleep(150);
+      expect(sim.hasPlayer(slot)).toBe(true);
+      const now = sim.player(slot).pos;
+      expect(Math.hypot(now.x - before.x, now.z - before.z)).toBeLessThan(0.5);
+    }
+    const tick = wa.last!.serverTick;
+    await sleep(300);
+    expect(wa.last!.serverTick).toBeGreaterThan(tick + 10);
+    // a valid teleport afterwards still lands
+    const sp = sim.spawn;
+    teleport(a, sp.x + 3, sp.z);
+    await until(() => Math.hypot(sim.player(slot).pos.x - sp.x - 3, sim.player(slot).pos.z - sp.z) < 1);
+    await leaveAll();
+  });
+
   it('enter is exclusive', async () => {
     const a = await join('Anna'), b = await join('Bert');
     const { x, z } = besideCar(2);

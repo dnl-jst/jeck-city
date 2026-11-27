@@ -571,13 +571,15 @@ Promise.all([worldInit, loadSim(), loadMap(), connect(), drawTilesLoad]).then(as
   const me0 = conn ? conn.welcome.slot : OFFLINE_ME;
   const gate = (): boolean => { const p = sim.player(me0).pos; return tiles.groundAt(p.x, p.z); };
   let offlineSession: OfflineSession | null = null;
+  // (a ?cam spot without terrain under it: the figure starts at the spawn, as without ?cam)
+  const startAt = start && sim.canPlace(start.x, start.z) ? start : undefined;
   if (conn) {
     // online, ?cam / fly / write hooks need a dev-mode server (?cam then teleports once)
-    sim.addPlayer(conn.welcome.slot, devCam ? start : undefined);
+    sim.addPlayer(conn.welcome.slot, devCam ? startAt : undefined);
     if (devCam) conn.sendTeleport(devCam.x, devCam.z);
     session = onlineSession = new OnlineSession(sim, conn, { gate, want: (kind, id) => void adopter.want(kind, id) });
   } else {
-    sim.addPlayer(OFFLINE_ME, start);
+    sim.addPlayer(OFFLINE_ME, startAt);
     session = offlineSession = new OfflineSession(sim, OFFLINE_ME, gate);
     // offline with ?time=HH:MM: the trains' timetable runs from that time of today (the sun does too)
     const at = parseTimeOverride(timeOverride);

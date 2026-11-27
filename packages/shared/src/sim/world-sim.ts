@@ -300,6 +300,14 @@ export class WorldSim {
     });
   }
 
+  /**
+   * Whether addPlayer(id, {x, z}) can put a figure there: the chunks around it are loaded and terrain lies under it
+   * (outside the directory, in a chunk beyond the terrain (0 × 0) or on a clipped tile's missing part there is none).
+   */
+  canPlace(x: number, z: number): boolean {
+    return this.tiled.ready([{ x, z }]) && this.tiled.fields.covers(x, z);
+  }
+
   /** Removes player `id`; a car they drove stays where it is with the engine off. */
   removePlayer(id: PlayerId): void {
     const pl = this.list.get(id);

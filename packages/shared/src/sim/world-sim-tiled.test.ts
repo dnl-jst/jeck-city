@@ -74,6 +74,17 @@ describe('WorldSim on tiles, active players', () => {
     expect(sim.tiled!.loaded('0_0')).toBe(false);
   });
 
+  test('canPlace: the chunks around the spot loaded and terrain under it (what addPlayer needs)', async () => {
+    const all = await WorldSim.create(fixtureWorld(strip()), { active: 'all' });
+    // (the strip's terrain ends at z = ±100; chunks −1..7 × −1..0 reach z = ±200)
+    expect([all.canPlace(0, 0), all.canPlace(1400, 50), all.canPlace(0, 150), all.canPlace(5000, 0)]).toEqual([true, true, false, false]);
+    expect(() => all.addPlayer(1, { x: 0, z: 150 })).toThrow();
+    const { sim } = await players();
+    expect([sim.canPlace(0, 0), sim.canPlace(FAR.x, FAR.z)]).toEqual([true, false]);
+    await sim.ensureAround([FAR]);
+    expect(sim.canPlace(FAR.x, FAR.z)).toBe(true);
+  });
+
   test('a car driven out of its chunk keeps its pose while its chunk is gone and gets its body back when a player comes near', async () => {
     const { sim, id } = await players();
     const car = id.car(0), other = id.car(1), lamp = id.lamp(0), bike = id.bike(0);

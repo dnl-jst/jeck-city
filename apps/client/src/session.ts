@@ -108,8 +108,7 @@ export class OfflineSession implements Session {
     this.move = null;
     // (decided before the figure leaves: what addPlayer asks, the need chunks around the target and terrain under it;
     // the spot it would come back to may itself be held, so it must never have to go back)
-    const tw = this.sim.tiled;
-    if (tw && !(tw.ready([m.at]) && tw.fields.covers(m.at.x, m.at.z))) {
+    if (!this.sim.canPlace(m.at.x, m.at.z)) {
       m.fail(new Error(`teleport: no ground at (${m.at.x.toFixed(1)}, ${m.at.z.toFixed(1)})`));
       return;
     }

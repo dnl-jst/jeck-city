@@ -124,7 +124,8 @@ export abstract class NippesRoom extends Room<{ state: NippesState }> {
       // (a bike they rode rolls out there, a car they drove stays with the engine off)
       if (!finite(x) || !finite(z)) return;
       // a fresh figure at (x, z); a car they drove stays there with the engine off
-      this.inbound(seat, () => void this.teleport(seat, x, z));
+      // (teleport catches its own errors; the catch here only keeps any rejection from being unhandled)
+      this.inbound(seat, () => void this.teleport(seat, x, z).catch((e: unknown) => log('error', 'teleport failed', { slot: seat.slot, error: String(e) })));
     });
     this.onMessage('variant', (client, msg: unknown) => {
       const seat = this.seatOf(client);
@@ -191,7 +192,8 @@ export abstract class NippesRoom extends Room<{ state: NippesState }> {
   /**
    * devTeleport: the chunks around (x, z) first, then a fresh figure there. While every tile is loaded the ensure
    * resolves at once, so the move lands before the next tick, as before (active 'all' only: with 'players' a real load
-   * can be pending). A seat gone or kicked meanwhile is not moved, nor one that asked for a later teleport.
+   * can be pending). A seat gone or kicked meanwhile is not moved, nor one that asked for a later teleport; a spot
+   * without terrain (WorldSim.canPlace) is ignored, logged. Never rejects, and never leaves the seat without a figure.
    */
   private async teleport(seat: Seat, x: number, z: number): Promise<void> {
     const n = ++seat.teleports;
@@ -202,8 +204,24 @@ export abstract class NippesRoom extends Room<{ state: NippesState }> {
       return;
     }
     if (this.seats.get(seat.client.sessionId) !== seat || seat.kicked || seat.teleports !== n) return;
-    this.sim.removePlayer(seat.slot);
-    this.sim.addPlayer(seat.slot, { x, z });
+    // decided before the figure leaves (addPlayer there would throw, and the seat would be left without a player)
+    if (!this.sim.canPlace(x, z)) {
+      log('warn', 'teleport: no ground there', { slot: seat.slot, x: Math.round(x), z: Math.round(z) });
+      return;
+    }
+    const back = this.sim.player(seat.slot).pos;
+    try {
+      this.sim.removePlayer(seat.slot);
+      this.sim.addPlayer(seat.slot, { x, z });
+    } catch (e) {
+      log('error', 'teleport failed', { slot: seat.slot, error: String(e) });
+      // never a seat without a figure (syncState and the snapshots ask for it every tick): back where it stood
+      try {
+        if (!this.sim.hasPlayer(seat.slot)) this.sim.addPlayer(seat.slot, back);
+      } catch (e2) {
+        log('error', 'teleport: could not put the figure back', { slot: seat.slot, error: String(e2) });
+      }
+    }
   }
 
   /** The connection broke without a goodbye: the figure (and car) stay for cfg.reconnectS, with neutral input. */
