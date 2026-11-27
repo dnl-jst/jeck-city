@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { objectKey, parseWorldIndex, worldFileUrl, worldObjectKey } from './world-index';
+import { isServerWorldFile, objectKey, parseWorldIndex, TILE_MANIFEST_FILE, worldFileUrl, worldObjectKey } from './world-index';
 
 const H = 'ab'.repeat(16);
 
@@ -46,4 +46,15 @@ describe('world index', () => {
   });
 
   it('worldObjectKey', () => expect(worldObjectKey('0123456789ab')).toBe('worlds/0123456789ab.json'));
+
+  it('isServerWorldFile keeps exactly index.json, the tile manifest and the sim tiles', () => {
+    for (const f of ['index.json', TILE_MANIFEST_FILE, 'sim_0_0.bin', 'sim_-3_12.bin', 'sim_-10_-7.bin', 'sim_12_-1.bin']) expect(isServerWorldFile(f), f).toBe(true);
+    const others = [
+      'manifest.json', 'collision.bin', 'terrain.bin', 'transit-collision.bin', 'chunk_0_0.glb', 'transit_0_0.glb', 'map.json', 'map_0_0.json',
+      'roadgraph.json', 'car_smart.glb', 'sim_0_0.bin.br', 'sim_0_0.bin.gz', 'sim_a_0.bin', 'sim_0.bin', 'sim_0_0_0.bin', 'xsim_0_0.bin',
+      'tiles/sim_0_0.bin', 'sim_+1_0.bin', 'index.json.br',
+    ];
+    for (const f of others) expect(isServerWorldFile(f), f).toBe(false);
+    expect(TILE_MANIFEST_FILE).toBe('manifest3.json');
+  });
 });

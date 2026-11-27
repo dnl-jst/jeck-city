@@ -1,10 +1,11 @@
 import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { Client, type Room } from '@colyseus/sdk';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
-  CHAT_TEXTS, decodeSnapshot, encodeInputs, headingOf, KNOCKDOWN_S, NEUTRAL_INPUT, PROTOCOL_VERSION, weatherPreset, WORLD_INDEX_FILE,
+  CHAT_TEXTS, decodeSnapshot, encodeInputs, headingOf, KNOCKDOWN_S, NEUTRAL_INPUT, PROTOCOL_VERSION, TILE_MANIFEST_FILE, weatherPreset, WORLD_INDEX_FILE,
   worldHash, type ChatLineMsg, type PlayerInput, type Snapshot,
 } from '@nn/shared';
 import { loadConfig } from './config';
@@ -15,8 +16,11 @@ import { SERVER_VERSION } from './version';
 const clientDir = mkdtempSync(join(tmpdir(), 'nn-dist-'));
 writeFileSync(join(clientDir, 'index.html'), '<h1>nippes</h1>');
 const base = { port: 0, maxPlayers: 2, logLevel: 'error' as const, joinPerMin: 1000, reconnectS: 3, clientDir, weather: 'off' as const };
-const cfg = loadConfig({}, base);
-const haveAssets = ['manifest.json', 'collision.bin', 'terrain.bin', WORLD_INDEX_FILE].every((f) => existsSync(`${cfg.worldDir}/${f}`));
+/** The real tile world: NN_TILE_WORLD (relative to the repository root, or absolute), default data/reference/world-s2. */
+const REPO = fileURLToPath(new URL('../../../', import.meta.url));
+const worldDir = (process.env.NN_TILE_WORLD ?? 'data/reference/world-s2').replace(/^(?!\/)/, REPO);
+const cfg = loadConfig({}, { ...base, worldDir });
+const haveAssets = [TILE_MANIFEST_FILE, WORLD_INDEX_FILE].every((f) => existsSync(`${cfg.worldDir}/${f}`));
 /** worldHash() over a file of the world directory. */
 const hashOf = async (file: string): Promise<string> => {
   const b = readFileSync(`${cfg.worldDir}/${file}`);
@@ -32,7 +36,7 @@ async function until(cond: () => boolean, timeoutMs = 3000): Promise<void> {
   }
 }
 
-describe.skipIf(!haveAssets)('nippes room', () => {
+describe.skipIf(!haveAssets)(haveAssets ? 'nippes room' : `nippes room [SKIPPED: no tile world in ${worldDir}; set NN_TILE_WORLD]`, () => {
   let srv: RunningServer;
   let hash: string;
   const open: Room[] = [];
@@ -96,8 +100,8 @@ describe.skipIf(!haveAssets)('nippes room', () => {
     expect(e2.code).toBe(409);
   });
 
-  it('a join with the hash of manifest.json is rejected as a version conflict', async () => {
-    const e = await rejection(join('Jupp', { worldHash: await hashOf('manifest.json') }));
+  it('a join with the hash of the manifest is rejected as a version conflict', async () => {
+    const e = await rejection(join('Jupp', { worldHash: await hashOf(TILE_MANIFEST_FILE) }));
     expect(e.code).toBe(409);
     expect(e.message).toBe('version');
   });
@@ -259,6 +263,30 @@ describe.skipIf(!haveAssets)('nippes room', () => {
     await sleep(1000);
     expect(wa.count - c0).toBeGreaterThanOrEqual(15);
     expect(wa.count - c0).toBeLessThanOrEqual(25);
+    await leaveAll();
+  });
+
+  it('the server holds every tile of the directory', () => {
+    const tiled = srv.room.sim.tiled!;
+    expect(tiled.keys().length).toBe(tiled.dir.chunks.length);
+    expect(tiled.keys().length).toBeGreaterThan(100);
+  });
+
+  it('devTeleport to a far chunk puts the figure there on the ground, and its snapshot says so', async () => {
+    const a = await join('Anna');
+    const wa = watch(a);
+    await until(() => !!wa.last);
+    const sp = srv.room.sim.spawn;
+    // a chunk about 2 km from the spawn, with terrain: its middle
+    const far = srv.room.sim.tiled!.dir.chunks.find((e) => Math.hypot(e.ix * 200 + 100 - sp.x, e.iz * 200 + 100 - sp.z) > 2000 && srv.room.sim.tiled!.fields.covers(e.ix * 200 + 100, e.iz * 200 + 100))!;
+    const x = far.ix * 200 + 100, z = far.iz * 200 + 100;
+    teleport(a, x, z);
+    await until(() => !!wa.last && Math.hypot(wa.last.own.char.x - x, wa.last.own.char.z - z) < 2, 3000);
+    await sleep(500);
+    const p = srv.room.sim.player(slotOf(a)).pos;
+    expect(Math.hypot(p.x - x, p.z - z)).toBeLessThan(2);
+    expect(Math.abs(p.y - srv.room.sim.tiled!.fields.heightAt(x, z))).toBeLessThan(5);
+    expect(wa.last!.own.char.grounded).toBe(true);
     await leaveAll();
   });
 

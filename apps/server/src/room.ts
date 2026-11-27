@@ -3,7 +3,7 @@ import { CloseCode, Room, ServerError, type AuthContext, type Client, type RoomE
 import {
   censorChat, CHARACTER_VARIANTS, CHAT_TEXTS, checkChat, checkName, decodeInputs, dedupeName, encodeSnapshot, fallOf, FixedStepper, Interest, MAX_MESSAGE_BYTES,
   parseChatSend, parseStationId, PROTOCOL_VERSION, SAY_RANGE_M, SNAPSHOT_EVERY, snapshotFor, snapshotRound, TICK_HZ, WorldSim,
-  type ChatLineMsg, type PlayerId, type PlayerInput, type PropPose, type SimEvent, type SnapshotRound, type Weather, type WorldAssets,
+  type ChatLineMsg, type PlayerId, type PlayerInput, type PropPose, type SimEvent, type SnapshotRound, type TiledWorldSource, type Weather,
 } from '@nn/shared';
 import { ChatThrottle } from './chat';
 import type { Config } from './config';
@@ -18,8 +18,8 @@ import { SERVER_VERSION } from './version';
 /** Metres a player moves before the coarse map position in the slow state is rewritten. */
 const MAP_POS_STEP = 4;
 
-/** What the room is built from; the world is loaded once at server start. */
-export type RoomDeps = { cfg: Config; assets: WorldAssets; worldHash: string };
+/** What the room is built from: the tile world (manifest and checked tile source), loaded whole when the room is created. */
+export type RoomDeps = { cfg: Config; world: TiledWorldSource; worldHash: string };
 
 /** Close code for a client that broke the protocol (unknown or oversized message). */
 export const CLOSE_PROTOCOL = 4400;
@@ -29,6 +29,8 @@ const MAX_CATCH_UP = 3;
 const OVERRUN_WARN_MS = 10_000;
 /** Longest name string looked at; longer ones are rejected without normalising them. */
 const MAX_RAW_NAME = 100;
+/** Building the world gives the event loop a turn whenever it has run this long (ms): /healthz and signals answer during the load. */
+const LOAD_SLICE_MS = 20;
 /** Messages per second before Colyseus drops a client: inputs come at 60 Hz, radio and pings rarely. */
 const MAX_MESSAGES_PER_S = 5 * TICK_HZ;
 
@@ -84,13 +86,18 @@ export abstract class NippesRoom extends Room<{ state: NippesState }> {
   private readonly recentEvents: SimEvent[][] = Array.from({ length: SNAPSHOT_EVERY }, () => []);
 
   async onCreate(): Promise<void> {
-    const { cfg, assets } = this.deps;
+    const { cfg, world } = this.deps;
     this.maxClients = cfg.maxPlayers;
     this.autoDispose = false;
     this.maxMessagesPerSecond = MAX_MESSAGES_PER_S;
     this.joins = new JoinLimiter(cfg.joinPerMin);
     this.setState(new NippesState());
-    this.sim = await WorldSim.create(assets);
+    const t0 = performance.now();
+    // every tile now, none dropped later: the server simulates the whole city, as before the tiles
+    this.sim = await WorldSim.create(world, { active: 'all', sliceMs: LOAD_SLICE_MS });
+    log('info', 'world loaded', {
+      tiles: this.sim.tiled!.keys().length, loadMs: Math.round(performance.now() - t0), rssMb: Math.round(process.memoryUsage.rss() / 2 ** 20),
+    });
 
     this.onMessageBytes('i', (client, bytes: Uint8Array) => {
       const seat = this.seatOf(client);
@@ -115,10 +122,7 @@ export abstract class NippesRoom extends Room<{ state: NippesState }> {
       // (a bike they rode rolls out there, a car they drove stays with the engine off)
       if (!finite(x) || !finite(z)) return;
       // a fresh figure at (x, z); a car they drove stays there with the engine off
-      this.inbound(seat, () => {
-        this.sim.removePlayer(seat.slot);
-        this.sim.addPlayer(seat.slot, { x, z });
-      });
+      this.inbound(seat, () => void this.teleport(seat, x, z));
     });
     this.onMessage('variant', (client, msg: unknown) => {
       const seat = this.seatOf(client);
@@ -155,7 +159,9 @@ export abstract class NippesRoom extends Room<{ state: NippesState }> {
     return { name: r.name, ipHash: hash, variant: parseVariant(o.variant) };
   }
 
-  onJoin(client: Client, _options: unknown, auth: Auth): void {
+  async onJoin(client: Client, _options: unknown, auth: Auth): Promise<void> {
+    // the ground around the spawn first (a no-op while every tile is loaded); slot and figure after it, in one go
+    await this.sim.ensureAround([this.sim.spawn]);
     const used = new Set([...this.seats.values()].map((s) => s.slot));
     let slot = 0;
     while (used.has(slot)) slot++;
@@ -177,6 +183,22 @@ export abstract class NippesRoom extends Room<{ state: NippesState }> {
     this.watchMessageSize(client);
     client.send('welcome', { slot, name, devMode: this.deps.cfg.dev, tick: this.sim.tick, transitEpoch: this.sim.transitEpoch, version: SERVER_VERSION });
     log('info', 'join', { slot, name, ipHash: auth.ipHash, players: this.seats.size });
+  }
+
+  /**
+   * devTeleport: the chunks around (x, z) first, then a fresh figure there. While every tile is loaded the ensure
+   * resolves at once, so the move lands before the next tick, as before; a seat gone meanwhile is not moved.
+   */
+  private async teleport(seat: Seat, x: number, z: number): Promise<void> {
+    try {
+      await this.sim.ensureAround([{ x, z }]);
+    } catch (e) {
+      log('warn', 'teleport: tiles not loaded', { slot: seat.slot, error: String(e) });
+      return;
+    }
+    if (this.seats.get(seat.client.sessionId) !== seat) return;
+    this.sim.removePlayer(seat.slot);
+    this.sim.addPlayer(seat.slot, { x, z });
   }
 
   /** The connection broke without a goodbye: the figure (and car) stay for cfg.reconnectS, with neutral input. */

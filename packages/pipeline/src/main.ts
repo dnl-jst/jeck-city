@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs';
 import { copyFile, mkdir, readdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
-import { BIKE_TYPES, CAR_TYPES, CHUNK_SIZE, ChunkDirectory, chunkKey, decodeCollision, encodeCollision, mergeCollision, openingTest, ORIGIN_UTM, WORLD_INDEX_FILE, type MapData, type WorldManifest, type WorldManifestV3, worldHash } from '@nn/shared';
+import { BIKE_TYPES, CAR_TYPES, CHUNK_SIZE, ChunkDirectory, chunkKey, decodeCollision, encodeCollision, mergeCollision, openingTest, ORIGIN_UTM, TILE_MANIFEST_FILE, WORLD_INDEX_FILE, type MapData, type WorldManifest, type WorldManifestV3, worldHash } from '@nn/shared';
 import { BuildingStore, type BuildingRecord } from './buildingstore.js';
 import { parsePipelineArgs, type PipelineArgs, UsageError } from './args.js';
 import { CODE_ROOTS, codeHash } from './codehash.js';
@@ -447,7 +447,7 @@ async function buildWorld(args: PipelineArgs, timetable: Timetable, terrainDir: 
 /**
  * The tiled world beside today's files (they stay as they are until the old format goes): one sim_<ix>_<iz>.bin per
  * chunk of the directory (terrain, collision as the server prepares it today with the Stadtbahn's merged in, objects with
- * their final poses), the map in 1 km tiles plus its overview, and manifest3.json (the version 3 manifest).
+ * their final poses), the map in 1 km tiles plus its overview, and the version 3 manifest (TILE_MANIFEST_FILE).
  */
 async function writeTiles(outDir: string, o: {
   terrain: TerrainSampler; collisionBin: ArrayBuffer; transitBin: Uint8Array | null; manifest: WorldManifest; map: MapData; chunks: WorldManifest['chunks'];
@@ -490,7 +490,7 @@ async function writeTiles(outDir: string, o: {
     boundary: o.manifest.boundary.map(([x, z]) => [x, r2(heightAt(o.terrain, x, z)), z]),
     mapTiles: { size: MAP_TILE, tiles, overview: { file: MAP_OVERVIEW_FILE, bytes: Buffer.byteLength(overview) } },
   });
-  await writeFile(join(outDir, 'manifest3.json'), JSON.stringify(m3));
+  await writeFile(join(outDir, TILE_MANIFEST_FILE), JSON.stringify(m3));
 }
 
 /** The last line of a run: `world hash <12 hex>`, the hash of the index.json just written (CI and humans compare it). */
