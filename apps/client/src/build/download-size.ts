@@ -9,6 +9,7 @@ import { createReadStream } from 'node:fs';
 import { mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { dirname, join, relative } from 'node:path';
 import { createGzip, constants } from 'node:zlib';
+import { TILE_MANIFEST_FILE } from '../../../../packages/shared/src/assets/world-index';
 
 export interface DownloadSize {
   /** Bytes until the game is playable and the city around the spawn has streamed in. */
@@ -19,29 +20,42 @@ export interface DownloadSize {
 
 /** Same as LOAD_RADIUS in loader.ts (not imported: that module pulls in three.js): chunks streamed around the player. */
 const START_RADIUS = 600;
+/** Same as ACTIVE_DISTANCES.want (shared world/active.ts): the sim tiles fetched around the spawn at the start. */
+const SIM_START_RADIUS = 260;
+/** Whole-world files still in the world folder that the client no longer downloads (the simulation runs on sim tiles). */
+const NOT_DOWNLOADED = new Set(['collision.bin', 'terrain.bin', 'transit-collision.bin']);
 
+/** What startWorldFiles reads of the version 3 manifest. */
 interface ManifestLike {
   chunkSize: number;
   spawn: { x: number; z: number };
-  chunks: { key: string; x: number; z: number; file: string }[];
+  chunks: { key: string; ix: number; iz: number; glb: { file: string } | null; sim: { file: string } }[];
   models: { chunk: string; file: string }[];
+  mapTiles?: { tiles: { file: string }[]; overview: { file: string } };
 }
 
 /**
- * Which world files are downloaded at the start: everything that is not a chunk or a chunk's building model (physics,
- * map, vehicles, figures), plus the chunks within START_RADIUS of the spawn and their models.
+ * Which world files are downloaded at the start: everything that is not streamed by chunk (manifests, the map, vehicles,
+ * figures), plus the drawn chunks within START_RADIUS of the spawn and their models, and the sim tiles within
+ * SIM_START_RADIUS. Streamed by chunk: chunk GLBs, building models, sim tiles, map tiles. Never: NOT_DOWNLOADED.
  */
 export function startWorldFiles(manifest: ManifestLike, files: readonly string[]): Set<string> {
-  const half = manifest.chunkSize / 2;
-  const near = new Set(manifest.chunks
-    .filter((c) => Math.hypot(c.x + half - manifest.spawn.x, c.z + half - manifest.spawn.z) <= START_RADIUS)
-    .map((c) => c.key));
-  const streamed = new Set([...manifest.chunks.map((c) => c.file), ...manifest.models.map((m) => m.file)]);
-  const wanted = new Set([
-    ...manifest.chunks.filter((c) => near.has(c.key)).map((c) => c.file),
-    ...manifest.models.filter((m) => near.has(m.chunk)).map((m) => m.file),
+  const size = manifest.chunkSize, { x, z } = manifest.spawn;
+  const centre = (c: ManifestLike['chunks'][number]) => Math.hypot((c.ix + 0.5) * size - x, (c.iz + 0.5) * size - z);
+  const square = (c: ManifestLike['chunks'][number]) =>
+    Math.hypot(Math.max(c.ix * size - x, 0, x - (c.ix + 1) * size), Math.max(c.iz * size - z, 0, z - (c.iz + 1) * size));
+  const near = new Set(manifest.chunks.filter((c) => centre(c) <= START_RADIUS).map((c) => c.key));
+  const streamed = new Set([
+    ...manifest.chunks.flatMap((c) => [c.sim.file, ...(c.glb ? [c.glb.file] : [])]),
+    ...manifest.models.map((m) => m.file),
+    ...(manifest.mapTiles ? [...manifest.mapTiles.tiles.map((t) => t.file), manifest.mapTiles.overview.file] : []),
   ]);
-  return new Set(files.filter((f) => !streamed.has(f) || wanted.has(f)));
+  const wanted = new Set([
+    ...manifest.chunks.filter((c) => near.has(c.key) && c.glb).map((c) => c.glb!.file),
+    ...manifest.models.filter((m) => near.has(m.chunk)).map((m) => m.file),
+    ...manifest.chunks.filter((c) => square(c) <= SIM_START_RADIUS).map((c) => c.sim.file),
+  ]);
+  return new Set(files.filter((f) => !NOT_DOWNLOADED.has(f) && (!streamed.has(f) || wanted.has(f))));
 }
 
 async function* walk(dir: string): AsyncGenerator<string> {
@@ -75,7 +89,7 @@ export async function measureDownload(publicDir: string, cacheFile: string): Pro
   const worldDir = join(publicDir, 'world');
   let manifest: ManifestLike;
   try {
-    manifest = JSON.parse(await readFile(join(worldDir, 'manifest.json'), 'utf8')) as ManifestLike;
+    manifest = JSON.parse(await readFile(join(worldDir, TILE_MANIFEST_FILE), 'utf8')) as ManifestLike;
   } catch {
     return null;
   }
@@ -101,6 +115,7 @@ export async function measureDownload(publicDir: string, cacheFile: string): Pro
   const atStart = startWorldFiles(manifest, worldFiles);
   let start = 0, total = 0;
   for (const [rel, gz] of sizes) {
+    if (rel.startsWith('world/') && NOT_DOWNLOADED.has(rel.slice('world/'.length))) continue;
     total += gz;
     if (!rel.startsWith('world/') || atStart.has(rel.slice('world/'.length))) start += gz;
   }

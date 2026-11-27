@@ -14,6 +14,15 @@ describe('download categories', () => {
     expect(categoryOf('/foo.txt')).toBe('other');
   });
 
+  test('the tile world: sim tiles are physics, the version 3 manifest and the map tiles map', () => {
+    expect(categoryOf('/world/sim_12_-3.bin')).toBe('physics');
+    expect(categoryOf('https://b.example/objects/ab/ab01.bin', () => 'sim_0_0.bin')).toBe('physics');
+    expect(categoryOf('/world/manifest3.json')).toBe('map');
+    expect(categoryOf('/world/map_-1_2.json')).toBe('map');
+    expect(categoryOf('/world/map_overview.json')).toBe('map');
+    expect(categoryOf('/world/simulation.bin')).toBe('other');
+  });
+
   test('categoryOf classifies a bucket URL by its logical name', () => {
     expect(categoryOf('https://b.example/objects/ab/ab0123.glb', () => 'chunk_0_1.glb')).toBe('city');
     expect(categoryOf('https://b.example/objects/cd/cd0123.bin', () => 'collision.bin')).toBe('physics');
