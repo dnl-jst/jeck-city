@@ -22,11 +22,13 @@ export interface DownloadSize {
 const START_RADIUS = 600;
 /** Same as ACTIVE_DISTANCES.want (shared world/active.ts): the sim tiles fetched around the spawn at the start. */
 const SIM_START_RADIUS = 260;
+/** Same as MAP_WANT_M (map/tiles.ts) and its road margin: the map tiles asked for around the spawn (a square, m). */
+const MAP_START_HALF = 400 + 12;
 /**
  * Whole-world files still in the world folder that the client no longer downloads (the simulation runs on sim tiles,
- * the views draw from the version 3 manifest and the tiles' objects).
+ * the views draw from the version 3 manifest and the tiles' objects, the maps from the map tiles and the overview).
  */
-const NOT_DOWNLOADED = new Set(['collision.bin', 'terrain.bin', 'transit-collision.bin', 'manifest.json']);
+const NOT_DOWNLOADED = new Set(['collision.bin', 'terrain.bin', 'transit-collision.bin', 'manifest.json', 'map.json']);
 
 /** What startWorldFiles reads of the version 3 manifest. */
 interface ManifestLike {
@@ -34,14 +36,14 @@ interface ManifestLike {
   spawn: { x: number; z: number };
   chunks: { key: string; ix: number; iz: number; glb: { file: string } | null; sim: { file: string } }[];
   models: { chunk: string; file: string }[];
-  mapTiles?: { tiles: { file: string }[]; overview: { file: string } };
+  mapTiles?: { size: number; tiles: { key: string; file: string }[]; overview: { file: string } };
 }
 
 /**
- * Which world files are downloaded at the start: everything that is not streamed by chunk (manifests, the map, vehicles,
- * figures), plus the drawn chunks within START_RADIUS of the spawn, their models and their sim tiles (the objects drawn
- * there), and the sim tiles within SIM_START_RADIUS. Streamed by chunk: chunk GLBs, building models, sim tiles, map
- * tiles. Never: NOT_DOWNLOADED.
+ * Which world files are downloaded at the start: everything that is not streamed by chunk (manifests, the map overview,
+ * vehicles, figures), plus the drawn chunks within START_RADIUS of the spawn, their models and their sim tiles (the
+ * objects drawn there), the sim tiles within SIM_START_RADIUS and the map tiles the square ±MAP_START_HALF around the
+ * spawn touches. Streamed: chunk GLBs, building models, sim tiles, map tiles. Never: NOT_DOWNLOADED.
  */
 export function startWorldFiles(manifest: ManifestLike, files: readonly string[]): Set<string> {
   const size = manifest.chunkSize, { x, z } = manifest.spawn;
@@ -52,12 +54,17 @@ export function startWorldFiles(manifest: ManifestLike, files: readonly string[]
   const streamed = new Set([
     ...manifest.chunks.flatMap((c) => [c.sim.file, ...(c.glb ? [c.glb.file] : [])]),
     ...manifest.models.map((m) => m.file),
-    ...(manifest.mapTiles ? [...manifest.mapTiles.tiles.map((t) => t.file), manifest.mapTiles.overview.file] : []),
+    ...(manifest.mapTiles?.tiles.map((t) => t.file) ?? []),
   ]);
   const wanted = new Set([
     ...manifest.chunks.filter((c) => near.has(c.key) && c.glb).map((c) => c.glb!.file),
     ...manifest.models.filter((m) => near.has(m.chunk)).map((m) => m.file),
     ...manifest.chunks.filter((c) => near.has(c.key) || square(c) <= SIM_START_RADIUS).map((c) => c.sim.file),
+    ...(manifest.mapTiles?.tiles.filter((t) => {
+      const [kx, kz] = t.key.split('_').map(Number) as [number, number];
+      const s = manifest.mapTiles!.size, h = MAP_START_HALF;
+      return kx >= Math.floor((x - h) / s) && kx <= Math.floor((x + h) / s) && kz >= Math.floor((z - h) / s) && kz <= Math.floor((z + h) / s);
+    }).map((t) => t.file) ?? []),
   ]);
   return new Set(files.filter((f) => !NOT_DOWNLOADED.has(f) && (!streamed.has(f) || wanted.has(f))));
 }

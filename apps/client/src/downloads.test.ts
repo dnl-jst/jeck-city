@@ -8,7 +8,6 @@ describe('download categories', () => {
     expect(categoryOf('/world/model_st-marien.glb')).toBe('city');
     expect(categoryOf('/world/car_smart_lod.glb')).toBe('models');
     expect(categoryOf('/world/character_woman.glb')).toBe('models');
-    expect(categoryOf('/world/map.json')).toBe('map');
     expect(categoryOf('/audio/step-1.ogg')).toBe('sound');
     expect(categoryOf('/foo.txt')).toBe('other');
   });
@@ -26,7 +25,7 @@ describe('download categories', () => {
     expect(categoryOf('https://b.example/objects/ab/ab0123.glb', () => 'chunk_0_1.glb')).toBe('city');
     expect(categoryOf('https://b.example/objects/cd/cd0123.bin', () => 'sim_0_0.bin')).toBe('physics');
     // no logical name: the URL's own file name
-    expect(categoryOf('/world/map.json', () => null)).toBe('map');
+    expect(categoryOf('/world/map_overview.json', () => null)).toBe('map');
   });
 
   test('the meter classifies through its name resolver', () => {
