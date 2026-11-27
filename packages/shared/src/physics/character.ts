@@ -129,8 +129,8 @@ export class Character {
     const p0 = this.body.translation();
     const carrier = (this.carrier = this.carUnder());
     const cb = carrier?.body.handle, train = carrier?.solid === true, floors = this.pw.trainFloors;
-    // in a stairwell down to the underground the terrain is open (the heightfield itself has no holes)
-    const ground = this.pw.terrain?.open(p0.x, p0.z) ? this.pw.terrain.handle : -1;
+    // in a stairwell down to the underground the terrain is open (the heightfields themselves have no holes)
+    const ground = this.pw.terrain?.open(p0.x, p0.z) ? this.pw.terrain : undefined;
 
     // over a car or bike, the controller leaves it out (it moves under the feet; colliding with it would push the
     // person around): the feet are kept on its top below instead
@@ -142,8 +142,8 @@ export class Character {
       // controller gets stuck inside its own skin; the feet are put on the floor below instead)
       // By handle: inside the controller's query a Collider method that calls into Rapier (collisionGroups …) throws
       // "recursive use", and a throwing predicate counts as a hit.
-      carrier || ground >= 0 || floors
-        ? (c) => c.handle !== ground && !(carrier && !train && c.parent()?.handle === cb) && !floors?.has(c.handle)
+      carrier || ground || floors
+        ? (c) => !ground?.isField(c.handle) && !(carrier && !train && c.parent()?.handle === cb) && !floors?.has(c.handle)
         : undefined,
     );
     this.pushX = this.pushZ = 0;

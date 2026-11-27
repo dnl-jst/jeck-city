@@ -19,10 +19,19 @@ export type Rapier = typeof RAPIER;
 export type PhysicsWorld = {
   rapier: Rapier; world: RAPIER.World; step(): void; city?: CityTiles;
   /**
-   * The terrain heightfield, and where the ground is open (stairwells down to the underground, see Transit.openings):
-   * there, people and the camera ignore the heightfield (it cannot have holes).
+   * The terrain heightfields (one for the whole grid, or one per chunk: TerrainFields), and where the ground is open
+   * (stairwells down to the underground, see Transit.openings): there, people and the camera ignore every heightfield
+   * (it cannot have holes). isField is a plain lookup by handle (safe inside a query's predicate, where Collider
+   * methods throw "recursive use"). area: the x/z square a field answers for (its chunk; the fields overlap beyond it),
+   * undefined for the one whole-grid field.
    */
-  terrain?: { handle: number; open(x: number, z: number): boolean };
+  terrain?: { isField(handle: number): boolean; open(x: number, z: number): boolean; area?(handle: number): Area | undefined };
+  /**
+   * A contact filter for step(): beforeStep runs right before world.step (after the onBeforeStep callbacks; Rapier
+   * objects can be asked there, not inside the hooks), and the hooks are passed to it (TerrainFields: one owning field
+   * per dynamic body).
+   */
+  contactFilter?: { beforeStep(): void; hooks: RAPIER.PhysicsHooks };
   /** Collider handles of the trains' floors (see Trains): walking people leave them out of the character controller. */
   trainFloors?: Set<number>;
 };
@@ -158,23 +167,32 @@ export async function createPhysicsWorld(
   world.step();
 
   const hooks = new Set<() => void>(), after = new Set<() => void>();
+  // (rapier.js 0.21 only passes physics hooks on when the step also gets an event queue; auto-drained, nothing reads it)
+  let events: RAPIER.EventQueue | null = null;
   const pw: PhysicsWorld = {
     rapier: RAPIER,
     world,
     step() {
       for (const fn of hooks) fn();
-      world.step();
+      const f = pw.contactFilter;
+      if (f) {
+        f.beforeStep();
+        world.step((events ??= new RAPIER.EventQueue(true)), f.hooks);
+      } else world.step();
       for (const fn of after) fn();
     },
   };
   if (opts.stream) pw.city = city;
-  if (terrainHandle !== null && opts.openings?.length) pw.terrain = { handle: terrainHandle, open: openingTest(opts.openings) };
+  if (terrainHandle !== null && opts.openings?.length) pw.terrain = { isField: (h) => h === terrainHandle, open: openingTest(opts.openings) };
   beforeStep.set(pw, hooks);
   afterStep.set(pw, after);
   return pw;
 }
 
 type XZ = { x: number; z: number };
+
+/** A rectangle in x/z (world metres). */
+export type Area = { x0: number; z0: number; x1: number; z1: number };
 
 /** Streamed city pieces: always built within CITY_NEED of a focus point, … */
 export const CITY_NEED = 160;

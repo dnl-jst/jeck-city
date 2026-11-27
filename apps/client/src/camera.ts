@@ -195,10 +195,10 @@ export class FollowCamera {
   private clearDistance(p: Vector3, dx: number, dy: number, dz: number, max: number): number {
     const { rapier: R, world } = this.pw;
     // in a stairwell the terrain is open (see PhysicsWorld.terrain): the heightfield must not pull the camera in
-    const t = this.pw.terrain, open = t?.open(p.x, p.z) ? t.handle : -1;
+    const t = this.pw.terrain, open = t?.open(p.x, p.z) ? t : undefined;
     const hit = world.castRay(new R.Ray({ x: p.x, y: p.y, z: p.z }, { x: dx, y: dy, z: dz }), max + 0.3, true, undefined, undefined, undefined, undefined,
       // (a train's walls and roof count too: inside one, the camera stays inside)
-      (c) => c.handle !== open && (IN_TRAIN.has(c.collisionGroups() >>> 16) || STATIC_ONLY(c)));
+      (c) => !open?.isField(c.handle) && (IN_TRAIN.has(c.collisionGroups() >>> 16) || STATIC_ONLY(c)));
     return hit ? Math.max(MIN_DIST, Math.min(max, hit.timeOfImpact - 0.3)) : max;
   }
 }
