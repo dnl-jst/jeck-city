@@ -36,11 +36,13 @@ export class TiledWorld {
   private readonly chunks = new Map<string, Loaded>();
   /** Per chunk key, the boundary ring's parts inside it. */
   private readonly walls = new Map<string, Segment[]>();
-  /** Tiles being fetched, and want tiles fetched but not added yet (see ensure). */
+  /** Tiles being fetched (one fetch per key at a time), and tiles fetched but not added yet (see update). */
   private readonly fetching = new Map<string, Promise<SimTile>>();
   private readonly fetched = new Map<string, SimTile>();
-  /** ensure() calls run one after the other. */
-  private queue: Promise<unknown> = Promise.resolve();
+  /** Needed tiles whose chunk could not be built (addChunk threw), until an ensure asks for them again. */
+  private readonly broken = new Map<string, unknown>();
+  /** The points of the newest update or ensure: what is needed now. */
+  private points: XZ[] = [];
 
   private constructor(private readonly pw: PhysicsWorld, manifest: WorldManifestV3, private readonly source: TileSource, distances?: ActiveDistances) {
     this.dir = new ChunkDirectory(manifest.chunks);
@@ -133,17 +135,36 @@ export class TiledWorld {
   }
 
   /**
-   * Brings the loaded set to `points`: drops chunks beyond the drop distance of all of them, loads every chunk within
-   * the need distance completely before it resolves, and of those within the want distance starts fetching the
-   * missing tiles in the background and adds the ones already fetched, nearest first, while budgetMs last. Rejects,
-   * naming the chunk, if a needed tile fails to load; every other chunk is then loaded or not, never half. Calls run
-   * one after the other.
+   * Brings the loaded set to `points`, at once and without waiting: drops the chunks beyond the drop distance of all of
+   * them, adds every needed chunk whose tile has arrived (in plan order) and, while budgetMs last, the wanted ones
+   * nearest first, and starts fetching the missing tiles of both. Tiles arriving later are added by a later call. A
+   * newer call replaces the points of an older one: nothing waits on tiles that are no longer needed.
    */
-  ensure(points: readonly XZ[], budgetMs: number): Promise<void> {
-    const pts = points.map((p) => ({ x: p.x, z: p.z }));
-    const run = this.queue.then(() => this.ensureNow(pts, budgetMs));
-    this.queue = run.catch(() => {});
-    return run;
+  update(points: readonly XZ[], budgetMs: number): void {
+    this.points = points.map((p) => ({ x: p.x, z: p.z }));
+    this.apply(budgetMs);
+  }
+
+  /**
+   * update(points, budgetMs), then resolves once every chunk within the need distance of `points` is loaded, or no
+   * longer needed by a newer call. Rejects, naming the chunk, if one of them failed to load or to build; every other
+   * chunk is then loaded or not, never half. Calls do not wait on each other: a slow tile delays only the calls that
+   * need it, and a later call's requests start at once.
+   */
+  async ensure(points: readonly XZ[], budgetMs: number): Promise<void> {
+    const mine = this.active.plan(points).need.filter((k) => !this.chunks.has(k));
+    for (const k of mine) this.broken.delete(k); // (asked for again: fetched and built anew)
+    this.update(points, budgetMs);
+    const got = await Promise.allSettled(mine.map((k) => this.fetching.get(k) ?? Promise.resolve()));
+    this.apply(0);
+    let failed: unknown = null;
+    got.forEach((r, i) => {
+      const k = mine[i]!;
+      if (this.chunks.has(k) || failed !== null) return;
+      if (r.status === 'rejected') failed = r.reason;
+      else if (this.broken.has(k)) failed = this.broken.get(k);
+    });
+    if (failed !== null) throw failed;
   }
 
   /** Loads every chunk of the directory (the server: active 'all'), adding them in directory order. slice: lets others run between tiles. */
@@ -164,38 +185,46 @@ export class TiledWorld {
     while (this.fetching.size > 0) await Promise.allSettled([...this.fetching.values()]);
   }
 
-  private async ensureNow(points: readonly XZ[], budgetMs: number): Promise<void> {
-    const plan = this.active.plan(points, this.chunks.keys());
+  /** See update: the plan for the newest points, applied now (adds run here only, one after the other, in plan order). */
+  private apply(budgetMs: number): void {
+    const plan = this.active.plan(this.points, this.chunks.keys());
     for (const k of plan.drop) this.removeChunk(k);
     const keep = new Set([...plan.need, ...plan.want]);
     for (const k of [...this.fetched.keys()]) if (!keep.has(k)) this.fetched.delete(k);
-
-    const missing = plan.need.filter((k) => !this.chunks.has(k));
-    const got = await Promise.allSettled(missing.map((k) => this.fetched.get(k) ?? this.fetch(k)));
-    let failed: unknown = null;
-    got.forEach((r, i) => {
-      const key = missing[i]!;
-      if (r.status === 'rejected') failed ??= r.reason;
-      else if (!this.chunks.has(key)) {
-        // (one bad tile must not keep the other needed ones out)
-        try {
-          this.addChunk(r.value);
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          failed ??= msg.includes(key) ? err : new Error(`sim tile ${key}: ${msg}`, { cause: err });
-        }
-      }
-    });
-
+    for (const k of [...this.broken.keys()]) if (!keep.has(k)) this.broken.delete(k);
+    for (const k of plan.need) {
+      if (this.chunks.has(k) || this.broken.has(k)) continue;
+      const t = this.fetched.get(k);
+      if (t) this.build(k, t);
+      else if (!this.fetching.has(k)) this.fetch(k).catch(() => {}); // (its error reaches the ensure calls that need it)
+    }
     const t0 = performance.now();
     for (const k of plan.want) {
-      if (this.chunks.has(k)) continue;
+      if (this.chunks.has(k) || this.broken.has(k)) continue;
       const t = this.fetched.get(k);
       if (!t) {
-        if (!this.fetching.has(k)) this.fetch(k).then((x) => { if (!this.chunks.has(k)) this.fetched.set(k, x); }, () => {}); // (retried by the next call)
-      } else if (performance.now() - t0 < budgetMs) this.addChunk(t);
+        if (!this.fetching.has(k)) this.fetch(k).catch(() => {}); // (retried by a later call)
+      } else if (performance.now() - t0 < budgetMs) this.build(k, t);
     }
-    if (failed !== null) throw failed;
+  }
+
+  /** addChunk; a tile that cannot be built is dropped and its error kept for the ensure calls (one bad tile must not keep the others out). */
+  private build(key: string, t: SimTile): void {
+    try {
+      this.addChunk(t);
+    } catch (err) {
+      this.fetched.delete(key);
+      const msg = err instanceof Error ? err.message : String(err);
+      this.broken.set(key, msg.includes(key) ? err : new Error(`sim tile ${key}: ${msg}`, { cause: err }));
+    }
+  }
+
+  /**
+   * Chunk `key`'s tile, shared with the loading (one fetch per key at a time; the client's adopter loads objects of
+   * chunks it does not need through this); the error names the chunk.
+   */
+  tile(key: string): Promise<SimTile> {
+    return this.fetching.get(key) ?? this.fetch(key);
   }
 
   /** Chunk `key`'s tile from the source (one fetch per key at a time); the error names the chunk. */
@@ -205,6 +234,7 @@ export class TiledWorld {
       p = this.source.load(key).then(
         (t) => {
           if (`${t.ix}_${t.iz}` !== key) throw new Error(`sim tile ${key}: the source gave chunk ${t.ix}_${t.iz}`);
+          if (!this.chunks.has(key)) this.fetched.set(key, t); // (added by the next update that needs it)
           return t;
         },
         (err: unknown) => {

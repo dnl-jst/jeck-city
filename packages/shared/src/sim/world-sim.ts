@@ -1,6 +1,7 @@
 import { chunkKey, type WorldManifestV3 } from '../assets/manifest';
 import { heightAt } from '../assets/terrain';
 import type { BikeState, RiddenBike } from '../physics/bike';
+import { BIKE_SPECS } from '../physics/biketypes';
 import { CAR_SEATS } from '../physics/carseats';
 import { CAR_SPECS } from '../physics/cartypes';
 import { Character, type CharacterState } from '../physics/character';
@@ -15,7 +16,7 @@ import { createPhysicsWorld, timeSlicer, type PhysicsWorld } from '../physics/wo
 import type { TileSource } from '../world/source';
 import { TiledWorld } from '../world/tiled-world';
 import { NEUTRAL_INPUT, type PlayerInput } from '../net/codec';
-import { ENTER_MAX_DIST, TICK_HZ, type StationId } from '../net/constants';
+import { ENTER_MAX_DIST, MAX_REPLAY_STEPS, TICK_HZ, type StationId } from '../net/constants';
 import type { WorldAssets } from './assets';
 import { approachPoint, boardingPath, boardSeconds, DRIVER_SEAT, pickSeat, toCarPoint } from './boarding';
 import { CarPool, type PlayerId } from './cars';
@@ -123,12 +124,21 @@ const FACE_MIN_SPEED = 0.2;
 /** A rider's bell rings at most once per this many ticks (0.25 s). */
 const BELL_EVERY = 15;
 
+/** m/s: the fastest the own figure or vehicle moves (the helicopter; cars, bikes and running are slower). */
+export const FASTEST_SPEED = Math.max(
+  TUNING.heli.maxSpeed, TUNING.vehicle.maxForwardKmh / 3.6, TUNING.character.runSpeed, ...Object.values(BIKE_SPECS).map((b) => b.sprintKmh / 3.6),
+);
+/** m: how far the largest vehicle reaches from its centre (half its diagonal; the helicopter's tail boom). */
+export const VEHICLE_REACH = Math.max(...Object.values(CAR_SPECS).map((c) => Math.max(
+  Math.hypot(c.length / 2, c.width / 2), c.fly ? Math.abs(c.fly.tail.z) + c.fly.tail.halfZ : 0,
+)));
 /**
  * m: a correction (replay) re-applies its inputs where the chunks within this distance of the own figure are loaded
- * (the need ring may still be loading: the steps move it a few metres at most); the client holds its prediction where
- * they are not (see the client's TileStreamer).
+ * (the need ring may still be loading); the client holds its prediction where they are not (see the client's
+ * TileStreamer). It covers the longest replay: MAX_REPLAY_STEPS ticks at FASTEST_SPEED, the vehicle's reach, and the
+ * spot beside it where one gets out (ENTER_MAX_DIST).
  */
-export const GROUND_MARGIN = 30;
+export const GROUND_MARGIN = Math.ceil((FASTEST_SPEED * MAX_REPLAY_STEPS) / TICK_HZ + VEHICLE_REACH + ENTER_MAX_DIST);
 
 /**
  * The shared simulation: physics world, street props, the car pool and the players, advanced one fixed tick
@@ -290,6 +300,16 @@ export class WorldSim {
     if (!this.tiled || this.active === 'all') return;
     const foci = this.foci === 'players' ? [] : this.foci;
     await this.tiled.ensure([...this.playerPoints(), ...foci, ...points], budgetMs);
+  }
+
+  /**
+   * As ensureAround, without waiting (TiledWorld.update): drops, adds what has arrived, starts the missing fetches. The
+   * client calls it every frame; a slow tile holds nothing up.
+   */
+  updateAround(points: readonly XZ[] = [], budgetMs = 0): void {
+    if (!this.tiled || this.active === 'all') return;
+    const foci = this.foci === 'players' ? [] : this.foci;
+    this.tiled.update([...this.playerPoints(), ...foci, ...points], budgetMs);
   }
 
   /**

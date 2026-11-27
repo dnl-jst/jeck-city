@@ -141,6 +141,38 @@ describe('TiledWorld', () => {
     pw.world.free();
   });
 
+  test('a slow need tile delays only the calls that need it: a later call requests and adds its own chunks at once', async () => {
+    const asked: string[] = [];
+    let answer: (() => void) | null = null;
+    const { pw, tw } = await world((tiles) => {
+      const ok = memorySource(tiles);
+      return {
+        load: (k) => {
+          asked.push(k);
+          // 0_0 answers only when the test lets it
+          return k === '0_0' ? new Promise((r) => { answer = () => r(ok.load(k)); }) : ok.load(k);
+        },
+      };
+    });
+    let first = false;
+    const slow = tw.ensure([{ x: 100, z: 100 }], 0).then(() => { first = true; });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(asked).toContain('0_0');
+    expect(first).toBe(false);
+    // the player went on to x = −300: 0_0 is 300 m away (not needed), −2_* are needed; nothing waits on 0_0
+    const p = { x: -300, z: 100 };
+    await tw.ensure([p], 0);
+    expect(asked).toContain('-2_0');
+    expect(tw.ready([p])).toBe(true);
+    expect(tw.loaded('0_0')).toBe(false);
+    // 0_0 answers late: the first call resolves (no longer needed), and 0_0 is not added (the newest plan does not need it)
+    answer!();
+    await slow;
+    expect(first).toBe(true);
+    expect(tw.loaded('0_0')).toBe(false);
+    pw.world.free();
+  });
+
   test('ensure: want chunks are fetched in the background and added nearest first within the budget', async () => {
     const { pw, tw, events } = await world();
     const p = { x: -300, z: 100 }; // need: −2_* (≤ 141 m) and −1_* (100 m); want: none on the terrain; 0_* are 300 m

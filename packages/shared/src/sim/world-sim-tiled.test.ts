@@ -9,7 +9,11 @@ import { fixtureAssets, fixtureWorld, type WorldIds } from './fixture.test-util'
 import { ownStateOf, type OwnState } from './replay';
 import { headingOf, type CarPose } from './rules';
 import { buildSnapshot, snapshotRound } from './snapshot';
-import { GROUND_MARGIN, WorldSim, type TiledWorldSource } from './world-sim';
+import { FASTEST_SPEED, GROUND_MARGIN, VEHICLE_REACH, WorldSim, type TiledWorldSource } from './world-sim';
+import { MAX_REPLAY_STEPS, TICK_HZ } from '../net/constants';
+import { TUNING } from '../physics/tuning';
+import { BIKE_SPECS } from '../physics/biketypes';
+import { CAR_SPECS } from '../physics/cartypes';
 
 const N = NEUTRAL_INPUT(0);
 const USE: PlayerInput = { ...N, use: true };
@@ -397,3 +401,54 @@ describe('objects a players client never loaded', () => {
     expect(client.player(1).pos.x - from.char.x).toBeGreaterThan(0.5);
   }, 60_000);
 });
+
+describe('GROUND_MARGIN covers the longest replay', () => {
+  test('at least MAX_REPLAY_STEPS ticks at the fastest speed of any vehicle, plus the largest one\'s reach', () => {
+    const speeds = [
+      TUNING.heli.maxSpeed, TUNING.vehicle.maxForwardKmh / 3.6, TUNING.character.runSpeed, ...Object.values(BIKE_SPECS).map((b) => b.sprintKmh / 3.6),
+    ];
+    const reach = Math.max(...Object.values(CAR_SPECS).map((c) => Math.max(Math.hypot(c.length / 2, c.width / 2), c.fly ? Math.abs(c.fly.tail.z) + c.fly.tail.halfZ : 0)));
+    expect(GROUND_MARGIN).toBeGreaterThanOrEqual(Math.ceil((Math.max(...speeds) * MAX_REPLAY_STEPS) / TICK_HZ + reach));
+    expect(FASTEST_SPEED).toBe(Math.max(...speeds));
+  });
+
+  /** On the server, player 1 sits in car 1, put at (x, 0) facing +x and shoved to the fastest speed; its own state. */
+  async function fastCar(x: number) {
+    const w = fixtureWorld(strip());
+    const server = await WorldSim.create(w, { active: 'all' }), client = await WorldSim.create(w, { active: 'players' });
+    const car = w.ids.car(1);
+    server.addPlayer(1, leftOf(server.cars.pose(car)!, 2.5));
+    run(server, 10);
+    server.step(new Map([[1, USE]]));
+    run(server, 400);
+    expect(server.player(1).carId).toBe(car);
+    const b = server.cars.vehicle(car)!.chassis, y = b.translation().y;
+    b.setTranslation({ x, y, z: 0 }, true);
+    b.setRotation({ x: 0, y: Math.SQRT1_2, z: 0, w: Math.SQRT1_2 }, true); // heading +x
+    b.setLinvel({ x: FASTEST_SPEED, y: 0, z: 0 }, true);
+    server.step(new Map([[1, { ...N, forward: 1 }]]));
+    client.addPlayer(1, { x: 0, z: 0 }); // the client has the chunks 0_* and −1_* (ground to x = 200)
+    return { client, from: ownStateOf(snapOwn(server, 1)), w };
+  }
+
+  test('a full replay window at top speed towards unloaded ground: replayed on loaded ground only, or held; never throws', async () => {
+    const inputs: PlayerInput[] = [...Array.from({ length: MAX_REPLAY_STEPS - 1 }, () => ({ ...N, forward: 1 })), USE];
+    const seen: boolean[] = [];
+    for (const x of [100, 130, 160, 190]) {
+      const { client, from } = await fastCar(x);
+      seen.push(client.tiled!.ready([from.car!], GROUND_MARGIN));
+      const off: number[] = [];
+      const ready = client.tiled!.ready([from.car!], GROUND_MARGIN);
+      expect(() => client.replay(1, from, inputs, () => {
+        const p = client.player(1).pos;
+        if (!client.tiled!.loadedAt(p.x + VEHICLE_REACH, p.z)) off.push(p.x);
+      })).not.toThrow();
+      expect(off, `from x = ${x}`).toEqual([]);
+      const p = client.player(1).pos;
+      if (ready) expect(p.x, `from x = ${x}: replayed`).not.toBeCloseTo(from.car!.x, 0);
+      else expect(p.x, `from x = ${x}: held`).toBeCloseTo(from.car!.x, 1);
+    }
+    expect(seen).toEqual([true, true, false, false]); // (both branches ran)
+  }, 120_000);
+});
+
