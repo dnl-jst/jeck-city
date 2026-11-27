@@ -74,14 +74,14 @@ npm run pipeline
 docker build -f apps/server/Dockerfile -t nippes-nights .
 ```
 
-Fehlt `apps/client/public/world/` (oder darin `index.json`, `manifest.json`, `collision.bin`, `terrain.bin`), bricht der
+Fehlt `apps/client/public/world/` (oder darin `index.json`, `manifest3.json` oder die Kacheln `sim_*.bin`), bricht der
 Build mit einer klaren Meldung ab. `.dockerignore` darf den Ordner nicht ausschließen.
 
 Das Build-Argument `WORLD_FILES` bestimmt, wie viel Welt ins Image kommt:
 
 - `full` (Standard): die ganze Welt; der Server liefert sie selbst unter `/world/` aus.
-- `server`: nur die Dateien, die der Server lädt (`index.json`, `manifest.json`, `collision.bin`, `terrain.bin`,
-  `transit-collision.bin`). Die Browser laden die Welt dann aus dem Objektspeicher (`WORLD_URL`, siehe
+- `server`: nur die Dateien, die der Server lädt (`index.json`, `manifest3.json` und je Chunk die Kachel
+  `sim_<ix>_<iz>.bin`). Die Browser laden die Welt dann aus dem Objektspeicher (`WORLD_URL`, siehe
   „Welt im Objektspeicher“). Deutlich kleineres Image; ohne `WORLD_URL` startet es nicht (der Server meldet, dass
   Weltdateien aus `index.json` fehlen).
 
