@@ -175,3 +175,12 @@ test('quantizeTileObjects is what the codec stores (idempotent, exact round trip
   const tile: SimTile = { ix: 0, iz: 0, terrain: { x0: 0, z0: 0, cols: 0, rows: 0, datum: 0, heights: new Float32Array(0) }, pieces: [], vertices: new Float32Array(0), objects: raw };
   expect(decodeSimTile(encodeSimTile(tile, 0)).objects).toEqual(q);
 });
+
+test('quantizeTileObjects never gives −0 (what the codec decodes is +0)', () => {
+  const raw: TileObjects = { ...empty(), lamps: [{ x: -0.0004, y: -0, z: -0.0001 }], tramStops: [{ name: 's', x: -0.0002, y: 0, z: 0, heading: 0 }] };
+  const q = quantizeTileObjects(raw);
+  expect(Object.is(q.lamps[0]!.x, 0) && Object.is(q.lamps[0]!.y, 0) && Object.is(q.lamps[0]!.z, 0)).toBe(true);
+  expect(Object.is(q.tramStops[0]!.x, 0)).toBe(true);
+  const tile: SimTile = { ix: 0, iz: 0, terrain: { x0: 0, z0: 0, cols: 0, rows: 0, datum: 0, heights: new Float32Array(0) }, pieces: [], vertices: new Float32Array(0), objects: raw };
+  expect(decodeSimTile(encodeSimTile(tile, 0)).objects).toEqual(q);
+});

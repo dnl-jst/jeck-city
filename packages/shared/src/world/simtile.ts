@@ -15,7 +15,8 @@ export const simTileFile = (ix: number, iz: number): string => `sim_${ix}_${iz}.
  * stores positions (x, y, z, also of shop signs) as int32 millimetres and headings, quaternions and sign widths as
  * float32; quantizeTileObjects applies exactly that, so the pipeline quantises first and computes everything that
  * depends on a value (e.g. a height under a position) from the quantised one. Then a round trip is exact.
- * parked: q = the car's resting rotation, heading its yaw; type = index in CAR_TYPES. bikes: type = index in
+ * parked: the car's resting pose as parkedPose gives it (y = chassis centre, VEHICLE_REST_Y above the terrain; q = its
+ * rotation), heading its yaw; type = index in CAR_TYPES. bikes: type = index in
  * BIKE_TYPES, down = lies on its side. racks: kind 0 stand, 1 wall loop. Shops are the manifest's shops unchanged.
  */
 export type TileObjects = {
@@ -42,7 +43,8 @@ const ENTRY = 12; // uint32 id, offset, length
 const S_TERRAIN = 1, S_COLLISION = 2, S_PIECES = 3, S_OBJECTS = 4;
 const MAX_CM = 65535;
 
-const mm = (v: number): number => Math.round(v * 1000) / 1000;
+// (+ 0 turns the −0 of values in (−0.0005, 0] into +0, which is what the codec decodes)
+const mm = (v: number): number => Math.round(v * 1000) / 1000 + 0;
 const f32 = Math.fround;
 
 /** `o` as the codec stores it (see TileObjects). */
