@@ -1,7 +1,7 @@
 import { expect, test } from 'vitest';
 import { Matrix4 } from 'three';
-import type { TerrainGrid } from '@nn/shared';
-import { gridGround, LAMP_LIGHT_Y, lampMatrix, needsTreeRebuild, signCorners, TREE_REBUILD_MOVE, TREE_RENDER_RADIUS, TREE_SHADOW_RADIUS, treeMatrix, treeSets } from './props';
+import { heightAt, type TerrainGrid } from '@nn/shared';
+import { LAMP_LIGHT_Y, lampMatrix, needsTreeRebuild, signCorners, TREE_REBUILD_MOVE, TREE_RENDER_RADIUS, TREE_SHADOW_RADIUS, treeMatrix, treeSets } from './props';
 
 /** 101 × 101 m grid from (0, 0) with h = 0.1·x. */
 function slope(): TerrainGrid {
@@ -10,6 +10,8 @@ function slope(): TerrainGrid {
   for (let r = 0; r < rows; r++) for (let c = 0; c < cols; c++) heights[r * cols + c] = 0.1 * c;
   return { x0: 0, z0: 0, cols, rows, datum: 0, heights };
 }
+
+const gridGround = (t: TerrainGrid) => (x: number, z: number) => heightAt(t, x, z);
 
 test('lamps and trees sit on terrain', () => {
   const t = slope();

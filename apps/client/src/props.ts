@@ -5,7 +5,7 @@ import {
 } from 'three';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import type { TreeLevel, TreeVariant } from './trees';
-import { chunkKey, heightAt, propHash as hash, treeScale, type PropPose, type TerrainGrid, type WorldManifest } from '@nn/shared';
+import { chunkKey, propHash as hash, treeScale, type PropPose, type WorldManifest } from '@nn/shared';
 
 /** Street trees are drawn only within this distance of the camera (m)… */
 export const TREE_RENDER_RADIUS = 250;
@@ -42,9 +42,6 @@ const tq = new Quaternion(), ts = new Vector3(), tp = new Vector3();
 
 /** Ground height at (x, z), null where it is not known (a tiled world: the chunk is not loaded). */
 export type Ground = (x: number, z: number) => number | null;
-
-/** The whole terrain grid as a Ground. */
-export const gridGround = (t: TerrainGrid): Ground => (x, z) => heightAt(t, x, z);
 
 /** Instance matrix of a lamp at (x, z) standing on the ground; `light` is where its lantern glows; null without ground. */
 export function lampMatrix(ground: Ground, x: number, z: number, out: Matrix4): { light: { x: number; y: number; z: number } } | null {

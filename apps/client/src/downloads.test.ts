@@ -3,8 +3,7 @@ import { categoryOf, DownloadMeter, downloadSummary, formatBytes, formatEta, tra
 
 describe('download categories', () => {
   test('by file name', () => {
-    expect(categoryOf('/world/collision.bin')).toBe('physics');
-    expect(categoryOf('/world/terrain.bin?x=1')).toBe('physics');
+    expect(categoryOf('/world/sim_3_-1.bin?x=1')).toBe('physics');
     expect(categoryOf('http://h/world/chunk_0_-1.glb')).toBe('city');
     expect(categoryOf('/world/model_st-marien.glb')).toBe('city');
     expect(categoryOf('/world/car_smart_lod.glb')).toBe('models');
@@ -25,7 +24,7 @@ describe('download categories', () => {
 
   test('categoryOf classifies a bucket URL by its logical name', () => {
     expect(categoryOf('https://b.example/objects/ab/ab0123.glb', () => 'chunk_0_1.glb')).toBe('city');
-    expect(categoryOf('https://b.example/objects/cd/cd0123.bin', () => 'collision.bin')).toBe('physics');
+    expect(categoryOf('https://b.example/objects/cd/cd0123.bin', () => 'sim_0_0.bin')).toBe('physics');
     // no logical name: the URL's own file name
     expect(categoryOf('/world/map.json', () => null)).toBe('map');
   });
@@ -33,7 +32,7 @@ describe('download categories', () => {
   test('the meter classifies through its name resolver', () => {
     const m = new DownloadMeter((url) => (url.includes('/objects/') ? 'car_smart.glb' : null));
     m.begin('https://b.example/objects/ef/ef0123.glb', 100, false);
-    m.begin('/world/terrain.bin', 50, false);
+    m.begin('/world/sim_0_0.bin', 50, false);
     expect(m.snapshot(0).categories.map((c) => c.cat)).toEqual(['physics', 'models']);
   });
 });
@@ -41,7 +40,7 @@ describe('download categories', () => {
 describe('download meter', () => {
   test('plain responses: received, total, categories', () => {
     const m = new DownloadMeter();
-    const a = m.begin('/world/collision.bin', 1000, false);
+    const a = m.begin('/world/sim_0_0.bin', 1000, false);
     const b = m.begin('/world/chunk_0_0.glb', 500, false);
     m.data(a, 400);
     m.data(b, 500);
