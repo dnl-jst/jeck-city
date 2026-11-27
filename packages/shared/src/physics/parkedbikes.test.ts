@@ -379,6 +379,25 @@ describe('tiled: bikes and racks come and go with their chunk', () => {
     expect(bikes.ids().map((i) => bikes.pose(i))).toEqual([{ x: 0, y: 0, z: 0, heading: 0, fall: 0 }, { x: 3, y: 0, z: 0, heading: 0.5, fall: 1 }]);
   });
 
+  test('a streamed stand-in released over ground not loaded keeps no body there until the ground comes', async () => {
+    const pw = await testWorld(flat());
+    const bikes = new ParkedBikes(pw, 20);
+    bikes.addChunk(10, tile());
+    bikes.hasGround = (x) => x < 50;
+    const away = { x: 60, y: 0, z: 0, heading: 1, fall: 0 };
+    bikes.follow(10, { ...away, x: 40 });
+    bikes.follow(10, away);
+    bikes.release(10, away);
+    expect(bikes.following().has(10)).toBe(false);
+    expect(bikes.body(10)).toBeUndefined();
+    expect(bikes.pose(10)).toEqual(away);
+    bikes.updatePhysics(60, 0);
+    expect(bikes.body(10)).toBeUndefined();
+    bikes.hasGround = () => true;
+    bikes.updatePhysics(60, 0);
+    expect(bikes.body(10)!.translation().x).toBeCloseTo(60, 3);
+  });
+
   test('a ridden or moved bike keeps its state without its chunk; a moved one back home in an unloaded chunk is forgotten', async () => {
     const pw = await testWorld(flat());
     const bikes = new ParkedBikes(pw, 20);

@@ -1,5 +1,7 @@
 import { expect, test } from 'vitest';
 import { decodeTerrain, encodeTerrain, type TerrainGrid } from '../assets/terrain';
+import { BIKE_TYPES } from '../physics/biketypes';
+import { CAR_TYPES } from '../physics/cartypes';
 import { decodeSimTile, encodeSimTile, quantizeTileObjects, SIM_TILE_VERSION, simTileFile, TERRAIN_RING, type SimTile, type TileObjects } from './simtile';
 
 /** Deterministic PRNG (mulberry32). */
@@ -183,4 +185,25 @@ test('quantizeTileObjects never gives −0 (what the codec decodes is +0)', () =
   expect(Object.is(q.tramStops[0]!.x, 0)).toBe(true);
   const tile: SimTile = { ix: 0, iz: 0, terrain: { x0: 0, z0: 0, cols: 0, rows: 0, datum: 0, heights: new Float32Array(0) }, pieces: [], vertices: new Float32Array(0), objects: raw };
   expect(decodeSimTile(encodeSimTile(tile, 0)).objects).toEqual(q);
+});
+
+test('object enums out of range (car type, bike type, rack kind) are refused on decode, naming the tile and the field', () => {
+  const at = (objects: Partial<TileObjects>): ArrayBuffer => encodeSimTile({
+    ix: 2, iz: -3, terrain: { x0: 0, z0: 0, cols: 0, rows: 0, datum: 0, heights: new Float32Array(0) }, pieces: [], vertices: new Float32Array(0), objects: { ...empty(), ...objects },
+  }, 0);
+  const car = { x: 1, y: 0, z: 1, qx: 0, qy: 0, qz: 0, qw: 1, heading: 0, color: 1 };
+  const bike = { x: 1, y: 0, z: 1, heading: 0, color: 1, down: false };
+  expect(() => decodeSimTile(at({ parked: [{ ...car, type: CAR_TYPES.length }] }))).toThrow(/sim_2_-3\.bin: car type 5 out of range/);
+  expect(() => decodeSimTile(at({ bikes: [{ ...bike, type: BIKE_TYPES.length }] }))).toThrow(/sim_2_-3\.bin: bike type 7 out of range/);
+  expect(() => decodeSimTile(at({ racks: [{ x: 1, y: 0, z: 1, heading: 0, kind: 2 }] }))).toThrow(/sim_2_-3\.bin: rack kind 2 out of range/);
+  // the last valid ones decode
+  const ok = decodeSimTile(at({ parked: [{ ...car, type: CAR_TYPES.length - 1 }], bikes: [{ ...bike, type: BIKE_TYPES.length - 1 }], racks: [{ x: 1, y: 0, z: 1, heading: 0, kind: 1 }] }));
+  expect([ok.objects.parked[0]!.type, ok.objects.bikes[0]!.type, ok.objects.racks[0]!.kind]).toEqual([CAR_TYPES.length - 1, BIKE_TYPES.length - 1, 1]);
+});
+
+test('an encode error keeps its cause', () => {
+  const { tile } = full();
+  let err: unknown = null;
+  try { encodeSimTile(tile, 50); } catch (e) { err = e; }
+  expect((err as Error).cause).toBeInstanceOf(Error);
 });

@@ -233,7 +233,7 @@ describe('TerrainFields', () => {
     pw.world.free();
   }, 60_000);
 
-  test('a single heightfield (createPhysicsWorld with one grid) still marks its one handle as the terrain', async () => {
+  test('test util (testWorld, one whole-grid heightfield; production never builds one): its one handle is marked as the terrain, as the tests on it rely on', async () => {
     const t = grid(-50, -50, 101, 101, () => 0);
     const pw = await testWorld(NO_CITY, t, { openings: [[-2, -2, 2, -2, 2, 2, -2, 2]] });
     let n = 0;

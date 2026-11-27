@@ -395,9 +395,9 @@ describe('objects a players client never loaded', () => {
   test('a correction inside loaded ground whose need ring is still loading replays its inputs (no jump back)', async () => {
     const w = fixtureWorld(strip());
     const server = await WorldSim.create(w, { active: 'all' }), client = await WorldSim.create(w, { active: 'players' });
-    // at x = 150 the need distance reaches chunk 1_* (50 m), which the client has not loaded; GROUND_MARGIN does not
-    const at = { x: 150, z: 0 };
-    expect(GROUND_MARGIN).toBeLessThan(50);
+    // at x = 120 the need distance reaches chunk 1_* (80 m), which the client has not loaded; GROUND_MARGIN does not
+    const at = { x: 120, z: 0 };
+    expect(GROUND_MARGIN).toBeLessThan(80);
     server.addPlayer(1, at);
     client.addPlayer(1, { x: 0, z: 0 });
     run(server, 30);
@@ -412,12 +412,12 @@ describe('objects a players client never loaded', () => {
 });
 
 describe('GROUND_MARGIN covers the longest replay', () => {
-  test('at least MAX_REPLAY_STEPS ticks at the fastest speed of any vehicle, plus the largest one\'s reach', () => {
+  test('at least MAX_REPLAY_STEPS ticks at the fastest speed of any vehicle, plus the largest one\'s reach and a collision triangle\'s reach out of its chunk', () => {
     const speeds = [
       TUNING.heli.maxSpeed, TUNING.vehicle.maxForwardKmh / 3.6, TUNING.character.runSpeed, ...Object.values(BIKE_SPECS).map((b) => b.sprintKmh / 3.6),
     ];
     const reach = Math.max(...Object.values(CAR_SPECS).map((c) => Math.max(Math.hypot(c.length / 2, c.width / 2), c.fly ? Math.abs(c.fly.tail.z) + c.fly.tail.halfZ : 0)));
-    expect(GROUND_MARGIN).toBeGreaterThanOrEqual(Math.ceil((Math.max(...speeds) * MAX_REPLAY_STEPS) / TICK_HZ + reach));
+    expect(GROUND_MARGIN).toBeGreaterThanOrEqual(Math.ceil((Math.max(...speeds) * MAX_REPLAY_STEPS) / TICK_HZ + reach + (2 * TUNING.world.maxTriangleEdge) / 3));
     expect(FASTEST_SPEED).toBe(Math.max(...speeds));
   });
 
@@ -443,7 +443,7 @@ describe('GROUND_MARGIN covers the longest replay', () => {
   test('a full replay window at top speed towards unloaded ground: replayed on loaded ground only, or held; never throws', async () => {
     const inputs: PlayerInput[] = [...Array.from({ length: MAX_REPLAY_STEPS - 1 }, () => ({ ...N, forward: 1 })), USE];
     const seen: boolean[] = [];
-    for (const x of [100, 130, 160, 190]) {
+    for (const x of [60, 100, 160, 190]) {
       const { client, from } = await fastCar(x);
       seen.push(client.tiled!.ready([from.car!], GROUND_MARGIN));
       const off: number[] = [];

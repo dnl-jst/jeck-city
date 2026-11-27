@@ -186,11 +186,14 @@ export function parseManifestV3(json: unknown): WorldManifestV3 {
   const spawnBike = o.spawnBike === null ? null : count(o.spawnBike, 'spawnBike');
   const mt = obj(o.mapTiles, 'mapTiles');
   if (mt.size !== 1000) fail('mapTiles.size', 'must be 1000');
+  const chunks = arr(o.chunks, 'chunks', chunkEntry);
+  // (an id: below the world's number of bikes, which the chunks count)
+  if (spawnBike !== null && spawnBike >= chunks.reduce((n, c) => n + c.bikes, 0)) fail('spawnBike', 'must be the id of one of the chunks\' bikes');
   return {
     version: 3,
     origin: nums(o.origin, 'origin', ['e', 'n']),
     chunkSize: CHUNK_SIZE,
-    chunks: arr(o.chunks, 'chunks', chunkEntry),
+    chunks,
     spawn: nums(o.spawn, 'spawn', ['x', 'y', 'z', 'heading']),
     spawnBike,
     boundary: arr(o.boundary, 'boundary', (v, p) => {

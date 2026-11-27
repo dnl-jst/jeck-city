@@ -207,7 +207,7 @@ describe('terrain', () => {
     expect(car.speed()).toBeGreaterThan(2);
   });
 
-  test('boundary walls follow the terrain: at the high end (10 m up) they still stop the character', async () => {
+  test('reference test world (testWorld\'s whole-grid walls; the tiled walls: tiled-world.test): boundary walls follow the terrain, at the high end (10 m up) they still stop the character', async () => {
     // Rises 10 m from x = −20 to x = 20; the boundary square ±40 has its east wall on the high plateau.
     const t = grid(-60, -60, 121, 121, (x) => 10 * Math.min(1, Math.max(0, (x + 20) / 40)));
     const pw = await testWorld(noCity([-40, -40, 40, -40, 40, 40, -40, 40]), t);

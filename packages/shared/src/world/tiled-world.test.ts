@@ -198,7 +198,7 @@ describe('TiledWorld', () => {
     expect(tw.loaded('0_0')).toBe(true);
     expect(tw.fields.has(0, 1)).toBe(false);
     // removing every loaded chunk leaves nothing behind
-    await tw.ensure([], 0);
+    await tw.ensure([{ x: 50_000, z: 50_000 }], 0); // (far from every chunk)
     expect(colliders(pw)).toBe(start);
     pw.world.free();
   });
@@ -215,7 +215,7 @@ describe('TiledWorld', () => {
     expect(tw.fields.has(0, 1)).toBe(false);
     // every need chunk after it in the list is there too
     for (const k of ['0_0', '-1_0', '1_0', '0_-1', '1_1', '-1_1', '1_-1', '-1_-1']) expect(tw.loaded(k), k).toBe(true);
-    await tw.ensure([], 0);
+    await tw.ensure([{ x: 50_000, z: 50_000 }], 0); // (far from every chunk)
     expect(colliders(pw)).toBe(start);
     pw.world.free();
   });

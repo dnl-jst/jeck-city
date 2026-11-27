@@ -235,9 +235,20 @@ export class CarPool {
     b.setNextKinematicRotation(q);
   }
 
-  /** A followed car the server no longer streams: dynamic again, at rest on `pose` (where the server says it stands). */
+  /**
+   * A followed car the server no longer streams: dynamic again, at rest on `pose` (where the server says it stands).
+   * Over ground not loaded it keeps no body (nothing would hold it up), as a car resting in a chunk not loaded; it
+   * gets one near a player once the ground is there (updateProximity).
+   */
   release(i: number, pose: CarPose): void {
     if (!this.followed.delete(i)) return;
+    if (!this.hasGround(pose.x, pose.z)) {
+      this.vehicles.get(i)!.dispose();
+      this.vehicles.delete(i);
+      this.cars.get(i)!.pose = { ...pose };
+      this.forgetIfHome(i);
+      return;
+    }
     const b = this.vehicles.get(i)!.chassis;
     b.setBodyType(this.pw.rapier.RigidBodyType.Dynamic, false);
     b.setTranslation({ x: pose.x, y: pose.y, z: pose.z }, false);

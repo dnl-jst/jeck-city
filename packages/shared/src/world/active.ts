@@ -24,7 +24,8 @@ export class ActiveSet {
 
   /**
    * need: every chunk within `need` of a point; want: those beyond `need` but within `want` of one,
-   * nearest first; drop: the chunks of `loaded` beyond `drop` of every point (in the order given).
+   * nearest first; drop: the chunks of `loaded` beyond `drop` of every point (in the order given). No points drops
+   * nothing (a moment without players or foci keeps what is loaded; a caller that wants every chunk gone says where).
    */
   plan(points: readonly XZ[], loaded: Iterable<string> = []): { need: string[]; want: string[]; drop: string[] } {
     const best = new Map<ChunkEntry, number>();
@@ -41,7 +42,7 @@ export class ActiveSet {
     }
     want.sort((a, b) => a.d - b.d);
     const drop: string[] = [];
-    for (const key of loaded) {
+    if (points.length > 0) for (const key of loaded) {
       const e = this.dir.entry(key);
       if (!e || points.every((p) => chunkDistance(e, p.x, p.z) > this.o.drop)) drop.push(key);
     }

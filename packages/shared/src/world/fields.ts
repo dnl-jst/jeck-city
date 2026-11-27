@@ -5,9 +5,13 @@ import { terrainCollider, type Area, type PhysicsWorld } from '../physics/world'
 import { openingTest } from '../transit';
 
 /**
- * A dynamic body keeps its field until its centre is this far (m) beyond that field's chunk. With TERRAIN_RING (8 m)
- * of overlap, a body reaching up to 5 m beyond its centre stays on its own field (a transporter or a fallen lamp post
- * about 3 m; the seam test pins the pair).
+ * A dynamic body keeps its field until its origin (b.translation()) is this far (m) beyond that field's chunk. With
+ * TERRAIN_RING (8 m) of overlap, a body whose parts reach up to 5 m from its origin stays on its own field's samples
+ * (a transporter about 3 m; the seam test pins the pair). Two reach further: a lying lamp (origin at the foot of its
+ * 6 m post) and the helicopter (tail 6.8 m behind its origin) can put a part up to 9–9.8 m past the line, 1–1.8 m
+ * beyond the owning field's ring. That part has no terrain contact there (the other field's contacts are filtered
+ * out): a lamp's tip or the tail sinks into the ground or rests on the body's other parts until the owner switches.
+ * Server and client run the same rule, so this only adds to the documented owner noise; the ring stays 8 m.
  */
 export const FIELD_HYSTERESIS = 3;
 

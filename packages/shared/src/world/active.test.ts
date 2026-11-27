@@ -55,7 +55,13 @@ describe('ActiveSet', () => {
     const loaded = ['0_0', '2_0', '3_0', '-5_-5'];
     // (2_0 is 300 m from x = 100: kept; 3_0 500 m: dropped)
     expect(a.plan([{ x: 100, z: 100 }], loaded).drop).toEqual(['3_0', '-5_-5']);
-    expect(a.plan([], loaded).drop).toEqual(loaded);
+  });
+
+  test('no points: nothing is dropped (and nothing needed); a point far outside drops every loaded chunk', () => {
+    const a = new ActiveSet(dir());
+    const loaded = ['0_0', '2_0', '-5_-5'];
+    expect(a.plan([], loaded)).toEqual({ need: [], want: [], drop: [] });
+    expect(a.plan([{ x: 50_000, z: 50_000 }], loaded).drop).toEqual(loaded);
   });
 
   test('distances can be set', () => {

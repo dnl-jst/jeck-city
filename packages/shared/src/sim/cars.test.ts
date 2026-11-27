@@ -165,6 +165,28 @@ describe('tiled: cars come and go with their chunk', () => {
     expect(cars.ids().map((i) => cars.pose(i))).toEqual(before);
   });
 
+  test('a streamed stand-in released over ground not loaded keeps no body there (nothing below it) until the ground comes', async () => {
+    const { cars } = await tiled();
+    cars.addChunk(4, tile());
+    const away = { x: 60, y: VEHICLE_REST_Y, z: 0, qx: 0, qy: 0, qz: 0, qw: 1 };
+    cars.hasGround = (x) => x < 50;
+    cars.follow(4, { ...away, x: 40 });
+    cars.follow(4, away);
+    cars.release(4, away);
+    expect(cars.following().has(4)).toBe(false);
+    expect(cars.vehicle(4)).toBeNull();
+    expect(cars.pose(4)).toEqual(away);
+    cars.updateProximity([{ x: 60, z: 0 }]);
+    expect(cars.vehicle(4)).toBeNull();
+    cars.hasGround = () => true;
+    cars.updateProximity([{ x: 60, z: 0 }]);
+    expect(cars.vehicle(4)!.pose().x).toBeCloseTo(60, 3);
+    // over loaded ground the released car keeps its (resting) body, as before
+    cars.follow(5, { ...cars.pose(5)!, x: 8 });
+    cars.release(5, { ...cars.pose(5)!, x: 8 });
+    expect(cars.vehicle(5)!.chassis.isSleeping()).toBe(true);
+  });
+
   test('a car driven away keeps its state when its chunk goes, loses its body with the ground and gets it back near a player', async () => {
     const { pw, cars } = await tiled();
     cars.addChunk(4, tile());

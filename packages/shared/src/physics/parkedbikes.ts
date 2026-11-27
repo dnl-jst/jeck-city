@@ -365,10 +365,20 @@ export class ParkedBikes {
     b.setNextKinematicRotation(q);
   }
 
-  /** A followed bike the server no longer streams: dynamic again, at rest on `pose` (where the server says it stands). */
+  /**
+   * A followed bike the server no longer streams: dynamic again, at rest on `pose` (where the server says it stands).
+   * Over ground not loaded it keeps no body, as CarPool.release.
+   */
   release(id: number, pose: BikePose): void {
     if (!this.followed.delete(id)) return;
     const b = this.bodies.get(id)!;
+    if (!this.hasGround(pose.x, pose.z)) {
+      this.removeBody(id, b);
+      this.setFall(id, fallOf(pose));
+      this.bikes.get(id)!.pose = { ...pose };
+      this.forgetIfHome(id);
+      return;
+    }
     b.setBodyType(this.pw.rapier.RigidBodyType.Dynamic, false);
     this.rest(id, pose);
   }

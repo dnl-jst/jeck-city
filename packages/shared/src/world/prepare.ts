@@ -198,6 +198,14 @@ function edge2(v: Float32Array, p: number, q: number): number {
   return dx * dx + dy * dy + dz * dz;
 }
 
+/**
+ * m: how far a collision triangle can reach beyond the square of the piece (and so of the chunk) that holds it.
+ * Triangles go by their centroid (tileTriangles), and after subdivideLargeTriangles no edge is longer than
+ * maxTriangleEdge (L): a corner lies two thirds of a median from the centroid, and a median is at most L
+ * (m_a = ½√(2b² + 2c² − a²) ≤ ½√(4L²)), so 2L/3 (21.3 m; the equilateral triangle's L/√3 = 18.5 m is not the worst).
+ */
+export const TRIANGLE_REACH = (2 * TUNING.world.maxTriangleEdge) / 3;
+
 /** The city's collision mesh prepared for colliders: vertices (after subdivision) and the pieces indexing them. */
 export type Prepared = { vertices: Float32Array; pieces: Piece[] };
 

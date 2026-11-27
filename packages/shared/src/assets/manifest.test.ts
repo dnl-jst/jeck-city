@@ -10,7 +10,7 @@ const validV3 = (): WorldManifestV3 => ({
     { key: '1_0', ix: 1, iz: 0, glb: null, sim: { file: 'sim_1_0.bin', bytes: 50 }, cars: 0, bikes: 2, lamps: 0 },
   ],
   spawn: { x: 1, y: 0.12, z: 2, heading: 3 },
-  spawnBike: 2,
+  spawnBike: 1,
   boundary: [[0, 1.5, 0], [1, 1.25, 0], [1, 1, 1]],
   carModels: [{ type: 'smart', file: 'car_smart.glb', lod: 'car_smart_lod.glb', bytes: 7 }],
   models: [{ id: 'DENW3', chunk: '0_0', file: 'model_a.glb', bytes: 99 }],
@@ -43,6 +43,9 @@ test('manifest v3 parse rejects bad versions, chunks, boundary and map tiles', (
   expect(() => parseManifestV3({ ...validV3(), boundary: [[0, 0]] })).toThrow();
   expect(() => parseManifestV3({ ...validV3(), mapTiles: { ...validV3().mapTiles, size: 500 } })).toThrow();
   expect(() => parseManifestV3({ ...validV3(), spawnBike: undefined })).toThrow();
+  const bikes = validV3().chunks.reduce((n, c) => n + c.bikes, 0);
+  expect(() => parseManifestV3({ ...validV3(), spawnBike: bikes })).toThrow(/spawnBike/);
+  expect(parseManifestV3({ ...validV3(), spawnBike: bikes - 1 }).spawnBike).toBe(bikes - 1);
   const { carModels: _c, ...noCars } = validV3();
   expect(() => parseManifestV3(noCars)).toThrow();
 });

@@ -1,6 +1,8 @@
 import { decodeCollision, encodeCollision } from '../assets/collision';
 import type { Shop } from '../assets/manifest';
 import type { TerrainGrid } from '../assets/terrain';
+import { BIKE_TYPES } from '../physics/biketypes';
+import { CAR_TYPES } from '../physics/cartypes';
 import type { Piece } from '../physics/world';
 
 export const SIM_TILE_VERSION = 1;
@@ -265,12 +267,18 @@ function readObjects(r: Reader): TileObjects {
     return out;
   };
   const xyz = () => ({ x: r.mm(), y: r.mm(), z: r.mm() });
+  /** A byte that indexes a table of `count` entries (the pools and views look it up). */
+  const below = (count: number, what: string): number => {
+    const v = r.u8();
+    if (v >= count) throw new Error(`${what} ${v} out of range (0–${count - 1})`);
+    return v;
+  };
   const o: TileObjects = {
     lamps: list(12, xyz),
     trees: list(12, xyz),
-    parked: list(37, () => ({ ...xyz(), qx: r.f32(), qy: r.f32(), qz: r.f32(), qw: r.f32(), heading: r.f32(), color: r.u32(), type: r.u8() })),
-    bikes: list(22, () => ({ ...xyz(), heading: r.f32(), type: r.u8(), color: r.u32(), down: r.u8() === 1 })),
-    racks: list(17, () => ({ ...xyz(), heading: r.f32(), kind: r.u8() })),
+    parked: list(37, () => ({ ...xyz(), qx: r.f32(), qy: r.f32(), qz: r.f32(), qw: r.f32(), heading: r.f32(), color: r.u32(), type: below(CAR_TYPES.length, 'car type') })),
+    bikes: list(22, () => ({ ...xyz(), heading: r.f32(), type: below(BIKE_TYPES.length, 'bike type'), color: r.u32(), down: r.u8() === 1 })),
+    racks: list(17, () => ({ ...xyz(), heading: r.f32(), kind: below(2, 'rack kind') })),
     shops: list(13, () => {
       const shop: TileObjects['shops'][number] = { x: r.mm(), z: r.mm(), label: r.str(), type: r.str() };
       const flags = r.u8();
@@ -315,7 +323,7 @@ export function encodeSimTile(t: SimTile, base: number): ArrayBuffer {
     for (const [, data] of sections) w.bytes(data);
     return w.done().slice().buffer;
   } catch (e) {
-    throw new Error(`${simTileFile(t.ix, t.iz)}: ${(e as Error).message}`);
+    throw new Error(`${simTileFile(t.ix, t.iz)}: ${(e as Error).message}`, { cause: e });
   }
 }
 
@@ -353,6 +361,6 @@ export function decodeSimTile(buf: ArrayBuffer, file?: string): SimTile {
     const objects = readObjects(section(S_OBJECTS, 'objects'));
     return { ix, iz, terrain, pieces, vertices, objects };
   } catch (e) {
-    throw new Error(`${name}: ${(e as Error).message}`);
+    throw new Error(`${name}: ${(e as Error).message}`, { cause: e });
   }
 }

@@ -13,6 +13,7 @@ import { TUNING } from '../physics/tuning';
 import type { VehicleState } from '../physics/vehicle';
 import { createPhysicsWorld, timeSlicer, type PhysicsWorld } from '../physics/world';
 import type { TileSource } from '../world/source';
+import { TRIANGLE_REACH } from '../world/prepare';
 import { TiledWorld } from '../world/tiled-world';
 import { NEUTRAL_INPUT, type PlayerInput } from '../net/codec';
 import { ENTER_MAX_DIST, MAX_REPLAY_STEPS, TICK_HZ, type StationId } from '../net/constants';
@@ -128,10 +129,11 @@ export const VEHICLE_REACH = Math.max(...Object.values(CAR_SPECS).map((c) => Mat
 /**
  * m: a correction (replay) re-applies its inputs where the chunks within this distance of the own figure are loaded
  * (the need ring may still be loading); the client holds its prediction where they are not (see the client's
- * TileStreamer). It covers the longest replay: MAX_REPLAY_STEPS ticks at FASTEST_SPEED, the vehicle's reach, and the
- * spot beside it where one gets out (ENTER_MAX_DIST).
+ * TileStreamer). It covers what the longest replay can touch: MAX_REPLAY_STEPS ticks at FASTEST_SPEED, the vehicle's
+ * reach, and the spot beside it where one gets out (ENTER_MAX_DIST), plus TRIANGLE_REACH: a collision triangle of a
+ * chunk not loaded reaches that far out of its chunk, so the chunks within the sum hold every triangle the path meets.
  */
-export const GROUND_MARGIN = Math.ceil((FASTEST_SPEED * MAX_REPLAY_STEPS) / TICK_HZ + VEHICLE_REACH + ENTER_MAX_DIST);
+export const GROUND_MARGIN = Math.ceil((FASTEST_SPEED * MAX_REPLAY_STEPS) / TICK_HZ + VEHICLE_REACH + ENTER_MAX_DIST + TRIANGLE_REACH);
 
 /**
  * The shared simulation: physics world, street props, the car pool and the players, advanced one fixed tick
@@ -204,9 +206,14 @@ export class WorldSim {
    * never drops one (the server); 'players' loads chunks around the players as ensureAround is awaited (the client),
    * at creation those needed around the manifest spawn and the streamCity points. foci: where cars and parked bikes get
    * physics bodies ('players' = around every player, default). sliceMs: with 'all', let others run between the tiles
-   * after this many ms. Nothing computes a height at load: the tiles carry the final poses.
+   * after this many ms ('players' builds its first chunks in one go). retry: with 'players', a failed first ensure is
+   * made again once retry(err) resolves (it rejects to give up; without it the failure rejects create). Nothing
+   * computes a height at load: the tiles carry the final poses.
    */
-  static async create(a: TiledWorldSource, opts: { active: 'all' | 'players'; foci?: 'players' | XZ[]; sliceMs?: number; streamCity?: readonly XZ[] }): Promise<WorldSim> {
+  static async create(
+    a: TiledWorldSource,
+    opts: { active: 'all' | 'players'; foci?: 'players' | XZ[]; sliceMs?: number; streamCity?: readonly XZ[]; retry?: (err: unknown) => Promise<void> },
+  ): Promise<WorldSim> {
     const active = opts.active;
     const pw = await createPhysicsWorld();
     const tw = TiledWorld.create(pw, a.manifest, a.source);
@@ -238,7 +245,17 @@ export class WorldSim {
     };
     const sim = new WorldSim(pw, cars, props, bikes, racks, a.manifest.spawn, (x, z) => fields.heightAt(x, z), a.manifest.transit, opts.foci ?? 'players', tw, active);
     if (active === 'all') await tw.loadAll(timeSlicer(opts.sliceMs));
-    else await tw.ensure([a.manifest.spawn, ...(opts.streamCity ?? [])], 0);
+    else {
+      for (;;) {
+        try {
+          await tw.ensure([a.manifest.spawn, ...(opts.streamCity ?? [])], 0);
+          break;
+        } catch (err) {
+          if (!opts.retry) throw err;
+          await opts.retry(err);
+        }
+      }
+    }
     cars.updateProximity(sim.focusPoints());
     bikes.updateProximity(sim.focusPoints());
     // colliders created after the last world step are invisible to scene queries (spawn and exit tests) until the
