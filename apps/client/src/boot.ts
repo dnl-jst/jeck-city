@@ -4,7 +4,7 @@ import {
 import {
   CHARACTER_VARIANTS, ChunkDirectory, localToWgs84, parseManifestV3, parseMapData, parseTimeOverride, SECTION_STRIDE, sectionStates, sunState, surfaceY,
   TILE_MANIFEST_FILE, UNKNOWN_WEATHER, weatherPreset, worldHash,
-  type ChatChannel, type MapData, type SunState, type Weather, type WorldManifestV3,
+  type ChatChannel, type SunState, type Weather, type WorldManifestV3,
 } from '@nn/shared';
 import { NoWebGLError } from './errors';
 import { fadeOutIntroMusic } from './intro-music';
@@ -42,7 +42,7 @@ import { RadioTuner, type StationId } from './audio/stations';
 import { GameAudio } from './audio/game-audio';
 import { RemoteAudio } from './audio/remote-audio';
 import { RadioWheel } from './radio-wheel';
-import { MapGrid } from './map/grid';
+import { MapTiles } from './map/tiles';
 import { StreetTracker } from './map/street';
 import { Minimap } from './map/minimap';
 import { BigMap } from './map/big-map';
@@ -91,6 +91,8 @@ declare global {
      * the last ones took to build, the chunks whose download failed and wait for a retry.
      */
     __nnTiles?: () => { loaded: number; revision: number; built: number; buildMs: number[]; failing: string[] };
+    /** Read-only: the map tiles loaded, their downloads in flight, the store's revision, the tiles waiting for a retry. */
+    __nnMap?: () => { loaded: string[]; pending: number; revision: number; failing: string[] };
     /**
      * Read-only: what is drawn of the world's objects: chunks drawn and decoded objects kept, lamps, trees and their
      * buffers' capacities, shop sign atlases alive, tram stops; parked cars and bikes drawn and their capacities.
@@ -191,8 +193,8 @@ const LOOK_HINT = 'Klicken zum Umsehen';
 const touchOn = touchPreferred(params.get('touch'), window.matchMedia('(pointer: coarse)').matches);
 // declared before the first top-level await: the lock callback below may run while the world index loads
 let game: Game | null = null;
-/** Minimap and big map; stay null when map.json fails to load (the game runs without a map). */
-let maps: { minimap: Minimap; bigMap: BigMap; tracker: StreetTracker } | null = null;
+/** Minimap and big map over the map tiles; stay null when the map overview fails to load (the game runs without a map). */
+let maps: { tiles: MapTiles; minimap: Minimap; bigMap: BigMap; tracker: StreetTracker } | null = null;
 attachInput(input, canvas, (locked) => {
   hud.setHint(locked ? (game?.modeHint ?? '') : LOOK_HINT);
   game?.map.onLockChange(locked);
@@ -368,6 +370,7 @@ renderer.setAnimationLoop((t: number) => {
         maps.minimap.setVisible(!open);
       }
       const others = onlineSession ? mapPlayers(onlineSession.remote(), onlineSession.roster(), onlineSession.me) : [];
+      maps.tiles.follow(p.x, p.z);
       maps.minimap.update(p.x, p.z, yaw, maps.tracker.update(p.x, p.z), others);
       if (open) maps.bigMap.update(game.mapInput, { x: p.x, z: p.z, yaw }, others);
     }
@@ -450,11 +453,17 @@ async function loadSim(): Promise<Awaited<ReturnType<typeof loadTiledSim>>> {
   return t;
 }
 
-/** map.json → minimap and big map; a failure only means no map. */
-async function loadMap(): Promise<MapData | null> {
+/**
+ * The map overview → the map tiles' store for minimap, big map and street name (the tiles around the start are asked
+ * for at once); a failure only means no map. Map tiles stream in later (a failed one only shows the overview).
+ */
+async function loadMap(): Promise<MapTiles | null> {
   try {
-    const res = await files.fetch('map.json');
-    return parseMapData(await res.json());
+    const m = await manifestLoad;
+    const res = await files.fetch(m.mapTiles.overview.file);
+    const t = new MapTiles(parseMapData(await res.json()), m.mapTiles, (file, signal) => files.fetch(file, { signal }).then((r) => r.json()));
+    t.follow(start?.x ?? m.spawn.x, start?.z ?? m.spawn.z);
+    return t;
   } catch (err) {
     console.error(err);
     return null;
@@ -523,7 +532,7 @@ const prefix = (p: string, o: Record<string, number>): Record<string, number> =>
 
 const start = devCamParam ? { x: devCamParam.x, z: devCamParam.z } : undefined;
 const worldInit = drawTilesLoad.then((tiles) => world.init((p) => hud.setProgress(p), start, (s) => { worldStatus = s; showStatus(); }, manifestLoad, tiles));
-Promise.all([worldInit, loadSim(), loadMap(), connect(), drawTilesLoad]).then(async ([m, { sim, source }, mapData, conn, tilesDrawn]) => {
+Promise.all([worldInit, loadSim(), loadMap(), connect(), drawTilesLoad]).then(async ([m, { sim, source }, mapTiles, conn, tilesDrawn]) => {
   connection = conn;
   const ground = groundOf(sim);
   const tiles = new TileStreamer(sim);
@@ -604,10 +613,9 @@ Promise.all([worldInit, loadSim(), loadMap(), connect(), drawTilesLoad]).then(as
     game.fly.setHeading(devCam.yawDeg * DEG, devCam.pitchDeg * DEG);
     game.flying = true;
   }
-  if (mapData) {
+  if (mapTiles) {
     try {
-      const grid = new MapGrid(mapData);
-      maps = { minimap: new Minimap(document.body, mapData, grid), bigMap: new BigMap(document.body, mapData, grid), tracker: new StreetTracker(mapData, grid) };
+      maps = { tiles: mapTiles, minimap: new Minimap(document.body, mapTiles), bigMap: new BigMap(document.body, mapTiles), tracker: new StreetTracker(mapTiles) };
       game.map.enabled = true;
     } catch (err) {
       console.error(err);
@@ -647,6 +655,7 @@ Promise.all([worldInit, loadSim(), loadMap(), connect(), drawTilesLoad]).then(as
     const roster = onlineSession.roster();
     return remoteList(onlineSession.remote(), roster.names, roster.cars, onlineSession.me);
   };
+  window.__nnMap = () => ({ loaded: mapTiles?.keys() ?? [], pending: mapTiles?.pending ?? 0, revision: mapTiles?.revision ?? 0, failing: mapTiles?.failing() ?? [] });
   window.__nnTiles = () => ({ loaded: sim.tiled?.keys().length ?? 0, revision: tiles.revision, built: tiles.built, buildMs: [...tiles.buildMs], failing: [...source.failing().keys()] });
   window.__nnDraw = () => ({
     drawn: tilesDrawn.drawn.size, kept: tilesDrawn.kept, ...pr.stats(), ...prefix('car', game!.cars.stats()), ...prefix('bike', game!.bikeStats()),

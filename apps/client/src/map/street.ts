@@ -1,5 +1,4 @@
-import type { MapData } from '@nn/shared';
-import type { MapGrid } from './grid';
+import type { MapLayers } from './tiles';
 
 const MAX_DIST = 25;
 /** A different name only replaces the current one if it is at least this much closer (m). */
@@ -21,13 +20,13 @@ function distToPolyline(pts: number[], x: number, z: number): number {
 export class StreetTracker {
   private current = '';
 
-  constructor(private readonly data: MapData, private readonly grid: MapGrid) {}
+  /** `map`: the map around the player (MapTiles: the loaded tiles, else the overview's main roads). */
+  constructor(private readonly map: { query(minX: number, minZ: number, maxX: number, maxZ: number, detail: boolean): Pick<MapLayers, 'roads'> }) {}
 
   /** Returns the current street name, '' if no named road is within MAX_DIST. */
   update(x: number, z: number): string {
     const near = new Map<string, number>();
-    for (const i of this.grid.query(x - MAX_DIST, z - MAX_DIST, x + MAX_DIST, z + MAX_DIST).roads) {
-      const r = this.data.roads[i]!;
+    for (const r of this.map.query(x - MAX_DIST, z - MAX_DIST, x + MAX_DIST, z + MAX_DIST, true).roads) {
       if (!r.name) continue;
       const d = distToPolyline(r.pts, x, z);
       if (d <= MAX_DIST && d < (near.get(r.name) ?? Infinity)) near.set(r.name, d);

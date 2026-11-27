@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { clampView, MAX_SCALE, panBy, rotForYaw, screenToWorld, worldToScreen, zoomBy, type MapView } from './view';
+import { clampView, MAX_SCALE, panBy, rotForYaw, screenToWorld, viewBox, worldToScreen, zoomBy, type MapView } from './view';
 
 const v: MapView = { cx: 100, cz: 200, scale: 2, rot: 0, w: 400, h: 300 };
 
@@ -53,5 +53,14 @@ describe('clampView', () => {
   it('keeps the centre inside bounds', () => {
     const c = clampView({ ...v, cx: -50, cz: 900 }, b);
     expect([c.cx, c.cz]).toEqual([0, 500]);
+  });
+});
+
+describe('viewBox', () => {
+  it('north up: the screen rectangle; rotated: the box around its circumcircle', () => {
+    const v: MapView = { cx: 100, cz: 50, scale: 2, rot: 0, w: 400, h: 200 };
+    expect(viewBox(v)).toEqual([0, 0, 200, 100]);
+    const r = Math.hypot(400, 200) / 2 / 2;
+    expect(viewBox({ ...v, rot: 1 })).toEqual([100 - r, 50 - r, 100 + r, 50 + r]);
   });
 });

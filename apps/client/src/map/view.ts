@@ -27,6 +27,13 @@ export function screenToWorld(v: MapView, sx: number, sy: number): { x: number; 
   return { x: v.cx + (px * c + py * s) / v.scale, z: v.cz + (-px * s + py * c) / v.scale };
 }
 
+/** Axis-aligned box [minX, minZ, maxX, maxZ] of the view rectangle (north up), else around its circumcircle (any rotation). */
+export function viewBox(v: MapView): [number, number, number, number] {
+  const hx = v.rot === 0 ? v.w / 2 / v.scale : Math.hypot(v.w, v.h) / 2 / v.scale;
+  const hz = v.rot === 0 ? v.h / 2 / v.scale : hx;
+  return [v.cx - hx, v.cz - hz, v.cx + hx, v.cz + hz];
+}
+
 /** Positive notches (wheel deltaY > 0) zoom out. */
 export function zoomBy(v: MapView, notches: number): MapView {
   return { ...v, scale: v.scale * Math.pow(ZOOM_STEP, -notches) };

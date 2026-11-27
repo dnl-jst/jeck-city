@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { MapData } from '@nn/shared';
-import { MapGrid } from './grid';
+import { MapTiles } from './tiles';
 import { StreetTracker } from './street';
 
 const data: MapData = {
@@ -12,7 +12,8 @@ const data: MapData = {
   ],
   buildings: [], greens: [], water: [], squares: [], tram: [], tramStops: [],
 };
-const make = () => new StreetTracker(data, new MapGrid(data));
+// (no tiles: the overview's roads only)
+const make = () => new StreetTracker(new MapTiles(data, { size: 1000, tiles: [] }, () => Promise.reject(new Error('no tiles'))));
 
 describe('StreetTracker', () => {
   it('names the nearest named road', () => {
