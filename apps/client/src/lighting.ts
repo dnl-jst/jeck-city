@@ -4,7 +4,7 @@ import {
 } from 'three';
 import type { SunState } from '@nn/shared';
 import { CLEAR_LOOK, type WeatherLook } from './weather/look';
-import { LAMP_LIGHT_Y } from './props';
+import { LAMP_LIGHT_Y, type LampAt } from './props';
 import { MAX_LAMP_LIGHTS, QUALITY, type Quality } from './quality';
 /** Fog end (m) by day at full view distance (quality 'high'); night pulls it in. */
 const FULL_VIEW = 650;
@@ -114,14 +114,20 @@ export function weatherFog(near: number, far: number, visibility: number, out: F
   return out;
 }
 
-/** Indices of the `n` lamps nearest to (x, z), nearest first, leaving out those in `skip`. */
-export function nearestLamps(lamps: readonly (readonly [number, number])[], x: number, z: number, n: number, skip?: ReadonlySet<number>): number[] {
-  return lamps
-    .map(([lx, lz], i) => ({ i, d: (lx - x) ** 2 + (lz - z) ** 2 }))
-    .filter((e) => !skip?.has(e.i))
+/** m: lamps farther from the camera get no light of the pool (a pool light reaches 32 m; there are 8 at most). */
+export const LAMP_SEARCH = 150;
+
+/** The drawn standing lamps within `radius` of (x, z): Props.lampsNear (a lookup of the chunks around, not of all lamps). */
+export type LampsNear = (x: number, z: number, radius: number) => readonly LampAt[];
+
+/** The `n` lamps nearest to (x, z) within LAMP_SEARCH, nearest first, leaving out those in `skip` (ids). */
+export function nearestLamps(near: LampsNear, x: number, z: number, n: number, skip?: ReadonlySet<number>): LampAt[] {
+  return near(x, z, LAMP_SEARCH)
+    .filter((l) => !skip?.has(l.id))
+    .map((l) => ({ l, d: (l.x - x) ** 2 + (l.z - z) ** 2 }))
     .sort((a, b) => a.d - b.d)
     .slice(0, n)
-    .map((e) => e.i);
+    .map((e) => e.l);
 }
 
 /** Unit direction towards a body at altitude/azimuth (heading convention: (sin az, cos az) in x/z). */
@@ -178,7 +184,7 @@ export class Lighting {
   private readonly sky: Mesh<SphereGeometry, ShaderMaterial>;
   private readonly pool: PointLight[] = [];
   private poolAt: { x: number; z: number } | null = null;
-  /** Knocked-down lamps: no light. */
+  /** Knocked-down lamps (ids): no light. */
   private readonly out = new Set<number>();
   private readonly sunDir = new Vector3();
   /** Pool lights in use (the rest stay hidden: hidden lights cost nothing in the shaders). */
@@ -192,13 +198,12 @@ export class Lighting {
 
   constructor(
     private readonly scene: Scene,
-    private readonly lamps: readonly (readonly [number, number])[],
+    /** The drawn lamps near a point (Props.lampsNear). */
+    private readonly lamps: LampsNear,
     private readonly lampGlass: MeshStandardMaterial,
     private readonly halo: PointsMaterial,
     private readonly facadeNight: IUniform<number>,
     private readonly facadeSky: IUniform<Color>,
-    /** Ground height under a lamp; null while it is not known (a tiled world: the chunk is not loaded). */
-    private readonly groundY: (x: number, z: number) => number | null = () => 0,
   ) {
     scene.fog = this.fog;
     scene.background = null;
@@ -254,13 +259,19 @@ export class Lighting {
     s.camera.updateProjectionMatrix();
   }
 
-  /** Lamp i was knocked over: it no longer gets a light. */
+  /** Lamp `i` (id) was knocked over: it no longer gets a light. */
   lampOut(i: number): void {
+    if (this.out.has(i)) return;
     this.out.add(i);
     this.poolAt = null; // reassign the pool on the next update
   }
 
-  /** Lamp i stands again (server reset): it gets a light back. */
+  /** The drawn lamps changed (chunks came or went): the pool is assigned again on the next update. */
+  lampsChanged(): void {
+    this.poolAt = null;
+  }
+
+  /** Lamp `i` (id) stands again (server reset): it gets a light back. */
   lampOn(i: number): void {
     if (this.out.delete(i)) this.poolAt = null;
   }
@@ -315,14 +326,11 @@ export class Lighting {
     const at = this.poolAt;
     if (!at || Math.hypot(cameraPos.x - at.x, cameraPos.z - at.z) > LAMP_REASSIGN) {
       this.poolAt = { x: cameraPos.x, z: cameraPos.z };
-      const idx = nearestLamps(this.lamps, cameraPos.x, cameraPos.z, this.lampCount, this.out);
+      const near = nearestLamps(this.lamps, cameraPos.x, cameraPos.z, this.lampCount, this.out);
       this.pool.forEach((l, i) => {
-        const lamp = idx[i] !== undefined ? this.lamps[idx[i]!] : undefined;
-        const y = lamp ? this.groundY(lamp[0], lamp[1]) : null;
-        if (lamp && y !== null) l.position.set(lamp[0], y + LAMP_LIGHT_Y - 0.25, lamp[1]);
+        const lamp = near[i];
+        if (lamp) l.position.set(lamp.x, lamp.y + LAMP_LIGHT_Y - 0.25, lamp.z);
         else l.position.set(0, -100, 0);
-        // (a lamp whose ground is not loaded yet: dark for now, the pool is assigned again next frame)
-        if (lamp && y === null) this.poolAt = null;
       });
     }
     for (const l of this.pool) l.intensity = 160 * night;

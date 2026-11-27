@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, test, vi } from 'vitest';
 import { BufferAttribute, BufferGeometry, Group, Mesh, MeshStandardMaterial, Scene, Texture } from 'three';
-import type { WorldIndex, WorldManifest } from '@nn/shared';
+import { ChunkDirectory, type ChunkEntry, type WorldIndex, type WorldManifestV3 } from '@nn/shared';
 import { FetchError } from './errors';
 import {
   chunksToLoad, chunksToUnload, concurrentLoads, disposeGltf, FAST_CONCURRENT, fetchOk, LEAD_MAX, loadCentre, markSigned, MAX_CONCURRENT,
@@ -8,22 +8,24 @@ import {
 } from './loader';
 import { WorldFiles } from './world-files';
 
-/** Manifest with a grid of chunks ix, iz ∈ [-5, 4] (min corners -1000 … 800). */
-function gridManifest(): WorldManifest {
-  const chunks: WorldManifest['chunks'] = [];
-  for (let ix = -5; ix < 5; ix++)
-    for (let iz = -5; iz < 5; iz++)
-      chunks.push({ key: `${ix}_${iz}`, x: ix * 200, z: iz * 200, file: `chunk_${ix}_${iz}.glb`, bytes: 1 });
+const entry = (ix: number, iz: number): ChunkEntry => ({
+  key: `${ix}_${iz}`, ix, iz, glb: { file: `chunk_${ix}_${iz}.glb`, bytes: 1 }, sim: { file: `sim_${ix}_${iz}.bin`, bytes: 1 }, cars: 0, bikes: 0, lamps: 0,
+});
+/** Version 3 manifest with a grid of chunks ix, iz ∈ [-5, 4] (min corners -1000 … 800). */
+function gridManifest(): WorldManifestV3 {
+  const chunks: ChunkEntry[] = [];
+  for (let ix = -5; ix < 5; ix++) for (let iz = -5; iz < 5; iz++) chunks.push(entry(ix, iz));
   return {
-    version: 2, origin: { e: 0, n: 0 }, chunkSize: 200, chunks,
-    spawn: { x: 0, y: 0, z: 0, heading: 0 }, boundary: [], lamps: [], trees: [], tramStops: [],
-    shops: [], parked: [], models: [], bikeRacks: [], bikes: [], bikeModels: [], rackModels: [], carModels: [], characterModels: [], terrain: { file: 'terrain.bin', bytes: 1 }, datum: 0, farGroundY: -0.5, attribution: '',
+    version: 3, origin: { e: 0, n: 0 }, chunkSize: 200, chunks, spawn: { x: 0, y: 0, z: 0, heading: 0 }, spawnBike: null, boundary: [],
+    models: [], bikeModels: [], rackModels: [], carModels: [], characterModels: [], datum: 0, farGroundY: -0.5,
+    mapTiles: { size: 1000, tiles: [], overview: { file: 'map_overview.json', bytes: 1 } }, attribution: '',
   };
 }
+const gridDir = (): ChunkDirectory => new ChunkDirectory(gridManifest().chunks);
 /** World files of gridManifest() without a bucket (loaded from /world/). */
 function gridFiles(): WorldFiles {
-  const files: WorldIndex['files'] = { 'manifest.json': { hash: '0'.repeat(32), bytes: 1 } };
-  for (const c of gridManifest().chunks) files[c.file] = { hash: '1'.repeat(32), bytes: 1 };
+  const files: WorldIndex['files'] = { 'manifest3.json': { hash: '0'.repeat(32), bytes: 1 } };
+  for (const c of gridManifest().chunks) files[c.glb!.file] = { hash: '1'.repeat(32), bytes: 1 };
   return new WorldFiles({ version: 1, files }, null);
 }
 const centreDist = (key: string, px: number, pz: number): number => {
@@ -34,8 +36,8 @@ const centreDist = (key: string, px: number, pz: number): number => {
 describe('chunksToLoad', () => {
   it('returns every chunk whose centre is within 600 m of (0,0), nearest first', () => {
     const m = gridManifest();
-    const keys = chunksToLoad(m, { x: 0, z: 0 }, new Set());
-    const expected = m.chunks.filter((c) => Math.hypot(c.x + 100, c.z + 100) <= 600).map((c) => c.key);
+    const keys = chunksToLoad(gridDir(), { x: 0, z: 0 }, new Set());
+    const expected = m.chunks.filter((c) => Math.hypot(c.ix * 200 + 100, c.iz * 200 + 100) <= 600).map((c) => c.key);
     expect(new Set(keys)).toEqual(new Set(expected));
     expect(keys).toHaveLength(expected.length);
     expect(keys).toContain('2_-1'); // centre (500, -100): 509.9 m
@@ -46,7 +48,7 @@ describe('chunksToLoad', () => {
   });
 
   it('skips chunks that are already loaded', () => {
-    const keys = chunksToLoad(gridManifest(), { x: 0, z: 0 }, new Set(['0_0', '1_1']));
+    const keys = chunksToLoad(gridDir(), { x: 0, z: 0 }, new Set(['0_0', '1_1']));
     expect(keys).not.toContain('0_0');
     expect(keys).not.toContain('1_1');
     expect(keys).toContain('-1_-1');
@@ -55,9 +57,45 @@ describe('chunksToLoad', () => {
 
 describe('chunksToUnload', () => {
   it('returns loaded chunks whose centre is more than 800 m away, keeps the rest', () => {
-    const m = gridManifest();
     // '4_0' centre (900, 100) is 905 m away, '3_0' centre (700, 100) 707 m (hysteresis band).
-    expect(chunksToUnload(m, { x: 0, z: 0 }, new Set(['0_0', '3_0', '4_0']))).toEqual(['4_0']);
+    expect(chunksToUnload({ x: 0, z: 0 }, new Set(['0_0', '3_0', '4_0']))).toEqual(['4_0']);
+  });
+});
+
+describe('chunk planning over a large directory', () => {
+  /** 1000 chunks (40 × 25); a stub that counts the entries a lookup hands out and refuses a scan of all of them. */
+  function counting(): { dir: { near: ChunkDirectory['near'] }; visited: () => number } {
+    const chunks: ChunkEntry[] = [];
+    for (let iz = 0; iz < 25; iz++) for (let ix = 0; ix < 40; ix++) chunks.push(entry(ix, iz));
+    const real = new ChunkDirectory(chunks);
+    let visited = 0;
+    return {
+      dir: { near: (x, z, r) => { const out = real.near(x, z, r); visited += out.length; return out; } },
+      visited: () => visited,
+    };
+  }
+
+  it('looks only at the chunks around the camera, never at all 1000', () => {
+    const { dir, visited } = counting();
+    const keys = chunksToLoad(dir, { x: 4100, z: 2500 }, new Set(), 600);
+    // the squares within 600 m of a point: at most a 7 × 7 block of the 1000
+    expect(visited()).toBeLessThanOrEqual(49);
+    expect(keys.length).toBeGreaterThan(20);
+    expect(keys.length).toBeLessThanOrEqual(visited());
+  });
+
+  it('a whole update of the loader looks only at the neighbourhood (and the loaded chunks)', async () => {
+    const { dir, visited } = counting();
+    vi.stubGlobal('fetch', () => new Promise(() => {}));
+    const loader = new WorldLoader(new Scene(), gridFiles());
+    const m = { ...gridManifest(), chunks: [] as ChunkEntry[] };
+    for (let iz = 0; iz < 25; iz++) for (let ix = 0; ix < 40; ix++) m.chunks.push(entry(ix, iz));
+    await loader.init(() => {}, { x: -5000, z: -5000 }, undefined, Promise.resolve(m));
+    // (the loader's own directory: swapped for the counting one)
+    (loader as unknown as { dir: unknown }).dir = dir;
+    for (let i = 0; i < 10; i++) loader.update({ x: 4100 + i, z: 2500 }, 1000 + i * 16);
+    expect(visited()).toBeLessThanOrEqual(10 * 49);
+    vi.unstubAllGlobals();
   });
 });
 
@@ -111,7 +149,7 @@ describe('WorldLoader', () => {
     m.spawn = { x: 700, y: 0, z: 700, heading: 0 };
     vi.stubGlobal('fetch', (url: string) => {
       urls.push(url);
-      if (url.endsWith('manifest.json')) return Promise.resolve({ ok: manifestStatus === 200, status: manifestStatus, json: () => Promise.resolve(m) });
+      if (url.endsWith('manifest3.json')) return Promise.resolve({ ok: manifestStatus === 200, status: manifestStatus, json: () => Promise.resolve(m) });
       return new Promise(() => {});
     });
     return urls;
@@ -123,7 +161,7 @@ describe('WorldLoader', () => {
     void loader.init(() => {});
     await new Promise((r) => setTimeout(r, 0));
     loader.update({ x: 0, z: 0 });
-    expect(urls[0]).toBe('/world/manifest.json');
+    expect(urls[0]).toBe('/world/manifest3.json');
     expect(urls.slice(1)).toEqual(['/world/chunk_3_3.glb', expect.stringMatching(/chunk_(2_3|4_3|3_2|3_4)\.glb/)]); // nearest to (700, 700), 2 at a time
   });
 
@@ -139,7 +177,7 @@ describe('WorldLoader', () => {
     const urls: string[] = [];
     vi.stubGlobal('fetch', (url: string) => {
       urls.push(url);
-      if (url.endsWith('manifest.json')) return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(m) });
+      if (url.endsWith('manifest3.json')) return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(m) });
       return new Promise(() => {});
     });
     const loader = new WorldLoader(new Scene(), gridFiles());
@@ -163,7 +201,7 @@ describe('WorldLoader', () => {
     const urls: string[] = [];
     vi.stubGlobal('fetch', (url: string) => {
       urls.push(url);
-      if (url.endsWith('manifest.json')) return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(m) });
+      if (url.endsWith('manifest3.json')) return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(m) });
       return Promise.resolve({ ok: false, status: 503 });
     });
     const errors = vi.spyOn(console, 'error').mockImplementation(() => {});

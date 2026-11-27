@@ -1,7 +1,8 @@
 import { expect, test } from 'vitest';
-import { MeshStandardMaterial, Quaternion, Vector3 } from 'three';
-import { headingOf, parkedPose, terrainNormal, VEHICLE_REST_Y, type TerrainGrid } from '@nn/shared';
-import { CAR_REBUILD_MOVE, CAR_RENDER_RADIUS, beamPattern, carMaterial, isClearGlass, setMirrorNight, lampPower, needsCarRebuild, visibleCars } from './car';
+import { BoxGeometry, Group, Mesh, MeshStandardMaterial, Quaternion, Scene, Vector3 } from 'three';
+import { headingOf, parkedPose, terrainNormal, VEHICLE_REST_Y, type CarPool, type CarPose, type TerrainGrid } from '@nn/shared';
+import { CAR_REBUILD_MOVE, CAR_RENDER_RADIUS, beamPattern, carMaterial, isClearGlass, setMirrorNight, lampPower, needsCarRebuild, ParkedCars, visibleCars, type CarModels } from './car';
+import { MIN_INSTANCES } from './instance-block';
 
 test('visibleCars: indices of the cars within the render radius, in manifest order', () => {
   const poses = [{ x: 0, z: 0 }, { x: 300, z: 0 }, { x: 0, z: -249 }, { x: 176, z: 176 }, { x: 177, z: 178 }];
@@ -121,4 +122,29 @@ test('car mirrors: the mirror glass reflects a sky-and-street environment that d
   expect(m.envMapIntensity).toBeLessThan(day * 0.3);
   expect(m.envMapIntensity).toBeGreaterThan(0);
   expect((carMaterial(new MeshStandardMaterial({ name: 'chrome' })) as MeshStandardMaterial).envMap).toBeNull();
+});
+
+test('parked car buffers: sized by the 9 loaded chunks of a 1000-chunk world, released when they unload; a car leaving the pool is no longer drawn', () => {
+  const scene = new Scene();
+  // the pool holds 9 chunks × 20 cars around the camera (the world: 1000 × 20); ids from the chunks' first ids
+  const poses = new Map<number, CarPose>();
+  for (let c = 0; c < 9; c++) {
+    for (let k = 0; k < 20; k++) poses.set(7000 + c * 20 + k, { x: (c % 3) * 40 + k, y: 0, z: Math.floor(c / 3) * 40, qx: 0, qy: 0, qz: 0, qw: 1 } as CarPose);
+  }
+  const pool = {
+    ids: () => [...poses.keys()], has: (i: number) => poses.has(i), pose: (i: number) => poses.get(i), typeOf: (i: number) => (poses.has(i) ? 'kleinwagen' : undefined),
+    colorOf: () => 0xff0000, vehicle: () => undefined, driverOf: () => null,
+  } as unknown as CarPool;
+  const model = () => new Group().add(new Mesh(new BoxGeometry(), new MeshStandardMaterial({ name: 'paint' })));
+  const view = new ParkedCars(scene, pool, new Map([['kleinwagen', { full: model(), lod: model() }]]) as CarModels);
+  view.update(0, 0);
+  let s = view.stats();
+  expect(s.cars).toBe(180);
+  expect(s.capacity).toBeGreaterThanOrEqual(180);
+  expect(s.capacity).toBeLessThanOrEqual(2 * 180 + 2 * MIN_INSTANCES); // (the world has 20 000)
+  for (const i of [...poses.keys()]) if (i >= 7020) poses.delete(i); // 8 chunks unload
+  view.update(0, 0); // (no move: the gone cars force the rebuild)
+  s = view.stats();
+  expect(s.cars).toBe(20);
+  expect(s.capacity).toBeLessThanOrEqual(2 * 32 + 2 * MIN_INSTANCES);
 });

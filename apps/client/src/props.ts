@@ -1,11 +1,13 @@
 import {
   AdditiveBlending, BoxGeometry, BufferAttribute, BufferGeometry, CanvasTexture, Color, CylinderGeometry,
-  DoubleSide, DynamicDrawUsage, Group, InstancedMesh, Matrix4, Mesh, MeshStandardMaterial,
-  Object3D, Points, PointsMaterial, Quaternion, SRGBColorSpace, Vector3, type Scene, type Texture,
+  DoubleSide, DynamicDrawUsage, Group, type InstancedMesh, Matrix4, Mesh, MeshStandardMaterial,
+  type Object3D, Points, PointsMaterial, Quaternion, SRGBColorSpace, Vector3, type Scene, type Texture,
 } from 'three';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import type { TreeLevel, TreeVariant } from './trees';
-import { chunkKey, propHash as hash, treeScale, type PropPose, type WorldManifest } from '@nn/shared';
+import { propHash as hash, treeScale, type PropPose, type TileObjects } from '@nn/shared';
+import type { ChunkIndex } from './draw-tiles';
+import { blockCapacity, InstanceBlock, MIN_INSTANCES } from './instance-block';
 
 /** Street trees are drawn only within this distance of the camera (m)… */
 export const TREE_RENDER_RADIUS = 250;
@@ -16,17 +18,21 @@ export const TREE_REBUILD_MOVE = 20;
 
 type XZ = { x: number; z: number };
 
+type XYZ = { x: number; y: number; z: number };
+
 /**
- * Indices (ascending) of the trees in loaded chunks (`inside`) within `shadow` of (x, z) — drawn with shadows — and
- * of those between `shadow` and `radius` — drawn without.
+ * The trees of `chunks` (the tree lists of drawn chunks near (x, z)) within `shadow` of (x, z) — drawn with shadows —
+ * and those between `shadow` and `radius` — drawn without.
  */
-export function treeSets(trees: readonly (readonly [number, number])[], x: number, z: number, inside: (x: number, z: number) => boolean = () => true, shadow = TREE_SHADOW_RADIUS, radius = TREE_RENDER_RADIUS): { near: number[]; far: number[] } {
-  const near: number[] = [], far: number[] = [];
-  trees.forEach(([tx, tz], i) => {
-    const d2 = (tx - x) ** 2 + (tz - z) ** 2;
-    if (d2 > radius * radius || !inside(tx, tz)) return;
-    (d2 <= shadow * shadow ? near : far).push(i);
-  });
+export function treeSets(chunks: Iterable<readonly XYZ[]>, x: number, z: number, shadow = TREE_SHADOW_RADIUS, radius = TREE_RENDER_RADIUS): { near: XYZ[]; far: XYZ[] } {
+  const near: XYZ[] = [], far: XYZ[] = [];
+  for (const trees of chunks) {
+    for (const t of trees) {
+      const d2 = (t.x - x) ** 2 + (t.z - z) ** 2;
+      if (d2 > radius * radius) continue;
+      (d2 <= shadow * shadow ? near : far).push(t);
+    }
+  }
   return { near, far };
 }
 
@@ -40,30 +46,24 @@ export const LAMP_LIGHT_Y = 5.55;
 const UP = new Vector3(0, 1, 0);
 const tq = new Quaternion(), ts = new Vector3(), tp = new Vector3();
 
-/** Ground height at (x, z), null where it is not known (a tiled world: the chunk is not loaded). */
-export type Ground = (x: number, z: number) => number | null;
-
-/** Instance matrix of a lamp at (x, z) standing on the ground; `light` is where its lantern glows; null without ground. */
-export function lampMatrix(ground: Ground, x: number, z: number, out: Matrix4): { light: { x: number; y: number; z: number } } | null {
-  const y = ground(x, z);
-  if (y === null) return null;
-  out.makeTranslation(x, y, z);
-  return { light: { x, y: y + LAMP_LIGHT_Y, z } };
+/** Instance matrix of a lamp standing at its tile's spot (x, y, z: the foot of the post); returns where its lantern glows. */
+export function lampMatrix(l: XYZ, out: Matrix4): XYZ {
+  out.makeTranslation(l.x, l.y, l.z);
+  return { x: l.x, y: l.y + LAMP_LIGHT_Y, z: l.z };
 }
 
 /**
- * Instance matrix of a tree at (x, z) on the ground: random yaw and size from the position hash (overall scale
- * treeScale, the same as the trunk collider of StreetProps); null without ground.
+ * Instance matrix of a tree at its tile's spot (foot at y): random yaw and size from the position hash (overall scale
+ * treeScale, the same as the trunk collider of StreetProps).
  */
-export function treeMatrix(ground: Ground, x: number, z: number, out: Matrix4): Matrix4 | null {
-  const y = ground(x, z);
-  if (y === null) return null;
+export function treeMatrix(t: XYZ, out: Matrix4): Matrix4 {
+  const { x, z } = t;
   const k = treeScale(x, z);
   tq.setFromAxisAngle(UP, hash(x, z, 2) * Math.PI * 2);
-  return out.compose(tp.set(x, y, z), tq, ts.set(k * (0.9 + 0.2 * hash(x, z, 3)), k, k * (0.9 + 0.2 * hash(x, z, 4))));
+  return out.compose(tp.set(x, t.y, z), tq, ts.set(k * (0.9 + 0.2 * hash(x, z, 3)), k, k * (0.9 + 0.2 * hash(x, z, 4))));
 }
 
-type Sign = NonNullable<WorldManifest['shops'][number]['sign']>;
+type Sign = NonNullable<TileObjects['shops'][number]['sign']>;
 
 /**
  * Corners (bottom left, bottom right, top right, top left as seen from the street) of a w × h sign board
@@ -148,7 +148,7 @@ function stopSignTexture(name: string): Texture {
 }
 
 /** One tram stop: shelter (posts, roof, back glass, bench) and a sign post, open towards +z before rotation. */
-function stopGroup(stop: WorldManifest['tramStops'][number], y: number, frameMat: MeshStandardMaterial, glassMat: MeshStandardMaterial): Group {
+function stopGroup(stop: TileObjects['tramStops'][number], frameMat: MeshStandardMaterial, glassMat: MeshStandardMaterial): Group {
   const box = (w: number, h: number, d: number, x: number, y: number, z: number) => new BoxGeometry(w, h, d).translate(x, y, z);
   const frame = merge([
     ...[-1.9, 1.9].flatMap((x) => [box(0.08, 2.5, 0.08, x, 1.25, -0.6), box(0.08, 2.5, 0.08, x, 1.25, 0.6)]),
@@ -166,7 +166,7 @@ function stopGroup(stop: WorldManifest['tramStops'][number], y: number, frameMat
   f.castShadow = sign.castShadow = true;
   f.receiveShadow = true;
   group.add(f, glass, sign);
-  group.position.set(stop.x, y, stop.z);
+  group.position.set(stop.x, stop.y, stop.z);
   // open front (+z) faces the track, which lies left of the heading: left of (sin h, cos h) is (cos h, −sin h)
   group.rotation.y = stop.heading + Math.PI / 2;
   group.name = `stop:${stop.name}`;
@@ -192,11 +192,12 @@ function strHash(t: string): number {
 }
 
 /**
- * All shop signs as one mesh: every distinct label is drawn once into a shelf-packed canvas atlas,
+ * The shop signs of one chunk as one mesh with its own atlas (a CanvasTexture: dispose both with the chunk): every
+ * distinct label is drawn once into a shelf-packed canvas atlas (no wider than its boards need),
  * every sign is a quad on its building's street-facing wall that maps its label's cell. The quad's front
  * (+z before rotation) faces outwards along the sign heading, so the text reads left to right from the street.
  */
-export function buildShopSigns(shops: WorldManifest['shops'], material: MeshStandardMaterial): Mesh | null {
+export function buildShopSigns(shops: TileObjects['shops'], material: MeshStandardMaterial): Mesh | null {
   const signed = shops.filter((s) => s.sign);
   if (!signed.length) return null;
   const labels = [...new Set(signed.map((s) => s.label))];
@@ -212,13 +213,14 @@ export function buildShopSigns(shops: WorldManifest['shops'], material: MeshStan
     g.font = style(label).font;
     return { label, w: Math.min(CELL_MAX_W, Math.ceil(g.measureText(label).width) + pad * 2), x: 0, y: 0 };
   });
+  const width = Math.min(ATLAS_W, boxes.reduce((n, b) => n + b.w + GAP, 0));
   let x = 0, y = 0;
   for (const b of boxes) {
-    if (x + b.w > ATLAS_W) { x = 0; y += CELL_H + GAP; }
+    if (x + b.w > width) { x = 0; y += CELL_H + GAP; }
     b.x = x; b.y = y;
     x += b.w + GAP;
   }
-  c.width = ATLAS_W;
+  c.width = width;
   c.height = y + CELL_H;
   const used = new Map<string, { u0: number; u1: number; v0: number; v1: number; aspect: number }>();
   for (const { label, w, x: left, y: y0 } of boxes) {
@@ -275,9 +277,20 @@ export function buildShopSigns(shops: WorldManifest['shops'], material: MeshStan
   return mesh;
 }
 
+/** A fallen lamp without a pose lies about this axis (+y turns to +z), lifted by its cap's radius (m). */
+const LYING_AXIS = new Vector3(1, 0, 0);
+export const LYING_LIFT = 0.36;
+
+/** Lamps of the drawn chunks near a point: id (the sim's), foot of the post. */
+export type LampAt = { id: number; x: number; y: number; z: number };
+
+type Chunk = { o: TileObjects; firstLamp: number; signs: Mesh | null; stops: Group[] };
+
 /**
- * Street furniture: instanced lamps and tram stops in loaded chunks; trees in loaded chunks within 250 m of the
- * camera (shadows only within 80 m, updateTrees); all shop signs.
+ * Street furniture of the drawn chunks (WorldLoader's chunks with their tiles' objects, see DrawTiles): instanced lamps
+ * with halos, tram stops and shop signs (one atlas per chunk) everywhere they are drawn; trees within 250 m of the
+ * camera (shadows only within 80 m, updateTrees). The instance buffers grow and shrink with what is drawn
+ * (InstanceBlock), the per-chunk meshes come and go with their chunk: nothing is sized by the world.
  */
 export class Props {
   /** Lantern glass; Lighting drives its emissive intensity at night. */
@@ -290,87 +303,71 @@ export class Props {
   /** Lantern glass of a knocked-down lamp: dark, it no longer glows. */
   private readonly deadGlass = new MeshStandardMaterial({ color: 0x6f6c62, roughness: 0.25 });
   private readonly lampGeo: { metal: BufferGeometry; glass: BufferGeometry };
-  /** Knocked-down lamps by manifest index: single meshes that follow their physics bodies. */
+  /** Lamps reported down (by id), drawn fallen while their chunk is drawn: single meshes that follow their physics poses. */
+  private readonly down = new Set<number>();
   private readonly fallen = new Map<number, Group>();
-  private loaded: ReadonlySet<string> = new Set();
-  private readonly lamps: [InstancedMesh, InstancedMesh];
+  /** The drawn chunks. */
+  private readonly chunks = new Map<string, Chunk>();
+  private readonly lamps: [InstanceBlock, InstanceBlock];
   /** Per tree variant, bark and leaves: trees within treeShadowRadius (casting shadows), and those beyond (not casting). */
-  private readonly trees: { near: [InstancedMesh, InstancedMesh]; far: [InstancedMesh, InstancedMesh] }[];
-  private lastTrees: XZ | null = null;
+  private readonly trees: { near: [InstanceBlock, InstanceBlock]; far: [InstanceBlock, InstanceBlock] }[];
+  private lastTrees: { x: number; z: number } | null = null;
   private treeShadowRadius = TREE_SHADOW_RADIUS;
   private treeRadius = TREE_RENDER_RADIUS;
   private readonly haloPoints: Points;
-  /** Tram shelters in the scene, by index in manifest.tramStops (names need not be unique). */
-  private readonly stops = new Map<number, Group>();
-  /** Shop sign boards; their lettering glows at night (setNight). */
-  private readonly signMat = new MeshStandardMaterial({ color: 0xffffff, emissive: 0xffffff, emissiveIntensity: 0, roughness: 0.55 });
+  /** Shop sign materials, one per chunk with signs (its own atlas); their lettering glows at night (setNight). */
+  private readonly signMats = new Set<MeshStandardMaterial>();
+  private night = 0;
 
-  /**
-   * ground: the height under lamps, trees and shelters; where it is null (a tiled world: the chunk's sim tile is not
-   * loaded) they are left out until a rebuild finds it.
-   */
-  constructor(private readonly scene: Scene, private readonly manifest: WorldManifest, private readonly ground: Ground, treeVariants: readonly TreeVariant[]) {
-    const signs = buildShopSigns(manifest.shops, this.signMat);
-    if (signs) scene.add(signs);
+  /** dir: the chunk directory (lamp ids, and the chunks near the camera for the trees). */
+  constructor(private readonly scene: Scene, treeVariants: readonly TreeVariant[], private readonly dir: ChunkIndex) {
     const lg = this.lampGeo = lampGeometries();
-    const n = manifest.lamps.length, t = manifest.trees.length;
-    this.lamps = [new InstancedMesh(lg.metal, this.lampMetal, n), new InstancedMesh(lg.glass, this.lampGlass, n)];
-    const pair = (v: TreeVariant, l: TreeLevel): [InstancedMesh, InstancedMesh] => {
-      const p: [InstancedMesh, InstancedMesh] = [new InstancedMesh(l.bark, v.barkMat, t), new InstancedMesh(l.leaves, v.leafMat, t)];
-      p[1].setColorAt(0, new Color()); // allocate instanceColor
-      p[0].receiveShadow = p[1].receiveShadow = true;
-      return p;
+    const lamp = (im: InstancedMesh): void => {
+      im.castShadow = true;
+      im.frustumCulled = false; // instances spread over the whole drawn area
     };
-    this.trees = treeVariants.map((v) => ({ near: pair(v, v.near), far: pair(v, v.far) }));
-    const haloGeo = new BufferGeometry().setAttribute('position', new BufferAttribute(new Float32Array(n * 3), 3).setUsage(DynamicDrawUsage));
-    this.haloPoints = new Points(haloGeo, this.halo);
+    this.lamps = [new InstanceBlock(scene, lg.metal, this.lampMetal, lamp), new InstanceBlock(scene, lg.glass, this.lampGlass, lamp)];
+    const pair = (v: TreeVariant, l: TreeLevel, shadow: boolean): [InstanceBlock, InstanceBlock] => {
+      // (frustum-culled by the bounding sphere of the drawn instances)
+      const setup = (im: InstancedMesh): void => { im.receiveShadow = true; im.castShadow = shadow; };
+      return [new InstanceBlock(scene, l.bark, v.barkMat, setup), new InstanceBlock(scene, l.leaves, v.leafMat, setup, true)];
+    };
+    this.trees = treeVariants.map((v) => ({ near: pair(v, v.near, true), far: pair(v, v.far, false) }));
+    this.haloPoints = new Points(new BufferGeometry(), this.halo);
     this.haloPoints.frustumCulled = false;
-    for (const m of this.lamps) {
-      m.count = 0;
-      m.castShadow = true;
-      m.frustumCulled = false; // instances spread over the whole loaded area
-      scene.add(m);
-    }
-    for (const v of this.trees) {
-      for (const m of [...v.near, ...v.far]) {
-        m.count = 0;
-        m.castShadow = v.near.includes(m);
-        scene.add(m); // frustum-culled by the bounding sphere of the drawn instances
-      }
-    }
+    this.haloCapacity(MIN_INSTANCES);
     scene.add(this.haloPoints);
   }
 
   /** night 0..1: lit shop signs after dark. */
   setNight(night: number): void {
-    this.signMat.emissiveIntensity = 1.1 * night;
+    this.night = night;
+    for (const m of this.signMats) m.emissiveIntensity = 1.1 * night;
   }
 
-  /** Lamp i was knocked over: it leaves the instanced (lit) set and becomes a dark single mesh; place it with syncFallen. */
-  knockDown(i: number): void {
-    if (this.fallen.has(i)) return;
-    const g = new Group();
-    const metal = new Mesh(this.lampGeo.metal, this.lampMetal);
-    const glass = new Mesh(this.lampGeo.glass, this.deadGlass);
-    metal.castShadow = glass.castShadow = true;
-    g.add(metal, glass);
-    g.name = `fallenLamp:${i}`;
-    this.scene.add(g);
-    this.fallen.set(i, g);
-    this.rebuild(this.loaded);
+  /**
+   * Lamp `id` was knocked over: it leaves the instanced (lit) set and is drawn as a dark single mesh (placed by
+   * syncFallen) while its chunk is drawn; a lamp whose chunk is not drawn is remembered and drawn fallen when it comes.
+   */
+  knockDown(id: number): void {
+    if (this.down.has(id)) return;
+    this.down.add(id);
+    if (this.chunkOfLamp(id)) this.redraw();
   }
 
-  /** Lamp i stands again: the dark single mesh goes, the lit instance is back. */
-  standUp(i: number): void {
-    const g = this.fallen.get(i);
-    if (!g) return;
-    this.scene.remove(g);
-    this.fallen.delete(i);
-    this.rebuild(this.loaded);
+  /** Lamp `id` stands again: the dark single mesh goes, the lit instance is back. */
+  standUp(id: number): void {
+    if (!this.down.delete(id)) return;
+    if (this.chunkOfLamp(id)) this.redraw();
   }
 
-  /** Indices of the lamps drawn knocked over. */
+  /** Ids of the lamps reported down (drawn fallen where their chunk is drawn). */
   fallenLamps(): number[] {
+    return [...this.down];
+  }
+
+  /** Ids of the lamps drawn fallen now (dev, tests). */
+  drawnFallen(): number[] {
     return [...this.fallen.keys()];
   }
 
@@ -384,51 +381,154 @@ export class Props {
     }
   }
 
-  /** Rebuilds the instance sets for the loaded chunks; call when that set changes (trees: at the last camera position). */
-  rebuild(loaded: ReadonlySet<string>): void {
-    this.loaded = loaded;
-    const inside = (x: number, z: number) => loaded.has(chunkKey(x, z));
-    const m = new Matrix4();
+  /** The drawn chunks are now `drawn` (DrawTiles.drawn): per-chunk meshes for new ones, freed for gone ones; instances rewritten. */
+  rebuild(drawn: ReadonlyMap<string, TileObjects>): void {
+    for (const [key, c] of this.chunks) if (drawn.get(key) !== c.o) this.dropChunk(key, c);
+    for (const [key, o] of drawn) if (!this.chunks.has(key)) this.addChunk(key, o);
+    this.redraw();
+  }
 
-    const halo = this.haloPoints.geometry.getAttribute('position') as BufferAttribute;
-    let i = 0;
-    for (const [k, [x, z]] of this.manifest.lamps.entries()) {
-      if (!inside(x, z) || this.fallen.has(k)) continue;
-      const at = lampMatrix(this.ground, x, z, m);
-      if (!at) continue;
-      const { light } = at;
-      this.lamps[0].setMatrixAt(i, m);
-      this.lamps[1].setMatrixAt(i, m);
-      halo.setXYZ(i, light.x, light.y, light.z);
-      i++;
+  private addChunk(key: string, o: TileObjects): void {
+    const e = this.dir.entry(key);
+    const c: Chunk = { o, firstLamp: e && e.lamps > 0 ? this.dir.firstId('lamp', key) : 0, signs: null, stops: [] };
+    const mat = new MeshStandardMaterial({ color: 0xffffff, emissive: 0xffffff, emissiveIntensity: 1.1 * this.night, roughness: 0.55 });
+    c.signs = buildShopSigns(o.shops, mat);
+    if (c.signs) {
+      c.signs.name = `shopSigns:${key}`;
+      this.signMats.add(mat);
+      this.scene.add(c.signs);
+    } else mat.dispose();
+    for (const stop of o.tramStops) {
+      const g = stopGroup(stop, this.stopFrame, this.stopGlass);
+      this.scene.add(g);
+      c.stops.push(g);
     }
-    for (const l of this.lamps) { l.count = i; l.instanceMatrix.needsUpdate = true; }
+    this.chunks.set(key, c);
+  }
+
+  private dropChunk(key: string, c: Chunk): void {
+    if (c.signs) {
+      this.scene.remove(c.signs);
+      c.signs.geometry.dispose();
+      const mat = c.signs.material as MeshStandardMaterial;
+      mat.map?.dispose(); // (the atlas: map and emissiveMap are the same texture)
+      mat.dispose();
+      this.signMats.delete(mat);
+    }
+    for (const g of c.stops) {
+      this.scene.remove(g);
+      g.traverse((o: Object3D) => {
+        const mesh = o as Mesh;
+        if (!mesh.isMesh) return;
+        mesh.geometry.dispose();
+        if (mesh.name === 'stopSign') {
+          const sign = (mesh.material as MeshStandardMaterial[])[4]!;
+          sign.map?.dispose();
+          sign.dispose();
+        }
+      });
+    }
+    this.chunks.delete(key);
+  }
+
+  /** The drawn chunk holding lamp `id`, if it is drawn. */
+  private chunkOfLamp(id: number): Chunk | undefined {
+    try {
+      return this.chunks.get(this.dir.locate('lamp', id).key);
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** Rewrites the lamp instances, halos and fallen lamps of the drawn chunks, and the trees at the last camera position. */
+  private redraw(): void {
+    let n = 0;
+    for (const c of this.chunks.values()) n += c.o.lamps.length;
+    for (const b of this.lamps) b.reserve(n);
+    this.haloCapacity(blockCapacity(this.haloCap, n));
+    const halo = this.haloPoints.geometry.getAttribute('position') as BufferAttribute;
+    const m = new Matrix4();
+    let i = 0;
+    const fallenNow = new Set<number>();
+    for (const c of this.chunks.values()) {
+      c.o.lamps.forEach((l, k) => {
+        const id = c.firstLamp + k;
+        if (this.down.has(id)) {
+          fallenNow.add(id);
+          if (!this.fallen.has(id)) this.addFallen(id, l);
+          return;
+        }
+        const light = lampMatrix(l, m);
+        this.lamps[0].mesh.setMatrixAt(i, m);
+        this.lamps[1].mesh.setMatrixAt(i, m);
+        halo.setXYZ(i, light.x, light.y, light.z);
+        i++;
+      });
+    }
+    for (const [id, g] of this.fallen) {
+      if (fallenNow.has(id)) continue;
+      this.scene.remove(g);
+      this.fallen.delete(id);
+    }
+    for (const b of this.lamps) {
+      b.mesh.count = i;
+      b.mesh.instanceMatrix.needsUpdate = true;
+      b.mesh.computeBoundingSphere();
+    }
     this.haloPoints.geometry.setDrawRange(0, i);
     halo.needsUpdate = true;
-
-    for (const l of this.lamps) l.computeBoundingSphere();
     if (this.lastTrees) this.writeTrees(this.lastTrees.x, this.lastTrees.z);
+  }
 
-    for (const [k, stop] of this.manifest.tramStops.entries()) {
-      const y = inside(stop.x, stop.z) ? this.ground(stop.x, stop.z) : null;
-      const want = y !== null;
-      const have = this.stops.get(k);
-      if (want && !have) {
-        const g = stopGroup(stop, y, this.stopFrame, this.stopGlass);
-        this.scene.add(g);
-        this.stops.set(k, g);
-      } else if (!want && have) {
-        this.scene.remove(have);
-        have.traverse((o: Object3D) => {
-          const mesh = o as Mesh;
-          if (!mesh.isMesh) return;
-          mesh.geometry.dispose();
-          if (mesh.name === 'stopSign') (mesh.material as MeshStandardMaterial[])[4]!.map?.dispose();
-          if (mesh.name === 'stopSign') (mesh.material as MeshStandardMaterial[])[4]!.dispose();
-        });
-        this.stops.delete(k);
-      }
+  /**
+   * A dark single lamp mesh for lamp `id`, where syncFallen puts it; until a pose comes (the sim does not hold the lamp:
+   * its chunk is drawn, not simulated) it lies at its spot, along +z.
+   */
+  private addFallen(id: number, l: XYZ): void {
+    const g = new Group();
+    const metal = new Mesh(this.lampGeo.metal, this.lampMetal);
+    const glass = new Mesh(this.lampGeo.glass, this.deadGlass);
+    metal.castShadow = glass.castShadow = true;
+    g.add(metal, glass);
+    g.position.set(l.x, l.y + LYING_LIFT, l.z);
+    g.quaternion.setFromAxisAngle(LYING_AXIS, Math.PI / 2);
+    g.name = `fallenLamp:${id}`;
+    this.scene.add(g);
+    this.fallen.set(id, g);
+  }
+
+  private haloCap = 0;
+  private haloCapacity(cap: number): void {
+    if (cap === this.haloCap) return;
+    this.haloCap = cap;
+    const old = this.haloPoints.geometry;
+    this.haloPoints.geometry = new BufferGeometry().setAttribute('position', new BufferAttribute(new Float32Array(cap * 3), 3).setUsage(DynamicDrawUsage));
+    old.dispose();
+  }
+
+  /** Standing lamps of the drawn chunks within `radius` of (x, z) (one directory grid lookup), for the light pool. */
+  lampsNear(x: number, z: number, radius: number): LampAt[] {
+    const out: LampAt[] = [], r2 = radius * radius;
+    for (const e of this.dir.near(x, z, radius)) {
+      const c = this.chunks.get(e.key);
+      if (!c) continue;
+      c.o.lamps.forEach((l, k) => {
+        const id = c.firstLamp + k;
+        if (!this.down.has(id) && (l.x - x) ** 2 + (l.z - z) ** 2 <= r2) out.push({ id, x: l.x, y: l.y, z: l.z });
+      });
     }
+    return out;
+  }
+
+  /** What is drawn now (dev, tests): chunks, instances and the capacity of their buffers, sign atlases alive. */
+  stats(): { chunks: number; lamps: number; lampCapacity: number; trees: number; treeCapacity: number; signTextures: number; stops: number } {
+    let trees = 0, treeCapacity = 0, stops = 0;
+    for (const v of this.trees) for (const b of [v.near[0], v.far[0]]) { trees += b.mesh.count; treeCapacity += b.capacity; }
+    for (const c of this.chunks.values()) stops += c.stops.length;
+    return {
+      chunks: this.chunks.size, lamps: this.lamps[0].mesh.count, lampCapacity: this.lamps[0].capacity, trees, treeCapacity,
+      signTextures: this.signMats.size, stops,
+    };
   }
 
   /** Trees around the camera at (x, z): rebuilt after TREE_REBUILD_MOVE of movement (call every frame). */
@@ -446,36 +546,36 @@ export class Props {
 
   private writeTrees(x: number, z: number): void {
     this.lastTrees = { x, z };
-    const loaded = this.loaded;
-    const sets = treeSets(this.manifest.trees, x, z, (tx, tz) => loaded.has(chunkKey(tx, tz)), this.treeShadowRadius, this.treeRadius);
+    const lists: XYZ[][] = [];
+    for (const e of this.dir.near(x, z, this.treeRadius)) {
+      const c = this.chunks.get(e.key);
+      if (c && c.o.trees.length > 0) lists.push(c.o.trees);
+    }
+    const sets = treeSets(lists, x, z, this.treeShadowRadius, this.treeRadius);
     const m = new Matrix4(), c = new Color();
     const nv = this.trees.length;
     for (const which of ['near', 'far'] as const) {
-      const byVariant: number[][] = this.trees.map(() => []);
-      for (const ti of sets[which]) {
-        const [tx, tz] = this.manifest.trees[ti]!;
-        byVariant[Math.min(nv - 1, Math.floor(hash(tx, tz, 8) * nv))]!.push(ti);
-      }
+      const byVariant: XYZ[][] = this.trees.map(() => []);
+      for (const t of sets[which]) byVariant[Math.min(nv - 1, Math.floor(hash(t.x, t.z, 8) * nv))]!.push(t);
       this.trees.forEach((v, vi) => {
         const [bark, leaves] = v[which];
-        const idx = byVariant[vi]!;
-        let i = 0;
-        for (const ti of idx) {
-          const [tx, tz] = this.manifest.trees[ti]!;
-          if (!treeMatrix(this.ground, tx, tz, m)) continue;
-          bark.setMatrixAt(i, m);
-          leaves.setMatrixAt(i, m);
+        const list = byVariant[vi]!;
+        bark.reserve(list.length);
+        leaves.reserve(list.length);
+        list.forEach((t, i) => {
+          treeMatrix(t, m);
+          bark.mesh.setMatrixAt(i, m);
+          leaves.mesh.setMatrixAt(i, m);
           // leaf texture is already green: tint only slightly (hue, brightness)
-          c.setHSL(0.2 + 0.08 * hash(tx, tz, 5), 0.35 + 0.2 * hash(tx, tz, 6), 0.78 + 0.18 * hash(tx, tz, 7));
-          leaves.setColorAt(i, c);
-          i++;
+          c.setHSL(0.2 + 0.08 * hash(t.x, t.z, 5), 0.35 + 0.2 * hash(t.x, t.z, 6), 0.78 + 0.18 * hash(t.x, t.z, 7));
+          leaves.mesh.setColorAt(i, c);
+        });
+        for (const b of [bark, leaves]) {
+          b.mesh.count = list.length;
+          b.mesh.instanceMatrix.needsUpdate = true;
+          b.mesh.computeBoundingSphere();
         }
-        for (const im of [bark, leaves]) {
-          im.count = i;
-          im.instanceMatrix.needsUpdate = true;
-          im.computeBoundingSphere();
-        }
-        leaves.instanceColor!.needsUpdate = true;
+        leaves.mesh.instanceColor!.needsUpdate = true;
       });
     }
   }

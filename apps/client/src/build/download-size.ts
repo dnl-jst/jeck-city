@@ -22,8 +22,11 @@ export interface DownloadSize {
 const START_RADIUS = 600;
 /** Same as ACTIVE_DISTANCES.want (shared world/active.ts): the sim tiles fetched around the spawn at the start. */
 const SIM_START_RADIUS = 260;
-/** Whole-world files still in the world folder that the client no longer downloads (the simulation runs on sim tiles). */
-const NOT_DOWNLOADED = new Set(['collision.bin', 'terrain.bin', 'transit-collision.bin']);
+/**
+ * Whole-world files still in the world folder that the client no longer downloads (the simulation runs on sim tiles,
+ * the views draw from the version 3 manifest and the tiles' objects).
+ */
+const NOT_DOWNLOADED = new Set(['collision.bin', 'terrain.bin', 'transit-collision.bin', 'manifest.json']);
 
 /** What startWorldFiles reads of the version 3 manifest. */
 interface ManifestLike {
@@ -36,8 +39,9 @@ interface ManifestLike {
 
 /**
  * Which world files are downloaded at the start: everything that is not streamed by chunk (manifests, the map, vehicles,
- * figures), plus the drawn chunks within START_RADIUS of the spawn and their models, and the sim tiles within
- * SIM_START_RADIUS. Streamed by chunk: chunk GLBs, building models, sim tiles, map tiles. Never: NOT_DOWNLOADED.
+ * figures), plus the drawn chunks within START_RADIUS of the spawn, their models and their sim tiles (the objects drawn
+ * there), and the sim tiles within SIM_START_RADIUS. Streamed by chunk: chunk GLBs, building models, sim tiles, map
+ * tiles. Never: NOT_DOWNLOADED.
  */
 export function startWorldFiles(manifest: ManifestLike, files: readonly string[]): Set<string> {
   const size = manifest.chunkSize, { x, z } = manifest.spawn;
@@ -53,7 +57,7 @@ export function startWorldFiles(manifest: ManifestLike, files: readonly string[]
   const wanted = new Set([
     ...manifest.chunks.filter((c) => near.has(c.key) && c.glb).map((c) => c.glb!.file),
     ...manifest.models.filter((m) => near.has(m.chunk)).map((m) => m.file),
-    ...manifest.chunks.filter((c) => square(c) <= SIM_START_RADIUS).map((c) => c.sim.file),
+    ...manifest.chunks.filter((c) => near.has(c.key) || square(c) <= SIM_START_RADIUS).map((c) => c.sim.file),
   ]);
   return new Set(files.filter((f) => !NOT_DOWNLOADED.has(f) && (!streamed.has(f) || wanted.has(f))));
 }

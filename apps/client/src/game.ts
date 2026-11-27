@@ -2,13 +2,14 @@ import { Quaternion, Vector3, type Object3D, type PerspectiveCamera, type Scene 
 import { WATER_TIME } from './materials/street';
 import {
   BIKE_SPECS, BIKE_TYPES, bikeGroundPose, carTypeOf, CHARACTER_VARIANTS, headingOf, headingPose, KNOCKDOWN_S, staticWorldFilter, TUNING, type BikeState, type BikeType, type CarPose, type CharacterVariant, type PlayerInput,
-  type PlayerSnapshot, type SimEvent, type SnapshotCar, type StationId, type WorldManifest,
+  type PlayerSnapshot, type SimEvent, type SnapshotCar, type StationId, type WorldManifestV3,
   plateText, boardingPath, CAR_SEATS, CAR_SPECS, DRIVER_SEAT, fromCarPoint, standPoint, toCarPoint, VEHICLE_REST_Y, type CarPoint,
 } from '@nn/shared';
 import { enterStage, leaveStage } from './boarding';
 import { poseOccupant, shutDoors } from './occupant';
 import { BikeLights, BikeRig, RIDER_POSTURE } from './bikes/rig';
 import { BikeView } from './bikes/parked';
+import { nearestStop, type DrawTiles } from './draw-tiles';
 import { DRIVE_HINT, HELI_HINT, PASSENGER_HINT, RIDE_HINT, SCOOTER_RIDE_HINT, SOUND_RIDE_HINT } from './hud';
 import type { GameAudio } from './audio/game-audio';
 import { WheelControl, type WheelState } from './audio/wheel-control';
@@ -52,8 +53,8 @@ export type GameContext = {
   /** Player character models (WorldLoader.characterModels) and the stored choice's template, if it loaded. */
   characters?: CharacterModels;
   character?: Object3D | null;
-  /** The ground height under racks; null where it is not loaded (a tiled world). Default: the sim's rack heights. */
-  ground?: (x: number, z: number) => number | null;
+  /** The objects of the drawn chunks: racks, tram stops, and the types and colours of cars and bikes the sim does not hold. */
+  tiles: DrawTiles;
 };
 
 
@@ -134,7 +135,8 @@ export class Game {
   private sentRadio: StationId | null | undefined = undefined;
   /** Lamps knocked over since the last takeFallenLamps(). */
   private fallen: number[] = [];
-  private readonly tramStops: WorldManifest['tramStops'];
+  /** The drawn chunks' revision the parked bikes and racks were last rebuilt for. */
+  private tilesRevision = -1;
   /** The stop last announced to the player in a train (station index; −1 the end of the line, −2 none yet). */
   private announced = -2;
   /** 0..1: sitting on a bench in a train (eased; lowers the camera). */
@@ -151,10 +153,9 @@ export class Game {
   /** Remote cars for the sound (accel estimated from their speed). */
   private readonly carFeed = new RemoteCarFeed();
 
-  constructor(readonly session: Session, m: WorldManifest, private readonly ctx: GameContext) {
-    const { scene, camera, input, devCam } = ctx;
+  constructor(readonly session: Session, m: Pick<WorldManifestV3, 'spawn' | 'transit'>, private readonly ctx: GameContext) {
+    const { scene, camera, input, devCam, tiles } = ctx;
     const { sim } = session;
-    this.tramStops = m.tramStops;
     this.figure = new PlayerFigure(scene);
     this.ragdolls = new RagdollWorld(sim.pw);
     this.character = storedCharacter();
@@ -164,17 +165,15 @@ export class Game {
     this.fly = new FreeFly(camera, input);
     const heading = devCam ? devCam.yawDeg * DEG : m.spawn.heading;
     this.figure.heading = heading;
-    // Task 9: instance capacities from the whole world's lists (a tiled sim holds only the loaded chunks' objects), and
-    // the types and colours of cars and bikes the sim does not hold (in manifest.json's tile order: see inTileOrder)
-    const tiled = sim.tiled !== null;
-    const carsOf = (t: string) => m.parked.filter((c) => carTypeOf(c.type) === t).length;
-    const bikesOf = (t: string) => m.bikes.filter((b) => BIKE_TYPES[b.type] === t).length;
-    this.cars = new ParkedCars(scene, sim.cars, ctx.carModels, tiled ? carsOf : undefined);
+    this.cars = new ParkedCars(scene, sim.cars, ctx.carModels);
     this.transit = m.transit ? new TransitView(scene, m.transit, ctx.characters, sim.trains?.model) : null;
-    const ground = ctx.ground, rackY = ground ? (i: number) => ground(m.bikeRacks[i]!.x, m.bikeRacks[i]!.z) : (i: number) => sim.racks.ys[i] ?? null;
-    if (ctx.bikeModels) this.bikeView = new BikeView(scene, ctx.bikeModels.bikes, ctx.bikeModels.racks, sim.bikes, m.bikeRacks, rackY, tiled ? bikesOf : undefined);
-    const carType = (i: number) => sim.cars.typeOf(i) ?? carTypeOf(m.parked[i]?.type), carColor = (i: number) => sim.cars.colorOf(i) ?? m.parked[i]?.color ?? 0xffffff;
-    const bikeType = (i: number) => sim.bikes.typeOf(i) ?? BIKE_TYPES[m.bikes[i]?.type ?? 0] ?? 'dutch', bikeColor = (i: number) => sim.bikes.colorOf(i) ?? m.bikes[i]?.color ?? 0xffffff;
+    if (ctx.bikeModels) {
+      this.bikeView = new BikeView(scene, ctx.bikeModels.bikes, ctx.bikeModels.racks, sim.bikes, (x, z, r) => tiles.near(x, z, r).flatMap(({ o }) => o.racks));
+    }
+    // the type and colour of a car or bike the sim does not hold (another player's, from far away): as its tile has it,
+    // if its chunk's objects are here (the adopter fetches it meanwhile)
+    const carType = (i: number) => sim.cars.typeOf(i) ?? carTypeOf(tiles.object('car', i)?.type), carColor = (i: number) => sim.cars.colorOf(i) ?? tiles.object('car', i)?.color ?? 0xffffff;
+    const bikeType = (i: number) => sim.bikes.typeOf(i) ?? BIKE_TYPES[tiles.object('bike', i)?.type ?? 0] ?? 'dutch', bikeColor = (i: number) => sim.bikes.colorOf(i) ?? tiles.object('bike', i)?.color ?? 0xffffff;
     this.follow = new FollowCamera(camera, sim.pw);
     this.follow.yaw = heading;
     this.remotes = session.remote ? new RemotePlayers(scene, this.cars, {
@@ -204,6 +203,11 @@ export class Game {
     this.driven.setQuality(q);
     this.bikeLights.setDiscoDots(q.discoDots);
     this.cars.setRadius(q.carRadius);
+  }
+
+  /** Parked bikes and racks drawn and their buffers' capacities (dev statistics; empty without bike models). */
+  bikeStats(): Record<string, number> {
+    return this.bikeView?.stats() ?? {};
   }
 
   /** Fixed steps run so far (tests wait on simulation time, not on the wall clock). */
@@ -396,6 +400,10 @@ export class Game {
     if (this.mode === 'drive' && audio && audio.station !== this.sentRadio) radio = this.sentRadio = audio.station;
     this.handle(this.session.frame(dt, cmd, radio));
     this.cars.update(this.ctx.camera.position.x, this.ctx.camera.position.z);
+    if (this.ctx.tiles.revision !== this.tilesRevision) {
+      this.tilesRevision = this.ctx.tiles.revision;
+      this.bikeView?.invalidate(); // (chunks came or went: their racks)
+    }
     for (const at of this.bikeView?.update(this.ctx.camera.position.x, this.ctx.camera.position.z, dt) ?? []) audio?.bikeFallAt(at.x, at.z);
     this.render(dt, night);
   }
@@ -771,7 +779,7 @@ export class Game {
         }
       } else this.announced = -2;
       for (const e of this.transit?.takeDoorEvents() ?? []) audio.trainDoors(e.opening, e.x, e.z);
-      audio.listener(f.x, f.z, this.follow.yaw, nearestStop(this.tramStops, f.x, f.z), dt);
+      audio.listener(f.x, f.z, this.follow.yaw, nearestStop(this.ctx.tiles, f.x, f.z), dt);
     }
   }
 
@@ -800,16 +808,6 @@ export class Game {
     this.wheel.cancel(this.ctx.input.held('KeyR'));
     this.wheelState = { open: false, highlighted: this.wheelState.highlighted }; // keep the slot for the fade-out
   }
-}
-
-/** The tram stop closest to (x, z) and its distance, or null if there is none. */
-function nearestStop(stops: WorldManifest['tramStops'], x: number, z: number): { x: number; z: number; dist: number } | null {
-  let best: { x: number; z: number; dist: number } | null = null;
-  for (const st of stops) {
-    const dist = Math.hypot(st.x - x, st.z - z);
-    if (!best || dist < best.dist) best = { x: st.x, z: st.z, dist };
-  }
-  return best;
 }
 
 /** Which vehicle a player state is in: 'c<car>', 'b<bike>' or 'w' (on foot). */

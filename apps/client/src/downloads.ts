@@ -28,7 +28,7 @@ export function categoryOf(url: string, nameOf?: NameOf): DownloadCategory {
   if (/^sim_-?\d+_-?\d+\.bin$/.test(file)) return 'physics';
   if (file.startsWith('chunk_') || file.startsWith('model_')) return 'city';
   if (/^(car|bike|rack|character)_/.test(file)) return 'models';
-  if (file === 'map.json' || file === 'manifest.json' || file === TILE_MANIFEST_FILE || file === 'index.json' || file === 'roadgraph.json') return 'map';
+  if (file === 'map.json' || file === TILE_MANIFEST_FILE || file === 'index.json' || file === 'roadgraph.json') return 'map';
   if (/^map_.+\.json$/.test(file)) return 'map';
   return 'other';
 }

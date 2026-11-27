@@ -1,12 +1,13 @@
 import {
   type BufferGeometry, CircleGeometry, Color, DoubleSide, Group, type Material, Mesh, MeshBasicMaterial, type Object3D,
-  DataTexture, DataUtils, EquirectangularReflectionMapping, FrontSide, HalfFloatType, SRGBColorSpace, InstancedMesh, LinearFilter, RGBAFormat, Matrix4, MeshStandardMaterial, Quaternion, SpotLight,
+  DataTexture, DataUtils, EquirectangularReflectionMapping, FrontSide, HalfFloatType, SRGBColorSpace, LinearFilter, RGBAFormat, Matrix4, MeshStandardMaterial, Quaternion, SpotLight,
   Vector3, type Scene,
 } from 'three';
 import {
   CAR_SEATS, CAR_SPECS, plateText, type DoorName, SUSPENSION_REST_LENGTH, TUNING, VEHICLE_REST_Y, type CarPool, type CarPose, type CarType,
 } from '@nn/shared';
 import { Plates, platePoses } from './plates';
+import { InstanceBlock } from './instance-block';
 
 type XZ = { x: number; z: number };
 
@@ -543,14 +544,15 @@ export const CAR_LOD_NEAR = 45;
 /** Lettered plates at once (two per car drawn with the full model; cars beyond that keep their blank plates). */
 const PLATE_CAPACITY = 512;
 
-/** Instanced meshes of one model (one per part); level 0 = full detail, 1 = distance version. */
-type Level = { parts: Part[]; meshes: InstancedMesh[]; paint: boolean[]; used: number };
+/** Instanced meshes of one model (one per part, growing with the cars drawn); level 0 = full detail, 1 = distance version. */
+type Level = { parts: Part[]; blocks: InstanceBlock[]; used: number };
 
 /**
- * Draws the cars of the sim's CarPool. Those within CAR_RENDER_RADIUS of the camera render as instanced meshes, one
- * per model part, type and level of detail (paint coloured per instance; update() packs them into the first instance
- * slots); the own car and the ones other players drive are hidden (a DrivenCar draws them). Poses come from
- * pool.pose(i), which the sim replaces (new object) whenever a car moves.
+ * Draws the cars of the sim's CarPool (a tiled world: those of the loaded chunks and the displaced ones). Those within
+ * CAR_RENDER_RADIUS of the camera render as instanced meshes, one per model part, type and level of detail (paint
+ * coloured per instance; update() packs them into the first instance slots); the own car and the ones other players
+ * drive are hidden (a DrivenCar draws them). Poses come from pool.pose(i), which the sim replaces (new object) whenever
+ * a car moves. The instance buffers follow the cars drawn (InstanceBlock): nothing is sized by the world.
  */
 export class ParkedCars {
   private readonly levels = new Map<CarType, [Level, Level]>();
@@ -558,12 +560,11 @@ export class ParkedCars {
   private own: number | null = null;
   /** Cars other players drive: not drawn here either (a DrivenCar draws them). */
   private hidden: ReadonlySet<number> = new Set();
-  /** Instance slot of each car in its type's meshes, −1 while it is not drawn; and the level it is drawn at. */
-  private readonly slots: Int32Array;
-  private readonly level: Uint8Array;
-  /** Cars with an instance slot, and the pose object last written for each car. */
+  /** Instance slot and level of each drawn car in its type's meshes, and its first lettered plate instance. */
+  private slots = new Map<number, { k: number; level: 0 | 1; plate: number }>();
+  /** Cars with an instance slot, and the pose object last written for each (null: write again). */
   private shown: number[] = [];
-  private readonly drawn: (CarPose | null)[];
+  private readonly drawn = new Map<number, CarPose | null>();
   private lastRebuild: XZ | null = null;
   private radius = CAR_RENDER_RADIUS;
   private readonly m = new Matrix4();
@@ -573,37 +574,20 @@ export class ParkedCars {
   private readonly one = new Vector3(1, 1, 1);
   private readonly zero = new Vector3(0, 0, 0);
   private readonly dirty = new Set<Level>();
-  /** Lettered number plates of the cars drawn with the full model: plate positions per type (chassis frame), the first plate instance of each car (−1: none). */
+  /** Lettered number plates of the cars drawn with the full model: plate positions per type (chassis frame). */
   private plates: Plates | null = null;
   private readonly platePose = new Map<CarType, Matrix4[]>();
-  private readonly plateSlot: Int32Array;
 
-  /**
-   * capacity: instances per car type (default: the cars of that type in the pool now, the whole world). A tiled
-   * world's pool holds only the loaded chunks: the caller passes the world's numbers (Task 9: per chunk instead).
-   */
-  constructor(scene: Scene, private readonly pool: CarPool, models?: CarModels, capacity?: (type: CarType) => number) {
-    const n = pool.count;
-    this.slots = new Int32Array(n).fill(-1);
-    this.plateSlot = new Int32Array(n).fill(-1);
-    this.level = new Uint8Array(n);
-    this.drawn = new Array<CarPose | null>(n).fill(null);
+  constructor(scene: Scene, private readonly pool: CarPool, models?: CarModels) {
     for (const [type, m] of models ?? []) {
-      const count = Math.max(1, capacity?.(type) ?? pool.ids().filter((i) => pool.typeOf(i) === type).length);
       const make = (model: Object3D, tag: string): Level => {
         const parts = modelParts(model);
-        const meshes = parts.map((part, k) => {
-          const im = new InstancedMesh(part.geometry, instanceMaterial(part.material), count);
+        const blocks = parts.map((part, k) => new InstanceBlock(scene, part.geometry, instanceMaterial(part.material), (im) => {
           im.name = `car_${type}_${tag}_${k}`;
-          im.count = 0;
           im.castShadow = im.receiveShadow = true;
           if (isClearGlass(part.material)) glassMesh(im);
-          scene.add(im);
-          return im;
-        });
-        const paint = parts.map((part) => part.material.name === 'paint');
-        meshes.forEach((im, k) => { if (paint[k]) im.setColorAt(0, new Color()); }); // allocate instanceColor
-        return { parts, meshes, paint, used: 0 };
+        }, part.material.name === 'paint'));
+        return { parts, blocks, used: 0 };
       };
       this.levels.set(type, [make(m.full, 'full'), make(m.lod, 'lod')]);
       if (canDraw()) this.platePose.set(type, platePoses(m.full).map((p) => MODEL_TO_CHASSIS.clone().multiply(p)));
@@ -614,15 +598,18 @@ export class ParkedCars {
     }
   }
 
-  get count(): number {
-    return this.pool.count;
+  /** Instances drawn and the capacity of their buffers, summed over types and levels (first part of each; dev, tests). */
+  stats(): { cars: number; capacity: number } {
+    let cars = 0, capacity = 0;
+    for (const lv of this.levels.values()) for (const l of lv) if (l.blocks[0]) { cars += l.blocks[0].mesh.count; capacity += l.blocks[0].capacity; }
+    return { cars, capacity };
   }
 
   /** Hides car i (the one the player now drives; null = none) and shows the previous one again. */
   setOwn(i: number | null): void {
     const old = this.own;
     this.own = i;
-    for (const c of [old, i]) if (c !== null) this.drawn[c] = null; // rewritten (scale) by the next update()
+    for (const c of [old, i]) if (c !== null && this.drawn.has(c)) this.drawn.set(c, null); // rewritten (scale) by the next update()
   }
 
   /** Hides the cars other players drive (replaces the previous set; a car that left it is drawn again). */
@@ -630,7 +617,7 @@ export class ParkedCars {
     const old = this.hidden;
     if (old.size === ids.size && [...ids].every((i) => old.has(i))) return;
     this.hidden = new Set(ids);
-    for (const c of [...old, ...ids]) this.drawn[c] = null;
+    for (const c of [...old, ...ids]) if (this.drawn.has(c)) this.drawn.set(c, null);
   }
 
   /** Cars that must have an instance slot regardless of distance: those with physics (near a player) or a driver. */
@@ -640,11 +627,6 @@ export class ParkedCars {
     return out;
   }
 
-  /**
-   * Per frame, with the camera at (x, z): draws the cars within CAR_RENDER_RADIUS plus every always-drawn one
-   * (rebuilt after CAR_REBUILD_MOVE of movement or when an always-drawn car has no slot yet), and rewrites the
-   * matrices of the drawn cars whose pose changed.
-   */
   /** Cars are drawn within this radius (m) of the camera (quality level); a change rebuilds the set on the next update. */
   setRadius(r: number): void {
     if (r === this.radius) return;
@@ -652,51 +634,66 @@ export class ParkedCars {
     this.lastRebuild = null;
   }
 
+  /**
+   * Per frame, with the camera at (x, z): draws the cars within the radius plus every always-drawn one (rebuilt after
+   * CAR_REBUILD_MOVE of movement, when an always-drawn car has no slot yet, or a drawn car left the pool), and rewrites
+   * the matrices of the drawn cars whose pose changed.
+   */
   update(x: number, z: number): void {
     const always = this.always();
-    if (needsCarRebuild(this.lastRebuild, x, z) || !always.every((i) => this.slots[i]! >= 0 || !this.levels.has(this.pool.typeOf(i)!))) {
+    if (needsCarRebuild(this.lastRebuild, x, z) || !always.every((i) => this.slots.has(i) || !this.levels.has(this.pool.typeOf(i)!))
+      || this.shown.some((i) => !this.pool.has(i))) {
       this.rebuild(x, z, always);
     }
-    for (const i of this.shown) if (this.pool.pose(i) !== this.drawn[i]) this.writeMatrix(i);
+    for (const i of this.shown) if (this.pool.pose(i) !== this.drawn.get(i)) this.writeMatrix(i);
     this.flush();
   }
 
   private rebuild(x: number, z: number, always: number[]): void {
     this.lastRebuild = { x, z };
-    // (the cars here: a tiled world holds those of the loaded chunks and the displaced ones)
     const ids = this.pool.ids();
-    this.shown = visibleCars(ids.map((i) => this.pool.pose(i)!), x, z, this.radius, always, ids);
-    this.slots.fill(-1);
-    this.plateSlot.fill(-1);
-    let plates = 0;
-    for (const lv of this.levels.values()) for (const l of lv) l.used = 0;
-    const col = new Color();
-    for (const i of this.shown) {
+    const visible = visibleCars(ids.map((i) => this.pool.pose(i)!), x, z, this.radius, always, ids);
+    this.slots = new Map();
+    this.drawn.clear();
+    this.shown = [];
+    // the cars per type and level first: the buffers grow (or shrink) to fit, then every instance is written
+    const want = new Map<Level, number[]>();
+    for (const i of visible) {
       const lv = this.levels.get(this.pool.typeOf(i)!);
       if (!lv) continue;
       const s = this.pool.pose(i)!;
       // the margin keeps cars on the full model until the next rebuild, however the camera moved meanwhile
       const near = Math.hypot(s.x - x, s.z - z) < CAR_LOD_NEAR + CAR_REBUILD_MOVE;
       const l = lv[near ? 0 : 1];
-      if (l.meshes.length > 0 && l.used >= l.meshes[0]!.instanceMatrix.count) continue; // (full: the capacity was short)
-      const k = l.used++;
-      this.slots[i] = k;
-      this.level[i] = near ? 0 : 1;
-      l.meshes.forEach((im, j) => { if (l.paint[j]) im.setColorAt(k, col.setHex(this.pool.colorOf(i)!)); });
-      const pp = near && this.plates ? this.platePose.get(this.pool.typeOf(i)!) ?? [] : [];
-      if (pp.length > 0 && plates + pp.length <= this.plates!.capacity) {
-        this.plateSlot[i] = plates;
-        for (let j = 0; j < pp.length; j++) this.plates!.text(plates++, plateText(i));
-      }
-      this.writeMatrix(i);
+      const list = want.get(l);
+      if (list) list.push(i);
+      else want.set(l, [i]);
+      this.slots.set(i, { k: 0, level: near ? 0 : 1, plate: -1 });
     }
+    let plates = 0;
+    const col = new Color();
     for (const lv of this.levels.values()) {
       for (const l of lv) {
-        for (const im of l.meshes) {
-          im.count = l.used;
-          im.instanceMatrix.needsUpdate = true;
-          if (im.instanceColor) im.instanceColor.needsUpdate = true;
-          im.computeBoundingSphere();
+        const list = want.get(l) ?? [];
+        for (const b of l.blocks) b.reserve(list.length);
+        l.used = list.length;
+        list.forEach((i, k) => {
+          const slot = this.slots.get(i)!;
+          slot.k = k;
+          l.blocks.forEach((b) => { if (b.mesh.instanceColor) b.mesh.setColorAt(k, col.setHex(this.pool.colorOf(i)!)); });
+          const pp = slot.level === 0 && this.plates ? this.platePose.get(this.pool.typeOf(i)!) ?? [] : [];
+          if (pp.length > 0 && plates + pp.length <= this.plates!.capacity) {
+            slot.plate = plates;
+            for (let j = 0; j < pp.length; j++) this.plates!.text(plates++, plateText(i));
+          }
+          this.shown.push(i);
+          this.writeMatrix(i);
+        });
+        for (const b of l.blocks) {
+          b.mesh.count = l.used;
+          b.mesh.instanceMatrix.needsUpdate = true;
+          if (b.mesh.instanceColor) b.mesh.instanceColor.needsUpdate = true;
+          b.mesh.computeBoundingSphere();
         }
       }
     }
@@ -705,24 +702,23 @@ export class ParkedCars {
   }
 
   private writeMatrix(i: number): void {
-    const k = this.slots[i]!;
+    const slot = this.slots.get(i);
     const lv = this.levels.get(this.pool.typeOf(i)!);
-    if (k < 0 || !lv) return;
-    const l = lv[this.level[i]!]!;
-    const s = this.pool.pose(i)!;
-    this.drawn[i] = s;
+    const s = this.pool.pose(i);
+    if (!slot || !lv || !s) return;
+    const l = lv[slot.level];
+    this.drawn.set(i, s);
     this.base.compose(this.p.set(s.x, s.y, s.z), this.q.set(s.qx, s.qy, s.qz, s.qw), i === this.own || this.hidden.has(i) ? this.zero : this.one);
-    l.meshes.forEach((im, j) => im.setMatrixAt(k, this.m.copy(this.base).multiply(l.parts[j]!.local)));
-    const ps = this.plateSlot[i]!;
-    if (ps >= 0) this.platePose.get(this.pool.typeOf(i)!)!.forEach((pm, j) => this.plates!.move(ps + j, this.m.copy(this.base).multiply(pm)));
+    l.blocks.forEach((b, j) => b.mesh.setMatrixAt(slot.k, this.m.copy(this.base).multiply(l.parts[j]!.local)));
+    if (slot.plate >= 0) this.platePose.get(this.pool.typeOf(i)!)!.forEach((pm, j) => this.plates!.move(slot.plate + j, this.m.copy(this.base).multiply(pm)));
     this.dirty.add(l);
   }
 
   private flush(): void {
     for (const l of this.dirty) {
-      for (const im of l.meshes) {
-        im.instanceMatrix.needsUpdate = true;
-        im.computeBoundingSphere(); // a pushed car may leave the old bounds (frustum culling)
+      for (const b of l.blocks) {
+        b.mesh.instanceMatrix.needsUpdate = true;
+        b.mesh.computeBoundingSphere(); // a pushed car may leave the old bounds (frustum culling)
       }
     }
     this.dirty.clear();
