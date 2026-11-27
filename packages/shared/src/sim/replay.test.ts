@@ -2,7 +2,7 @@ import { describe, expect, test } from 'vitest';
 import { decodeSnapshot, encodeSnapshot, NEUTRAL_INPUT, type PlayerInput, type Snapshot } from '../net/codec';
 import { Interest } from '../net/interest';
 import type { WorldAssets } from './assets';
-import { fixtureAssets, haveRealAssets, realAssets, WHOLE_CITY_TIMEOUT } from './fixture.test-util';
+import { FIXTURE_WORLDS, fixtureAssets, fixtureWorld, haveRealAssets, haveRealWorld, idsOf, realAssets, realWorld, WHOLE_CITY_TIMEOUT } from './fixture.test-util';
 import { ownStateOf, predictionMatches } from './replay';
 import { headingOf, type CarPose } from './rules';
 import { buildSnapshot } from './snapshot';
@@ -25,32 +25,32 @@ function openRoadAssets(): WorldAssets {
 }
 
 /** A car near the spawn with no other car within 12 m (room to drive off). */
-function lonelyCar(a: WorldAssets): number {
-  const p = a.manifest.parked, sp = a.manifest.spawn;
+function lonelyCar(sim: WorldSim): number {
+  const ids = sim.cars.ids(), sp = sim.spawn, home = (i: number) => sim.cars.homePose(i)!;
   let best = -1, bestD = Infinity;
-  p.forEach((c, i) => {
-    const lonely = p.every((o, j) => j === i || Math.hypot(o.x - c.x, o.z - c.z) > 12);
-    const d = Math.hypot(c.x - sp.x, c.z - sp.z);
-    if (lonely && d < bestD) [best, bestD] = [i, d];
-  });
+  for (const i of ids) {
+    const c = home(i), d = Math.hypot(c.x - sp.x, c.z - sp.z);
+    if (d < bestD && ids.every((j) => j === i || Math.hypot(home(j).x - c.x, home(j).z - c.z) > 12)) [best, bestD] = [i, d];
+  }
   return best;
 }
 
 /** Feet or chassis centre of the player. */
 const where = (sim: WorldSim, id: number) => sim.player(id).pos;
 
-describe('WorldSim.replay', () => {
+for (const form of FIXTURE_WORLDS) describe(`WorldSim.replay (${form.name})`, () => {
   test('replay leaves other dynamic bodies untouched', async () => {
-    const sim = await WorldSim.create(fixtureAssets());
-    sim.addPlayer(1, leftOf(sim.cars.pose(0)!, 2.5));
+    const sim = await form.sim();
+    const id = idsOf(sim);
+    sim.addPlayer(1, leftOf(sim.cars.pose(id.car(0))!, 2.5));
     for (let t = 0; t < 10; t++) sim.step(new Map());
     sim.step(new Map([[1, { ...N, use: true }]]));
     for (let t = 0; t < 90; t++) sim.step(new Map([[1, N]]));
     // car 1 (5, 20, right ahead of car 0) gets a shove and rolls towards the own car
-    const pushed = sim.cars.vehicle(1)!.chassis;
+    const pushed = sim.cars.vehicle(id.car(1))!.chassis;
     pushed.setLinvel({ x: 1.5, y: 0, z: -3 }, true);
     for (let t = 0; t < 20; t++) sim.step(new Map([[1, { ...N, forward: 1 }]]));
-    expect(sim.cars.awake()).toContain(1);
+    expect(sim.cars.awake()).toContain(id.car(1));
 
     const before = { t: pushed.translation(), r: pushed.rotation(), lv: pushed.linvel(), av: pushed.angvel() };
     const from = { ...ownStateOf(snapOwn(sim, 1)), use: false };
@@ -62,8 +62,8 @@ describe('WorldSim.replay', () => {
     expect(pushed.isSleeping()).toBe(false);
   }, 30_000);
 
-  test.skipIf(!haveRealAssets)('replay leaves sleeping bodies asleep, also through the next step (real assets)', async () => {
-    const sim = await WorldSim.create(await realAssets());
+  test.skipIf(form.tiled ? !haveRealWorld : !haveRealAssets)(`replay leaves sleeping bodies asleep, also through the next step (real ${form.tiled ? 'tiles' : 'assets'})`, async () => {
+    const sim = form.tiled ? await WorldSim.create(realWorld(), { active: 'all' }) : await WorldSim.create(await realAssets());
     sim.addPlayer(1);
     for (let t = 0; t < 240; t++) sim.step(new Map());
     const asleep = () => {
@@ -79,10 +79,11 @@ describe('WorldSim.replay', () => {
       sim.step(new Map([[1, N]]));
     }
     expect(asleep()).toEqual(before);
+    sim.pw.world.free();
   }, WHOLE_CITY_TIMEOUT);
 
   test('replay from a saved state retraces the stepped path', async () => {
-    const sim = await WorldSim.create(fixtureAssets());
+    const sim = await form.sim();
     sim.addPlayer(1, { x: -30, z: -30 });
     for (let t = 0; t < 10; t++) sim.step(new Map());
     const from = ownStateOf(snapOwn(sim, 1));
@@ -94,12 +95,15 @@ describe('WorldSim.replay', () => {
   }, 30_000);
 });
 
-describe('predictionMatches', () => {
-  /** A server and a client sim with the same inputs (0 latency); the client's prediction equals the server state. */
+for (const form of FIXTURE_WORLDS) describe(`predictionMatches (${form.name})`, () => {
+  /**
+   * A server and a client sim with the same inputs (0 latency); the client's prediction equals the server state. Tiles:
+   * the server holds every chunk, the client the ones around its player.
+   */
   async function twins(inputs: (t: number) => PlayerInput, ticks: number) {
-    const a = fixtureAssets();
-    const server = await WorldSim.create(a), client = await WorldSim.create(a);
-    const at = leftOf(server.cars.pose(0)!, 2.5);
+    const server = await form.sim();
+    const at = leftOf(server.cars.pose(idsOf(server).car(0))!, 2.5);
+    const client = await form.sim(undefined, { active: 'players', streamCity: [at] });
     server.addPlayer(1, at);
     client.addPlayer(1, at);
     for (let t = 0; t < ticks; t++) {
@@ -132,7 +136,7 @@ describe('predictionMatches', () => {
     const s = Math.sin(0.005), c = Math.cos(0.005);
     const yawed = { qx: car.qx * c - car.qz * s, qy: car.qw * s + car.qy * c, qz: car.qx * s + car.qz * c, qw: car.qw * c - car.qy * s };
     expect(predictionMatches(pred, { ...truth, car: { ...car, ...yawed } })).toBe(false);
-    expect(predictionMatches(pred, { ...truth, carId: 1 })).toBe(false);
+    expect(predictionMatches(pred, { ...truth, carId: truth.carId! + 1 })).toBe(false);
     expect(predictionMatches(pred, { ...truth, engine: 'off' })).toBe(false);
   }, 30_000);
 });
@@ -142,9 +146,32 @@ function snapOwn(sim: WorldSim, id: number): Snapshot['own'] {
   return decodeSnapshot(encodeSnapshot(buildSnapshot(sim, id, new Interest(), 0, [], (i) => i)))!.own;
 }
 
-const worlds: [string, () => Promise<WorldAssets>, boolean][] = [
-  ['fixture', async () => openRoadAssets(), false],
-  [haveRealAssets ? 'real assets' : 'real assets [SKIPPED: apps/client/public/world not found — run the pipeline]', realAssets, !haveRealAssets],
+/**
+ * A world the prediction runs in: the server's sim (everything), the client's (only the city around `at`; tiles: the
+ * chunks around its player, kept up as it moves with ensureAround), and which car to drive (the fixture's car 0, else
+ * one standing alone near the spawn) and bike to ride (the fixture's dutch bike, the real world's spawn Long John).
+ */
+type PredictionWorld = {
+  name: string; skip: boolean; server(): Promise<WorldSim>; client(at: { x: number; z: number }): Promise<WorldSim>; car(server: WorldSim): number; bike(server: WorldSim): number;
+};
+
+const openRoadTiles = () => fixtureWorld(openRoadAssets());
+const worlds: PredictionWorld[] = [
+  { name: 'fixture', skip: false, server: () => WorldSim.create(openRoadAssets()), client: (at) => WorldSim.create(openRoadAssets(), { streamCity: [at] }), car: () => 0, bike: () => 0 },
+  {
+    name: 'fixture tiles', skip: false,
+    server: () => WorldSim.create(openRoadTiles(), { active: 'all' }), client: (at) => WorldSim.create(openRoadTiles(), { active: 'players', streamCity: [at] }),
+    car: () => openRoadTiles().ids.car(0), bike: () => openRoadTiles().ids.bike(0),
+  },
+  {
+    name: haveRealAssets ? 'real assets' : 'real assets [SKIPPED: apps/client/public/world not found — run the pipeline]', skip: !haveRealAssets,
+    server: async () => WorldSim.create(await realAssets()), client: async (at) => WorldSim.create(await realAssets(), { streamCity: [at] }), car: lonelyCar, bike: () => 0,
+  },
+  {
+    name: haveRealWorld ? 'real tiles' : 'real tiles [SKIPPED: data/reference/world-s2/manifest3.json not found — set NN_TILE_WORLD]', skip: !haveRealWorld,
+    server: () => WorldSim.create(realWorld(), { active: 'all' }), client: (at) => WorldSim.create(realWorld(), { active: 'players', streamCity: [at] }),
+    car: lonelyCar, bike: () => realWorld().manifest.spawnBike!,
+  },
 ];
 
 /**
@@ -154,21 +181,20 @@ const worlds: [string, () => Promise<WorldAssets>, boolean][] = [
  */
 const MAX_PREDICTION_ERROR = 0.02;
 
-for (const [name, assets, skip] of worlds) {
+for (const { name, skip, server: serverSim, client: clientSim, car: driveCar, bike: rideBike } of worlds) {
   describe.skipIf(skip)(`prediction (${name})`, () => {
     /**
      * Spec 13.3: a server sim (own player 1 plus a bystander, player 2) and a client prediction sim (player 1, the
      * bystander as a proxy) run the same inputs; after every 3rd tick the snapshot goes through the codec and the
      * client reconciles at once (0 ms latency). Returns the largest position error seen before a reconciliation. The
-     * client streams its city (as in the browser), the server has all of it.
+     * client streams its city (as in the browser), the server has all of it. car, bike: chosen on the server's sim.
      */
-    async function run(ticks: number, input: (t: number, s: WorldSim) => PlayerInput, car: number | null, bike: number | null = null): Promise<number> {
-      const a = await assets();
-      const server = await WorldSim.create(a);
-      const at = car !== null ? leftOf(server.cars.pose(car)!, 2.5)
-        : bike !== null ? leftOfBike(server.bikes.pose(bike)!, 1) : a.manifest.spawn;
-      // the client as in the browser: only the city around its player has colliders
-      const client = await WorldSim.create(a, { streamCity: [at] });
+    async function run(ticks: number, input: (t: number, s: WorldSim) => PlayerInput, car: ((s: WorldSim) => number) | null, bike: ((s: WorldSim) => number) | null = null): Promise<number> {
+      const server = await serverSim();
+      const at = car !== null ? leftOf(server.cars.pose(car(server))!, 2.5)
+        : bike !== null ? leftOfBike(server.bikes.pose(bike(server))!, 1) : server.spawn;
+      // the client as in the browser: only the city (tiles: the chunks) around its player has colliders
+      const client = await clientSim(at);
       server.addPlayer(1, at);
       client.addPlayer(1, at);
       server.addPlayer(2, { x: at.x + 1.5, z: at.z - 1.5 });
@@ -176,6 +202,8 @@ for (const [name, assets, skip] of worlds) {
       let events: SimEvent[] = [];
       let err = 0;
       for (let t = 0; t < ticks; t++) {
+        // (tiles: the client keeps the chunks around its player loaded, as the browser does)
+        if (t % 30 === 0) await client.ensureAround();
         const i = input(t, client);
         events.push(...server.step(new Map([[1, i], [2, NEUTRAL_INPUT(0)]])));
         client.step(new Map([[1, i]]));
@@ -200,19 +228,16 @@ for (const [name, assets, skip] of worlds) {
     }, WHOLE_CITY_TIMEOUT);
 
     test('prediction matches server at 0 ms latency: driving', async () => {
-      const a = await assets();
-      const car = name === 'fixture' ? 0 : lonelyCar(a);
       const err = await run(60 + 600, (t, s) => {
         if (t === 5) return { ...N, use: true };
         // straight on, after the engine runs (1.4 s); yaw follows the car like the follow camera
         const p = s.player(1);
         return { ...N, forward: t > 100 ? 1 : 0, yaw: p.car ? headingOf(p.car) : 0 };
-      }, car);
+      }, driveCar);
       expect(err).toBeLessThan(MAX_PREDICTION_ERROR);
     }, WHOLE_CITY_TIMEOUT);
 
     test('prediction matches server at 0 ms latency: riding', async () => {
-      const a = await assets();
       let rode = false;
       const err = await run(600, (t, s) => {
         if (t === 5) return { ...N, use: true };
@@ -220,9 +245,8 @@ for (const [name, assets, skip] of worlds) {
         rode ||= p.mode === 'ride';
         // pedal on with a slow weave, a hop and a ring of the bell on the way
         return { ...N, forward: 1, right: 0.4 * Math.sin(t / 50), jump: t === 200, bell: t === 300, yaw: p.bike ? p.bike.heading : 0 };
-      }, null, 0); // fixture: the dutch bike; real world: the spawn Long John
+      }, null, rideBike); // fixture: the dutch bike; real world: the spawn Long John
       expect(rode).toBe(true);
-      expect(a.manifest.bikes.length).toBeGreaterThan(0);
       expect(err).toBeLessThan(MAX_PREDICTION_ERROR);
     }, WHOLE_CITY_TIMEOUT);
   });

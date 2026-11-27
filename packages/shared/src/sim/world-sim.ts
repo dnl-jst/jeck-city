@@ -1,3 +1,4 @@
+import { chunkKey, type WorldManifestV3 } from '../assets/manifest';
 import { heightAt } from '../assets/terrain';
 import type { BikeState, RiddenBike } from '../physics/bike';
 import { CAR_SEATS } from '../physics/carseats';
@@ -11,6 +12,8 @@ import { surfaceY } from '../physics/surface';
 import { TUNING } from '../physics/tuning';
 import type { VehicleState } from '../physics/vehicle';
 import { createPhysicsWorld, timeSlicer, type PhysicsWorld } from '../physics/world';
+import type { TileSource } from '../world/source';
+import { TiledWorld } from '../world/tiled-world';
 import { NEUTRAL_INPUT, type PlayerInput } from '../net/codec';
 import { ENTER_MAX_DIST, TICK_HZ, type StationId } from '../net/constants';
 import type { WorldAssets } from './assets';
@@ -22,11 +25,17 @@ import { pickVehicle } from './pick';
 import { Proxies } from './proxies';
 import { restoreDynamicBodies, saveDynamicBodies, type OwnState } from './replay';
 import { ResetTimers } from './resets';
-import { canGetOut, exitFree, exitSpot, headingOf, nearestEnterableCar, type CarPose } from './rules';
+import { canGetOut, exitFree, exitSpot, headingOf, nearestEnterableCar, type CarPose, type HeightFn } from './rules';
 import { findSpawn } from './spawn';
 
 type Vec3 = { x: number; y: number; z: number };
 type XZ = { x: number; z: number };
+
+/** A world as sim tiles: the version 3 manifest and where its tiles come from. */
+export type TiledWorldSource = { manifest: WorldManifestV3; source: TileSource };
+
+/** No city mesh and no boundary (a tiled world brings both per chunk). */
+const NO_COLLISION = { vertices: new Float32Array(0), indices: new Uint32Array(0), boundary: new Float32Array(0) };
 
 export type SimEvent =
   | { t: 'enter'; id: PlayerId; car: number; seat: number }
@@ -140,10 +149,18 @@ export class WorldSim {
 
   private constructor(
     readonly pw: PhysicsWorld, readonly cars: CarPool, readonly props: StreetProps, readonly bikes: ParkedBikes, readonly racks: BikeRacks,
-    private readonly a: WorldAssets, private readonly foci: 'players' | readonly XZ[],
+    /** The manifest's spawn (where addPlayer puts players without a spot). */
+    readonly spawn: WorldManifestV3['spawn'],
+    /** The terrain height (the whole grid; or the loaded tiles, throwing outside them). */
+    private readonly ground: HeightFn,
+    transit: WorldManifestV3['transit'],
+    private readonly foci: 'players' | readonly XZ[],
+    /** The tiled world, null for the whole world; and whether it holds every chunk. */
+    readonly tiled: TiledWorld | null = null,
+    private readonly active: 'all' | 'players' = 'all',
   ) {
     this.proxies = new Proxies(pw, cars, bikes);
-    this.trains = a.manifest.transit ? new Trains(pw, a.manifest.transit) : null;
+    this.trains = transit ? new Trains(pw, transit) : null;
   }
 
   /** The tick the trains are at now (after the last step). */
@@ -171,14 +188,24 @@ export class WorldSim {
   }
 
   /**
-   * Builds the world from the assets. foci: where cars and parked bikes get physics bodies ('players' = around every
-   * player, default). sliceMs: build the city colliders in slices of this many ms (see createPhysicsWorld).
-   * streamCity: build the city's colliders only around the players (the client's prediction), starting with the
-   * manifest spawn and these points; without it the whole city is built (the server).
+   * Builds the world from the assets (the whole world: one terrain grid, all collision, every object). foci: where cars
+   * and parked bikes get physics bodies ('players' = around every player, default). sliceMs: build the city colliders
+   * in slices of this many ms (see createPhysicsWorld). streamCity: build the city's colliders only around the players
+   * (the client's prediction), starting with the manifest spawn and these points; without it the whole city is built
+   * (the server).
+   *
+   * From sim tiles (the version 3 manifest and a tile source): active 'all' loads every chunk now and never drops one
+   * (the server today); 'players' loads chunks around the players as ensureAround is awaited (the client), at
+   * creation those needed around the manifest spawn and the streamCity points. Nothing computes a height at load: the
+   * tiles carry the final poses.
    */
+  static async create(a: WorldAssets, opts?: { foci?: 'players' | XZ[]; sliceMs?: number; streamCity?: readonly XZ[] }): Promise<WorldSim>;
+  static async create(a: TiledWorldSource, opts: { active: 'all' | 'players'; foci?: 'players' | XZ[]; sliceMs?: number; streamCity?: readonly XZ[] }): Promise<WorldSim>;
   static async create(
-    a: WorldAssets, opts: { foci?: 'players' | { x: number; z: number }[]; sliceMs?: number; streamCity?: readonly XZ[] } = {},
+    a: WorldAssets | TiledWorldSource,
+    opts: { active?: 'all' | 'players'; foci?: 'players' | XZ[]; sliceMs?: number; streamCity?: readonly XZ[] } = {},
   ): Promise<WorldSim> {
+    if ('source' in a) return WorldSim.fromTiles(a, opts.active ?? 'all', opts);
     const stream = opts.streamCity ? [a.manifest.spawn, ...opts.streamCity] : undefined;
     const pw = await createPhysicsWorld(a.collision, a.terrain, { sliceMs: opts.sliceMs, stream, openings: a.manifest.transit?.openings });
     const slice = timeSlicer(opts.sliceMs);
@@ -188,7 +215,8 @@ export class WorldSim {
     const racks = new BikeRacks(pw, a.manifest.bikeRacks, a.terrain);
     const bikes = new ParkedBikes(pw, a.manifest.bikes, a.terrain);
     await slice();
-    const sim = new WorldSim(pw, cars, props, bikes, racks, a, opts.foci ?? 'players');
+    const terrain = a.terrain;
+    const sim = new WorldSim(pw, cars, props, bikes, racks, a.manifest.spawn, (x, z) => heightAt(terrain, x, z), a.manifest.transit, opts.foci ?? 'players');
     cars.updateProximity(sim.focusPoints());
     bikes.updateProximity(sim.focusPoints());
     // colliders created after the last world step are invisible to scene queries (spawn and exit tests) until the
@@ -197,24 +225,86 @@ export class WorldSim {
     return sim;
   }
 
-  /** Adds player `id` at `at` (on the surface there) or, without it, at a free spot near the manifest spawn. */
+  /** See create: the world from sim tiles. */
+  private static async fromTiles(
+    a: TiledWorldSource, active: 'all' | 'players', opts: { foci?: 'players' | XZ[]; sliceMs?: number; streamCity?: readonly XZ[] },
+  ): Promise<WorldSim> {
+    const pw = await createPhysicsWorld(NO_COLLISION, undefined, { sliceMs: opts.sliceMs });
+    const tw = TiledWorld.create(pw, a.manifest, a.source);
+    const { dir, fields } = tw;
+    const props = new StreetProps(pw, [], [], undefined, dir.total('lamp'));
+    const cars = new CarPool(pw, [], undefined, dir.total('car'));
+    const racks = new BikeRacks(pw);
+    const bikes = new ParkedBikes(pw, [], undefined, dir.total('bike'));
+    // bodies only where the terrain of a loaded chunk reaches
+    cars.hasGround = bikes.hasGround = (x, z) => fields.covers(x, z);
+    bikes.groundAt = (x, z) => (fields.covers(x, z) ? fields.heightAt(x, z) : null);
+    tw.onChunk = (key, added, tile) => {
+      const car = dir.firstId('car', key), bike = dir.firstId('bike', key), lamp = dir.firstId('lamp', key);
+      if (added) {
+        const o = tile!.objects;
+        props.addChunk(key, lamp, o.lamps, o.trees);
+        racks.addChunk(key, o.racks);
+        cars.addChunk(car, o.parked);
+        bikes.addChunk(bike, o.bikes);
+        return;
+      }
+      const e = dir.entry(key)!, gone = (x: number, z: number) => chunkKey(x, z) === key;
+      cars.removeChunk(car, e.cars);
+      cars.leaveGround(gone);
+      bikes.removeChunk(bike, e.bikes);
+      bikes.leaveGround(gone);
+      props.removeChunk(key);
+      racks.removeChunk(key);
+    };
+    const sim = new WorldSim(pw, cars, props, bikes, racks, a.manifest.spawn, (x, z) => fields.heightAt(x, z), a.manifest.transit, opts.foci ?? 'players', tw, active);
+    if (active === 'all') await tw.loadAll(timeSlicer(opts.sliceMs));
+    else await tw.ensure([a.manifest.spawn, ...(opts.streamCity ?? [])], 0);
+    cars.updateProximity(sim.focusPoints());
+    bikes.updateProximity(sim.focusPoints());
+    // (as in create: scene queries see the new colliders after a step)
+    pw.world.step();
+    return sim;
+  }
+
+  /**
+   * A tiled world with active 'players': loads every chunk within the need distance of the players, the fixed foci
+   * and `points` (a player about to be added, a teleport target), and drops those far from all of them. Resolves once
+   * they are loaded; rejects, naming the chunk, if a tile fails to load. No-op for the whole world and for 'all'.
+   * The new colliders take part in the next step at once, but scene queries (surface rays, the spawn test) see them only
+   * after it, as with CityTiles: no world step happens here (even one of zero length changes what follows), so an
+   * addPlayer right after stands the player on the terrain of the new chunks, not on a kerb or deck there.
+   */
+  async ensureAround(points: readonly XZ[] = []): Promise<void> {
+    if (!this.tiled || this.active === 'all') return;
+    const foci = this.foci === 'players' ? [] : this.foci;
+    await this.tiled.ensure([...this.playerPoints(), ...foci, ...points], 0);
+  }
+
+  /**
+   * Adds player `id` at `at` (on the surface there) or, without it, at a free spot near the manifest spawn. In a tiled
+   * world the chunks around that point must be loaded (await ensureAround first); throws if they are not.
+   */
   addPlayer(id: PlayerId, at?: XZ): void {
     if (this.list.has(id)) throw new Error(`player ${id} exists`);
-    const { manifest, terrain } = this.a;
+    const spawn = this.spawn, where = at ?? spawn;
+    if (this.tiled && !this.tiled.ready([where])) {
+      throw new Error(`addPlayer ${id}: the ground around (${where.x.toFixed(1)}, ${where.z.toFixed(1)}) is not loaded (await ensureAround first)`);
+    }
     // cars and bikes near the new player must exist before the spawn test and the first step
-    this.cars.updateProximity([...this.focusPoints(), at ?? manifest.spawn]);
-    this.bikes.updateProximity([...this.focusPoints(), at ?? manifest.spawn]);
-    this.pw.city?.update([...this.playerPoints(), at ?? manifest.spawn], 0);
+    this.cars.updateProximity([...this.focusPoints(), where]);
+    this.bikes.updateProximity([...this.focusPoints(), where]);
+    this.pw.city?.update([...this.playerPoints(), where], 0);
     let p: Vec3;
     if (at) {
-      const ground = heightAt(terrain, at.x, at.z);
+      const ground = this.ground(at.x, at.z);
       p = { x: at.x, y: surfaceY(this.pw, at.x, at.z, ground + 3) ?? ground, z: at.z };
     } else {
-      p = findSpawn(this.pw, manifest, terrain, (x, z) => this.spawnTaken(x, z));
+      p = findSpawn(this.pw, { spawn }, this.ground, (x, z) => this.spawnTaken(x, z));
     }
     const char = new Character(this.pw, { x: p.x, y: p.y + DROP, z: p.z });
     this.list.set(id, {
-      char, car: null, pass: null, yaw: manifest.spawn.heading, use: false, jump: false, bike: null, ridden: null, facing: manifest.spawn.heading, fallTicks: 0,
+      char, car: null, pass: null, yaw: spawn.heading, use: false, jump: false, bike: null, ridden: null, facing: spawn.heading, fallTicks: 0,
       pedalling: false, bellTick: -Infinity,
     });
   }
@@ -733,7 +823,7 @@ export class WorldSim {
     // out on the own seat's side, behind its door
     const pose = v?.pose() ?? this.cars.pose(i)!, type = this.cars.typeOf(i)!, at = CAR_SEATS[type].seats[seat]!;
     const spot = exitSpot({ x: pose.x, z: pose.z, heading: headingOf(pose) },
-      (x, z) => !v || exitFree(this.pw, this.a.terrain, v.chassis, pose, x, z), CAR_SPECS[type].length,
+      (x, z) => !v || exitFree(this.pw, this.ground, v.chassis, pose, x, z), CAR_SPECS[type].length,
       approachPoint(CAR_SEATS[type], seat).u, Math.sign(at.x)); // (where they end up after shutting the door behind them)
     if (!spot) {
       ev.push({ t: 'exitDenied', id, reason: 'blocked' });
@@ -747,7 +837,7 @@ export class WorldSim {
       pl.car = null;
     }
     pl.char.setEnabled(true);
-    const y = surfaceY(this.pw, spot.x, spot.z, pose.y + 1) ?? heightAt(this.a.terrain, spot.x, spot.z);
+    const y = surfaceY(this.pw, spot.x, spot.z, pose.y + 1) ?? this.ground(spot.x, spot.z);
     pl.char.teleport({ x: spot.x, y: y + DROP, z: spot.z });
     pl.facing = headingOf(pose);
     ev.push({ t: 'exit', id, car: i, seat });
@@ -801,7 +891,7 @@ export class WorldSim {
     pl.ridden = null;
     pl.pedalling = false;
     pl.char.setEnabled(true);
-    const y = surfaceY(this.pw, spot.x, spot.z, s.y + 1) ?? heightAt(this.a.terrain, spot.x, spot.z);
+    const y = surfaceY(this.pw, spot.x, spot.z, s.y + 1) ?? this.ground(spot.x, spot.z);
     pl.char.teleport({ x: spot.x, y: y + DROP, z: spot.z });
     pl.facing = s.heading;
     ev.push({ t: 'dismount', id, bike, heading: s.heading, crash });

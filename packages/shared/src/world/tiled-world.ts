@@ -13,7 +13,8 @@ import type { TileSource } from './source';
 type XZ = { x: number; z: number };
 /** The part of a boundary edge inside one chunk; y0/y1 interpolated between the manifest's ring heights. */
 type Segment = { x0: number; y0: number; z0: number; x1: number; y1: number; z1: number };
-type Loaded = { tile: SimTile; colliders: RAPIER.Collider[] };
+/** A loaded chunk: its colliders (pieces and walls; the tile itself is not kept, the pools copy its objects). */
+type Loaded = { ix: number; iz: number; colliders: RAPIER.Collider[] };
 
 /** Tiles fetched at once by loadAll. */
 const LOAD_ALL_PARALLEL = 8;
@@ -62,10 +63,18 @@ export class TiledWorld {
     return new TiledWorld(pw, manifest, source, distances);
   }
 
-  /** Adds chunk (tile.ix, tile.iz): field, pieces, walls, then onChunk. Throws if it is loaded. */
+  /**
+   * Adds chunk (tile.ix, tile.iz): field, pieces, walls, then onChunk. Throws, before adding anything, if it is loaded,
+   * not in the directory, or its tile holds other numbers of cars, bikes or lamps than the directory says (the ids).
+   */
   addChunk(tile: SimTile): void {
     const key = `${tile.ix}_${tile.iz}`;
     if (this.chunks.has(key)) throw new Error(`tiled world: chunk ${key} is already loaded`);
+    const e = this.dir.entry(key), o = tile.objects;
+    if (!e) throw new Error(`tiled world: chunk ${key} is not in the directory`);
+    if (o.parked.length !== e.cars || o.bikes.length !== e.bikes || o.lamps.length !== e.lamps) {
+      throw new Error(`tiled world: chunk ${key}'s tile has ${o.parked.length}/${o.bikes.length}/${o.lamps.length} cars/bikes/lamps, the directory ${e.cars}/${e.bikes}/${e.lamps}`);
+    }
     const { rapier: R, world } = this.pw;
     this.fields.add(tile.ix, tile.iz, tile.terrain);
     const colliders: RAPIER.Collider[] = [];
@@ -81,7 +90,7 @@ export class TiledWorld {
       const { bottom, height } = wallSpan(s, tile.terrain);
       colliders.push(world.createCollider(boundaryWall(s.x0, s.z0, s.x1, s.z1, bottom, height), this.body));
     }
-    this.chunks.set(key, { tile, colliders });
+    this.chunks.set(key, { ix: tile.ix, iz: tile.iz, colliders });
     this.fetched.delete(key);
     this.onChunk(key, true, tile);
   }
@@ -92,7 +101,7 @@ export class TiledWorld {
     if (!c) return;
     this.onChunk(key, false);
     for (const col of c.colliders) this.pw.world.removeCollider(col, false);
-    this.fields.remove(c.tile.ix, c.tile.iz);
+    this.fields.remove(c.ix, c.iz);
     this.chunks.delete(key);
   }
 
@@ -108,11 +117,6 @@ export class TiledWorld {
   /** Keys of the loaded chunks. */
   keys(): string[] {
     return [...this.chunks.keys()];
-  }
-
-  /** The loaded tile of chunk `key`. */
-  tile(key: string): SimTile | undefined {
-    return this.chunks.get(key)?.tile;
   }
 
   /** Whether every chunk within the need distance of `points` is loaded. */

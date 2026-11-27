@@ -1,7 +1,6 @@
 import { afterEach, describe, expect, test } from 'vitest';
 import { NEUTRAL_INPUT, type PlayerInput } from '../net/codec';
-import type { WorldAssets } from './assets';
-import { fixtureAssets, haveRealAssets, realAssets, WHOLE_CITY_TIMEOUT } from './fixture.test-util';
+import { FIXTURE_WORLDS, haveRealAssets, haveRealWorld, realAssets, realWorld, WHOLE_CITY_TIMEOUT } from './fixture.test-util';
 import { CAR_SEATS } from '../physics/carseats';
 import { fromCarPoint, standPoint, toCarPoint } from './boarding';
 import { headingOf, type CarPose } from './rules';
@@ -21,14 +20,16 @@ function leftOf(c: CarPose, d: number, along = 0): { x: number; z: number } {
 }
 
 /** A car near the spawn with no other car within 12 m (room to drive off and nobody else's car in reach). */
-function pickCar(a: WorldAssets): number {
-  const p = a.manifest.parked, sp = a.manifest.spawn;
+function pickCar(sim: WorldSim): number {
+  const ids = sim.cars.ids(), sp = sim.spawn;
+  const home = (i: number) => sim.cars.homePose(i)!;
   let best = -1, bestD = Infinity;
-  p.forEach((c, i) => {
-    const lonely = p.every((o, j) => j === i || Math.hypot(o.x - c.x, o.z - c.z) > 12);
+  for (const i of ids) {
+    const c = home(i);
     const d = Math.hypot(c.x - sp.x, c.z - sp.z);
-    if (lonely && d < bestD) [best, bestD] = [i, d];
-  });
+    if (d >= bestD) continue;
+    if (ids.every((j) => j === i || Math.hypot(home(j).x - c.x, home(j).z - c.z) > 12)) [best, bestD] = [i, d];
+  }
   if (best < 0) throw new Error('no free-standing car');
   return best;
 }
@@ -41,20 +42,21 @@ function run(sim: WorldSim, ticks: number, inputs: () => Map<number, PlayerInput
 
 const dist = (a: { x: number; z: number }, b: { x: number; z: number }) => Math.hypot(a.x - b.x, a.z - b.z);
 
-const worlds: [string, () => Promise<WorldAssets>, boolean][] = [
-  ['fixture', async () => fixtureAssets(), false],
-  [haveRealAssets ? 'real assets' : 'real assets [SKIPPED: apps/client/public/world not found — run the pipeline]', realAssets, !haveRealAssets],
+const worlds: [string, () => Promise<WorldSim>, boolean][] = [
+  ...FIXTURE_WORLDS.map((w): [string, () => Promise<WorldSim>, boolean] => [w.name, () => w.sim(), false]),
+  [haveRealAssets ? 'real assets' : 'real assets [SKIPPED: apps/client/public/world not found — run the pipeline]', async () => WorldSim.create(await realAssets()), !haveRealAssets],
+  [haveRealWorld ? 'real tiles' : 'real tiles [SKIPPED: data/reference/world-s2/manifest3.json not found — set NN_TILE_WORLD]', () => WorldSim.create(realWorld(), { active: 'all' }), !haveRealWorld],
 ];
 
-for (const [name, assets, skip] of worlds) {
+for (const [name, world, skip] of worlds) {
   describe.skipIf(skip)(`WorldSim (${name})`, () => {
     /**
      * Every sim a test creates, freed after it: the real city's physics world is large, and a whole file of them
      * left alive runs the Rapier (wasm) heap out of memory.
      */
     const live: WorldSim[] = [];
-    const create = async (a: WorldAssets): Promise<WorldSim> => {
-      const sim = await WorldSim.create(a);
+    const create = async (): Promise<WorldSim> => {
+      const sim = await world();
       live.push(sim);
       return sim;
     };
@@ -63,16 +65,15 @@ for (const [name, assets, skip] of worlds) {
     });
     /** A sim with player 1 standing 2.5 m left of the picked car. */
     async function nextToCar(): Promise<{ sim: WorldSim; car: number }> {
-      const a = await assets();
-      const sim = await create(a);
-      const car = pickCar(a);
+      const sim = await create();
+      const car = pickCar(sim);
       sim.addPlayer(1, leftOf(sim.cars.pose(car)!, 2.5));
       run(sim, 10);
       return { sim, car };
     }
 
     test('two players spawn apart', async () => {
-      const sim = await create(await assets());
+      const sim = await create();
       sim.addPlayer(0);
       sim.addPlayer(1);
       expect(dist(sim.player(0).pos, sim.player(1).pos)).toBeGreaterThanOrEqual(1.4);
@@ -115,9 +116,8 @@ for (const [name, assets, skip] of worlds) {
     }, WHOLE_CITY_TIMEOUT);
 
     test('same-tick enter: lower queue order wins', async () => {
-      const a = await assets();
-      const sim = await create(a);
-      const car = pickCar(a);
+      const sim = await create();
+      const car = pickCar(sim);
       sim.addPlayer(1, leftOf(sim.cars.pose(car)!, 2.5));
       sim.addPlayer(2, leftOf(sim.cars.pose(car)!, 2, 1.2));
       run(sim, 10);
@@ -152,9 +152,8 @@ for (const [name, assets, skip] of worlds) {
     };
 
     test('passengers: a seat by the door one stands at, riding along, staying when the driver leaves, out on their side', async () => {
-      const a = await assets();
-      const sim = await create(a);
-      const car = pickCar(a);
+      const sim = await create();
+      const car = pickCar(sim);
       sim.addPlayer(1, doorOf(sim, car, 1));
       sim.addPlayer(2, doorOf(sim, car, 0));
       run(sim, 10);
@@ -164,13 +163,13 @@ for (const [name, assets, skip] of worlds) {
       expect(sim.cars.driverOf(car)).toBeNull();
       run(sim, 200, () => new Map([[1, GAS]]));
       expect(sim.ignition(car).state).toBe('off');
-      expect(dist(sim.cars.pose(car)!, a.manifest.parked[car]!)).toBeLessThan(0.1); // a passenger's throttle does nothing
+      expect(dist(sim.cars.pose(car)!, sim.cars.homePose(car)!)).toBeLessThan(0.1); // a passenger's throttle does nothing
       // the driver gets in and drives: the passenger rides along
       expect(sim.step(new Map([[2, USE]]))).toContainEqual({ t: 'enter', id: 2, car, seat: 0 });
       run(sim, STARTED);
       run(sim, 150, () => new Map([[2, GAS]]));
       const there = sim.cars.vehicle(car)!.pose();
-      expect(dist(there, a.manifest.parked[car]!)).toBeGreaterThan(3);
+      expect(dist(there, sim.cars.homePose(car)!)).toBeGreaterThan(3);
       expect(dist(sim.player(1).pos, there)).toBeLessThan(0.01);
       // no getting out at speed, for the passenger either
       expect(sim.step(new Map([[1, USE], [2, GAS]]))).toContainEqual({ t: 'exitDenied', id: 1, reason: 'speed' });
@@ -190,9 +189,8 @@ for (const [name, assets, skip] of worlds) {
     }, WHOLE_CITY_TIMEOUT);
 
     test('passengers: a full car takes nobody else; a seat is free again when its player leaves the game', async () => {
-      const a = await assets();
-      const sim = await create(a);
-      const car = pickCar(a);
+      const sim = await create();
+      const car = pickCar(sim);
       const n = CAR_SEATS[sim.cars.typeOf(car)!].seats.length;
       for (let s = 0; s < n; s++) sim.addPlayer(s + 1, doorOf(sim, car, s));
       run(sim, 10);
@@ -237,10 +235,10 @@ for (const [name, assets, skip] of worlds) {
     }, WHOLE_CITY_TIMEOUT);
 
     test('deterministic replay', async () => {
-      const a = await assets();
-      const car = pickCar(a);
+      let car = -1;
       const play = async () => {
-        const sim = await create(a);
+        const sim = await create();
+        if (car < 0) car = pickCar(sim);
         const c = sim.cars.pose(car)!;
         sim.addPlayer(1, leftOf(c, 2.5));
         sim.addPlayer(2);
@@ -259,7 +257,7 @@ for (const [name, assets, skip] of worlds) {
         const p = s1.player(id).pos, q = s2.player(id).pos;
         expect(Math.hypot(p.x - q.x, p.y - q.y, p.z - q.z)).toBeLessThan(1e-6);
       }
-      expect(dist(s1.cars.pose(car)!, a.manifest.parked[car]!)).toBeGreaterThan(5); // it really drove
+      expect(dist(s1.cars.pose(car)!, s1.cars.homePose(car)!)).toBeGreaterThan(5); // it really drove
     }, WHOLE_CITY_TIMEOUT);
   });
 }

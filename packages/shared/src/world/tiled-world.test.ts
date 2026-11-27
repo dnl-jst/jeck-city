@@ -85,6 +85,12 @@ describe('TiledWorld', () => {
     expect(rayDown(pw, 50.3, 50.7)).toBeNull();
     expect(() => tw.addChunk({ ...tile })).not.toThrow();
     expect(() => tw.addChunk({ ...tile })).toThrow(/0_0/);
+    // a tile that does not match the directory is refused before anything is built
+    const n = colliders(pw);
+    expect(() => tw.addChunk({ ...tiles.find((x) => x.ix === 1 && x.iz === 0)!, objects: { ...NONE, lamps: [{ x: 210, y: 0, z: 10 }] } })).toThrow(/1_0.*0\/0\/1/);
+    expect(() => tw.addChunk({ ...tile, ix: 9 })).toThrow(/9_0.*directory/);
+    expect(colliders(pw)).toBe(n);
+    expect(tw.loaded('1_0')).toBe(false);
     expect(events).toEqual(['add 0_0', 'del 0_0', 'add 0_0']);
     pw.world.free();
   });
