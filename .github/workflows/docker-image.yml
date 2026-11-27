@@ -162,10 +162,12 @@ jobs:
           else
             docker run -d --name nn -p 127.0.0.1:2567:2567 nippes-nights:ci
           fi
+          # 503 while the world loads (curl -f fails), 200 once the room exists
           for i in $(seq 1 60); do curl -fsS http://127.0.0.1:2567/healthz && break; sleep 2; done
           curl -fsS http://127.0.0.1:2567/healthz | grep -q '"players":0'
           curl -fsS -o /dev/null http://127.0.0.1:2567/
-          curl -fsS -o /dev/null -H 'Accept-Encoding: br' http://127.0.0.1:2567/world/manifest.json
+          # the tile manifest: in both variants (WORLD_FILES=server keeps only index.json, it and the sim tiles)
+          curl -fsS -o /dev/null -H 'Accept-Encoding: br' http://127.0.0.1:2567/world/manifest3.json
           curl -fsS -o /dev/null http://127.0.0.1:2567/world/index.json
           if [ "$WORLD_FILES" = server ]; then
             curl -fsS http://127.0.0.1:2567/config.json | grep -q '"worldUrl":"http'

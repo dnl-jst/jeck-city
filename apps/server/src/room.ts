@@ -49,6 +49,8 @@ type Seat = {
   lagIn: LagLine | null;
   lagOut: LagLine | null;
   chat: ChatThrottle;
+  /** Dev teleports asked for so far: of two whose tiles are still loading, only the later one moves the figure. */
+  teleports: number;
 };
 
 /** Byte size of a raw ws 'message' payload (Buffer, ArrayBuffer or fragments). */
@@ -160,7 +162,8 @@ export abstract class NippesRoom extends Room<{ state: NippesState }> {
   }
 
   async onJoin(client: Client, _options: unknown, auth: Auth): Promise<void> {
-    // the ground around the spawn first (a no-op while every tile is loaded); slot and figure after it, in one go
+    // the ground around the spawn first (a no-op while every tile is loaded); slot and figure after it, in one go.
+    // Join order unchanged holds for active 'all' only: with 'players' a real load can be pending here.
     await this.sim.ensureAround([this.sim.spawn]);
     const used = new Set([...this.seats.values()].map((s) => s.slot));
     let slot = 0;
@@ -173,7 +176,7 @@ export abstract class NippesRoom extends Room<{ state: NippesState }> {
     const seat: Seat = {
       slot, name, ipHash: auth.ipHash, queue: new InputQueue(this.sim.player(slot).yaw), kicked: false, client,
       interest: new Interest(), away: false, lagIn: lag && new LagLine(lag), lagOut: lag && new LagLine(lag),
-      chat: new ChatThrottle(),
+      chat: new ChatThrottle(), teleports: 0,
     };
     this.seats.set(client.sessionId, seat);
     const start = this.sim.player(slot).pos;
@@ -187,16 +190,18 @@ export abstract class NippesRoom extends Room<{ state: NippesState }> {
 
   /**
    * devTeleport: the chunks around (x, z) first, then a fresh figure there. While every tile is loaded the ensure
-   * resolves at once, so the move lands before the next tick, as before; a seat gone meanwhile is not moved.
+   * resolves at once, so the move lands before the next tick, as before (active 'all' only: with 'players' a real load
+   * can be pending). A seat gone or kicked meanwhile is not moved, nor one that asked for a later teleport.
    */
   private async teleport(seat: Seat, x: number, z: number): Promise<void> {
+    const n = ++seat.teleports;
     try {
       await this.sim.ensureAround([{ x, z }]);
     } catch (e) {
       log('warn', 'teleport: tiles not loaded', { slot: seat.slot, error: String(e) });
       return;
     }
-    if (this.seats.get(seat.client.sessionId) !== seat) return;
+    if (this.seats.get(seat.client.sessionId) !== seat || seat.kicked || seat.teleports !== n) return;
     this.sim.removePlayer(seat.slot);
     this.sim.addPlayer(seat.slot, { x, z });
   }

@@ -3,7 +3,7 @@ import { readdir, readFile } from 'node:fs/promises';
 import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import { defineRoom, defineServer, matchMaker, WebSocketTransport } from 'colyseus';
-import { parseWorldIndex, WORLD_INDEX_FILE, worldHash } from '@nn/shared';
+import { parseWorldIndex, WORLD_INDEX_FILE, worldHash, type TileSource } from '@nn/shared';
 import type { Config } from './config';
 import { log, setLogLevel } from './log';
 import { staticHandler } from './static';
@@ -20,11 +20,12 @@ export type RunningServer = { port: number; room: NippesRoom; stop(): Promise<vo
 /**
  * Checks the tile world against index.json, starts Colyseus on cfg.port (0 = any free port) and creates the one
  * 'nippes' room, which loads every tile (in time slices: /healthz answers meanwhile). A start that fails while loading
- * shuts the server down again.
+ * shuts the server down again. Until the room exists /healthz answers 503 with `loading: true`.
+ * `wrapTiles` (tests): wraps the checked tile source (a slow disk).
  * `exitOnShutdown` (main): SIGINT/SIGTERM announce a restart (cfg.restartNoticeS ahead), then shut the server down
  * gracefully and end the process; a second signal shuts down at once (see restartOnSignal).
  */
-export async function startServer(cfg: Config, opts: { exitOnShutdown?: boolean } = {}): Promise<RunningServer> {
+export async function startServer(cfg: Config, opts: { exitOnShutdown?: boolean; wrapTiles?: (s: TileSource) => TileSource } = {}): Promise<RunningServer> {
   setLogLevel(cfg.logLevel);
   const SIGNALS = ['SIGTERM', 'SIGINT'] as const;
   // Until the room exists there is nobody to warn: a signal during the world load ends the process at once instead of
@@ -42,7 +43,8 @@ export async function startServer(cfg: Config, opts: { exitOnShutdown?: boolean 
   const index = parseWorldIndex(JSON.parse(new TextDecoder().decode(indexBytes)));
   // The world hash comes from index.json: a server file changed without a new index would run under a wrong hash, so
   // the manifest and every tile are checked against it (the tiles as they are loaded).
-  const world = await openTileWorld(cfg.worldDir, index);
+  const checked = await openTileWorld(cfg.worldDir, index);
+  const world = opts.wrapTiles ? { ...checked, source: opts.wrapTiles(checked.source) } : checked;
   if (!cfg.worldUrl) {
     // Without WORLD_URL the browsers load the world from this server: an image built with WORLD_FILES=server has only
     // the server's files and would serve a world that cannot load.
@@ -66,10 +68,11 @@ export async function startServer(cfg: Config, opts: { exitOnShutdown?: boolean 
     transport,
     greet: false,
     express: (app) => {
-      app.get('/healthz', (_req: unknown, res: { json(b: unknown): void }) => res.json({
-        ...(room?.health() ?? { players: 0, tickP95Ms: 0, dropped: 0, version: SERVER_VERSION, worldHash: hash }),
-        worldPublished,
-      }));
+      // while the world loads (no room yet) 503: listening, but nobody can join
+      app.get('/healthz', (_req: unknown, res: { status(code: number): { json(b: unknown): void }; json(b: unknown): void }) => {
+        if (room) return res.json({ ...room.health(), worldPublished });
+        res.status(503).json({ players: 0, tickP95Ms: 0, dropped: 0, version: SERVER_VERSION, worldHash: hash, worldPublished, loading: true });
+      });
       app.get('/config.json', (_req: unknown, res: { setHeader(k: string, v: string): void; json(b: unknown): void }) => {
         res.setHeader('Cache-Control', 'no-cache');
         res.json({ worldUrl: cfg.worldUrl });

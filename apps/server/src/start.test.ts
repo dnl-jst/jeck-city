@@ -2,8 +2,9 @@ import { mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'no
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { Client } from '@colyseus/sdk';
 import { afterAll, describe, expect, it } from 'vitest';
-import { encodeSimTile, simTileFile, TILE_MANIFEST_FILE, WORLD_INDEX_FILE, worldHash, type WorldIndex } from '@nn/shared';
+import { encodeSimTile, PROTOCOL_VERSION, simTileFile, TILE_MANIFEST_FILE, WORLD_INDEX_FILE, worldHash, type TileSource, type WorldIndex } from '@nn/shared';
 import { fixtureWorld } from '../../../packages/shared/src/sim/fixture.test-util';
 import { loadConfig } from './config';
 import { startServer } from './server';
@@ -115,5 +116,62 @@ describe('server start on a tile world', () => {
     index.files[TILE_MANIFEST_FILE]!.hash = 'f'.repeat(32);
     writeFileSync(join(dir, WORLD_INDEX_FILE), JSON.stringify(index));
     await expect(startServer(config(dir))).rejects.toThrow(`${TILE_MANIFEST_FILE} passt nicht zu ${WORLD_INDEX_FILE}`);
+  });
+
+  it('/healthz answers 503 with loading: true while the world loads, then 200 without it', async () => {
+    const dir = fixtureDir();
+    const port = await freePort();
+    let open!: () => void;
+    const gate = new Promise<void>((r) => (open = r));
+    // a slow disk: no tile arrives before the gate opens
+    const slow = (s: TileSource): TileSource => ({ load: async (key) => (await gate, s.load(key)) });
+    const starting = startServer(config(dir, port), { wrapTiles: slow });
+    const get = async () => {
+      const r = await fetch(`http://127.0.0.1:${port}/healthz`);
+      return { status: r.status, body: (await r.json()) as Record<string, unknown> };
+    };
+    let first: Awaited<ReturnType<typeof get>> | null = null;
+    for (let i = 0; i < 200 && !first; i++) {
+      first = await get().catch(() => null); // not listening yet
+      if (!first) await new Promise((r) => setTimeout(r, 10));
+    }
+    expect(first!.status).toBe(503);
+    expect(first!.body).toMatchObject({ loading: true, players: 0, worldPublished: null });
+    expect(typeof first!.body.worldHash).toBe('string');
+    open();
+    const srv = await starting;
+    try {
+      const after = await get();
+      expect(after.status).toBe(200);
+      expect(after.body).not.toHaveProperty('loading');
+      expect(after.body).toMatchObject({ players: 0, worldHash: first!.body.worldHash });
+      expect(typeof after.body.ticks).toBe('number');
+    } finally {
+      await srv.stop();
+    }
+  });
+
+  it('of two quick dev teleports the later one wins, even when the earlier one finishes loading last', async () => {
+    const dir = fixtureDir();
+    const srv = await startServer(config(dir));
+    try {
+      const sim = srv.room.sim;
+      const hash = ((await (await fetch(`http://127.0.0.1:${srv.port}/healthz`)).json()) as { worldHash: string }).worldHash;
+      const room = await new Client(`ws://127.0.0.1:${srv.port}`).join('nippes', { name: 'Anna', protocolVersion: PROTOCOL_VERSION, worldHash: hash });
+      room.onMessage('s', () => undefined);
+      room.onMessage('welcome', () => undefined);
+      const slot = srv.room.slotOf(room.sessionId)!;
+      // the first teleport's tiles take 300 ms, the second's none
+      const delays = [300, 0];
+      sim.ensureAround = () => new Promise((r) => setTimeout(r, delays.shift() ?? 0));
+      room.send('devTeleport', { x: 60, z: 60 });
+      room.send('devTeleport', { x: -60, z: -40 });
+      await new Promise((r) => setTimeout(r, 600));
+      const p = sim.player(slot).pos;
+      expect(Math.hypot(p.x + 60, p.z + 40)).toBeLessThan(1);
+      await room.leave();
+    } finally {
+      await srv.stop();
+    }
   });
 });

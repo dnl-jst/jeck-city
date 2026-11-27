@@ -98,6 +98,9 @@ docker run -d --name nippes --restart unless-stopped -p 127.0.0.1:2567:2567 -e M
 curl localhost:2567/healthz
 ```
 
+Solange der Server die Welt lädt (einige Sekunden nach dem Start), antwortet `/healthz` mit HTTP 503 und
+`"loading": true`; danach mit 200.
+
 Umgebungsvariablen:
 
 | Variable | Standard | Bedeutung |
