@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { Client, type Room } from '@colyseus/sdk';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
-  CHAT_TEXTS, decodeSnapshot, encodeInputs, headingOf, KNOCKDOWN_S, NEUTRAL_INPUT, PROTOCOL_VERSION, TILE_MANIFEST_FILE, weatherPreset, WORLD_INDEX_FILE,
+  CHAT_TEXTS, decodeSnapshot, encodeInputs, headingOf, KNOCKDOWN_S, NEUTRAL_INPUT, PROTOCOL_VERSION, MANIFEST_FILE, weatherPreset, WORLD_INDEX_FILE,
   worldHash, type ChatLineMsg, type PlayerInput, type Snapshot,
 } from '@nn/shared';
 import { loadConfig } from './config';
@@ -20,7 +20,7 @@ const base = { port: 0, maxPlayers: 2, logLevel: 'error' as const, joinPerMin: 1
 const REPO = fileURLToPath(new URL('../../../', import.meta.url));
 const worldDir = (process.env.NN_TILE_WORLD ?? 'data/reference/world-s2').replace(/^(?!\/)/, REPO);
 const cfg = loadConfig({}, { ...base, worldDir });
-const haveAssets = [TILE_MANIFEST_FILE, WORLD_INDEX_FILE].every((f) => existsSync(`${cfg.worldDir}/${f}`));
+const haveAssets = [MANIFEST_FILE, WORLD_INDEX_FILE].every((f) => existsSync(`${cfg.worldDir}/${f}`));
 /** worldHash() over a file of the world directory. */
 const hashOf = async (file: string): Promise<string> => {
   const b = readFileSync(`${cfg.worldDir}/${file}`);
@@ -101,7 +101,7 @@ describe.skipIf(!haveAssets)(haveAssets ? 'nippes room' : `nippes room [SKIPPED:
   });
 
   it('a join with the hash of the manifest is rejected as a version conflict', async () => {
-    const e = await rejection(join('Jupp', { worldHash: await hashOf(TILE_MANIFEST_FILE) }));
+    const e = await rejection(join('Jupp', { worldHash: await hashOf(MANIFEST_FILE) }));
     expect(e.code).toBe(409);
     expect(e.message).toBe('version');
   });

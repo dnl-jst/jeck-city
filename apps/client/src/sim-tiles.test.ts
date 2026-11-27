@@ -346,13 +346,13 @@ test('loadTiledSim fetches the version 3 manifest and the tiles around the spawn
   const start = { x: 1300, z: 0 };
   const { sim, dir } = await loadTiledSim(fetchFile, start, decodeHere, 12);
   await sim.tiled!.settled();
-  expect(fetched[0]).toBe('manifest3.json');
+  expect(fetched[0]).toBe('manifest.json');
   const tiles = fetched.slice(1);
   const near = (f: string) => dir.chunks.some((e) => e.sim.file === f && [w.manifest.spawn, start].some((p) => chunkDistance(e, p.x, p.z) <= ACTIVE_DISTANCES.want));
   expect(tiles.every((f) => /^sim_-?\d+_-?\d+\.bin$/.test(f) && near(f))).toBe(true);
   for (const p of [w.manifest.spawn, start]) for (const e of dir.near(p.x, p.z, ACTIVE_DISTANCES.need)) expect(tiles).toContain(e.sim.file);
   expect(tiles).not.toContain('sim_3_0.bin'); // (between the two, 500 m from both)
-  for (const f of ['collision.bin', 'terrain.bin', 'transit-collision.bin', 'manifest.json']) expect(fetched).not.toContain(f);
+  expect(fetched.filter((f) => f === 'manifest.json')).toHaveLength(1);
   expect(sim.tiled!.ready([start])).toBe(true);
 });
 

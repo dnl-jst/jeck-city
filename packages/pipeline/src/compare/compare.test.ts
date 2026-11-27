@@ -2,7 +2,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { encodeSimTile, encodeTerrain, type SimTile, type TerrainGrid } from '@nn/shared';
+import { encodeSimTile, type SimTile, type TerrainGrid } from '@nn/shared';
 import { writeWorldIndex } from '../worldindex.js';
 import { compareWorlds } from './compare.js';
 
@@ -58,14 +58,6 @@ describe('compareWorlds', () => {
     expect(r.diffs.map((d) => [d.name, d.kind])).toEqual([['b.bin', 'different']]);
   });
 
-  it('explains a terrain.bin difference: one height 3 cm off → "1 heights differ, max 3 cm"', async () => {
-    const ta = new Uint8Array(encodeTerrain(grid([1, 2, 3, 4])));
-    const tb = new Uint8Array(encodeTerrain(grid([1, 2, 3.03, 4])));
-    await worlds({ 'terrain.bin': ta }, { 'terrain.bin': tb });
-    const r = await compareWorlds(a, b);
-    expect(r.diffs).toEqual([{ name: 'terrain.bin', kind: 'different', detail: '1 heights differ, max 3 cm' }]);
-  });
-
   it('hashes the files on disk: a file changed after index.json was written is different', async () => {
     await worlds({ 'a.bin': 'a', 'b.bin': 'bb' });
     await writeFile(join(b, 'b.bin'), 'bc'); // index.json of b still lists the old hash
@@ -95,14 +87,14 @@ describe('compareWorlds', () => {
   });
 
   it('explains a manifest.json difference by top-level key', async () => {
-    const m = { chunks: [{ key: '0_0' }], lamps: [{ x: 1, z: 2 }], shops: [] };
-    await worlds({ 'manifest.json': JSON.stringify(m) }, { 'manifest.json': JSON.stringify({ ...m, lamps: [{ x: 1, z: 3 }] }) });
+    const m = { version: 3, chunks: [{ key: '0_0' }], spawn: { x: 1, y: 0, z: 2, heading: 0 }, models: [] };
+    await worlds({ 'manifest.json': JSON.stringify(m) }, { 'manifest.json': JSON.stringify({ ...m, spawn: { x: 1, y: 0, z: 3, heading: 0 } }) });
     const r = await compareWorlds(a, b);
     expect(r.diffs).toHaveLength(1);
     expect(r.diffs[0]!.kind).toBe('different');
-    expect(r.diffs[0]!.detail).toContain('lamps');
+    expect(r.diffs[0]!.detail).toContain('spawn');
     expect(r.diffs[0]!.detail).not.toContain('chunks');
-    expect(r.diffs[0]!.detail).not.toContain('shops');
+    expect(r.diffs[0]!.detail).not.toContain('models');
   });
 
   it('explains a sim tile difference by section: terrain heights, collision counts, object counts', async () => {
@@ -112,10 +104,10 @@ describe('compareWorlds', () => {
       objects: { lamps: [], trees: [], parked: [], racks: [], shops: [], tramStops: [], bikes: Array.from({ length: bikes }, (_, i) => ({ x: 200 + i, y: 1, z: -400, heading: 0, type: 0, color: 1, down: false })) },
     });
     const sa = new Uint8Array(encodeSimTile(tile(4, 2, 0), 1)), sb = new Uint8Array(encodeSimTile(tile(4.05, 3, 0.5), 1));
-    await worlds({ 'sim_1_-2.bin': sa, 'manifest3.json': JSON.stringify({ version: 3, chunks: [1] }) }, { 'sim_1_-2.bin': sb, 'manifest3.json': JSON.stringify({ version: 3, chunks: [2] }) });
+    await worlds({ 'sim_1_-2.bin': sa, 'manifest.json': JSON.stringify({ version: 3, chunks: [1] }) }, { 'sim_1_-2.bin': sb, 'manifest.json': JSON.stringify({ version: 3, chunks: [2] }) });
     const r = await compareWorlds(a, b);
     expect(r.diffs).toEqual([
-      { name: 'manifest3.json', kind: 'different', detail: 'top-level keys differ: chunks' },
+      { name: 'manifest.json', kind: 'different', detail: 'top-level keys differ: chunks' },
       { name: 'sim_1_-2.bin', kind: 'different', detail: 'terrain: 1 heights differ, max 5 cm; collision: same counts (1 triangles, 3 vertices, 1 pieces), contents differ; bikes: A 2, B 3' },
     ]);
   });

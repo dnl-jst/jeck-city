@@ -26,10 +26,10 @@ RUN npm ci
 
 # The world is generated, not versioned; fail early with a clear message.
 COPY apps/client/public/ ./apps/client/public/
-# The server needs index.json, the version 3 manifest (TILE_MANIFEST_FILE in @nn/shared) and the sim tiles.
+# The server needs index.json, the manifest (MANIFEST_FILE in @nn/shared: manifest.json, version 3) and the sim tiles.
 RUN w=apps/client/public/world; \
-    { test -f "$w/manifest3.json" && ls "$w"/sim_*.bin >/dev/null 2>&1; } || { \
-      echo "ERROR: $w holds no tile world (manifest3.json and sim_*.bin) in the build context. Run 'npm run pipeline' in the repository root first (and do not exclude the folder in .dockerignore)." >&2; \
+    { test -f "$w/manifest.json" && ls "$w"/sim_*.bin >/dev/null 2>&1; } || { \
+      echo "ERROR: $w holds no tile world (manifest.json and sim_*.bin) in the build context. Run 'npm run pipeline' in the repository root first (and do not exclude the folder in .dockerignore)." >&2; \
       exit 1; }; \
     test -f "$w/index.json" || { \
       echo "ERROR: $w/index.json is missing in the build context. Run 'npm run world:index' in the repository root first." >&2; \

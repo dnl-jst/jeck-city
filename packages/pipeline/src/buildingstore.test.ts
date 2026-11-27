@@ -21,7 +21,7 @@ const TILES = ['a.gml', 'b.gml', 'c.gml'];
 const TEXT = [tileOf(gable), tileOf(broken, uHouse, gable), tileOf(uHouse, gable.replaceAll('FIXTURE_GABLE', 'FIXTURE_GABLE2'))];
 /** Around the two fixture houses (local x ≈ −190, z ≈ 710). */
 const boundary = [{ x: -250, z: 650 }, { x: -130, z: 650 }, { x: -130, z: 770 }, { x: -250, z: 770 }];
-/** A gentle slope (y 4.6 … 5.8 at datum 35; the houses' base is 5), so the meshes get plinths; quantised as terrain.bin. */
+/** A gentle slope (y 4.6 … 5.8 at datum 35; the houses' base is 5), so the meshes get plinths; quantised as a terrain file. */
 const terrain = (): TerrainGrid => {
   const cols = 141, rows = 141;
   return decodeTerrain(encodeTerrain({ x0: -260, z0: 640, cols, rows, datum: 35, heights: Float32Array.from({ length: cols * rows }, (_, i) => 4.6 + 0.006 * (i % cols) + 0.003 * Math.floor(i / cols)) }));

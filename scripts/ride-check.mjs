@@ -43,7 +43,7 @@ async function ride(page, time, shot) {
     return s;
   };
 
-  // the spawn's Long John (manifest3.json's spawnBike, from its tile: world-read.mjs)
+  // the spawn's Long John (manifest.json's spawnBike, from its tile: world-read.mjs)
   const w = await openWorld(base);
   const spawn = w.manifest.spawn;
   if (w.manifest.spawnBike === null) throw new Error('the world has no spawn bike');

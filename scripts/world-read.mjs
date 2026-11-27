@@ -3,7 +3,7 @@
 // a script asks for the objects around a point (or searches outward from one) instead of reading whole-world lists.
 //
 //   const w = await openWorld('http://localhost:5173/');
-//   w.manifest                                  // manifest3.json (spawn, spawnBike, transit, chunks, …)
+//   w.manifest                                  // manifest.json (spawn, spawnBike, transit, chunks, …)
 //   await w.objectsNear(x, z, 300)              // { parked, bikes, lamps, trees, racks, shops, tramStops } of the chunks
 //                                               // within 300 m; parked cars and bikes carry their sim id (`id`)
 //   await w.find('car', (c) => c.type === 4)    // the first match, searching outward from the spawn ring by ring
@@ -17,8 +17,8 @@ import { build } from 'esbuild';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const CHUNK = 200;
-/** The version 3 manifest's file name (TILE_MANIFEST_FILE in packages/shared). */
-const MANIFEST = 'manifest3.json';
+/** The manifest's file name (MANIFEST_FILE in packages/shared). */
+const MANIFEST = 'manifest.json';
 
 /** decodeSimTile and ChunkDirectory from packages/shared, bundled (cached per process). */
 let shared = null;
@@ -37,7 +37,7 @@ async function sharedCode() {
 }
 
 /**
- * The tiled world at `base`: a dev server's URL (files under /world/) or a folder holding manifest3.json and the tiles.
+ * The tiled world at `base`: a dev server's URL (files under /world/) or a folder holding manifest.json (version 3) and the tiles.
  * Tiles are read once each and kept.
  */
 export async function openWorld(base) {

@@ -1,4 +1,4 @@
-import { encodeSimTile, TILE_MANIFEST_FILE, type WorldAssets, type WorldManifestV3 } from '@nn/shared';
+import { encodeSimTile, MANIFEST_FILE, type WorldAssets, type WorldManifestV3 } from '@nn/shared';
 import { fixtureAssets, fixtureWorld, type WorldIds } from '../../../packages/shared/src/sim/fixture.test-util';
 
 /**
@@ -35,6 +35,6 @@ export function tileFiles(a: WorldAssets = stripAssets()): { manifest: WorldMani
     return { ...e, sim: { file: e.sim.file, bytes: b.byteLength } };
   });
   const manifest = { ...w.manifest, chunks };
-  files.set(TILE_MANIFEST_FILE, new TextEncoder().encode(JSON.stringify(manifest)).buffer as ArrayBuffer);
+  files.set(MANIFEST_FILE, new TextEncoder().encode(JSON.stringify(manifest)).buffer as ArrayBuffer);
   return { manifest, files, ids: w.ids };
 }

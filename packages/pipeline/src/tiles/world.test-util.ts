@@ -13,9 +13,9 @@ export const terrainHeight = (x: number, z: number): number =>
 
 export type SynthWorld = {
   file: TerrainFile;
-  /** The whole terrain as terrain.bin decodes it (what the server has today). */
+  /** The whole terrain, decoded (the reference the tiles' windows are compared with). */
   grid: TerrainGrid;
-  /** The city's collision as collision.bin decodes it (1 cm). */
+  /** The city's collision on the 1 cm lattice (as the pipeline hands it to tileCollision). */
   collision: CollisionAsset;
   objects: PlannedObjects;
   glbs: Map<string, { file: string; bytes: number }>;

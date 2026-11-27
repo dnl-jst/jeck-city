@@ -1,7 +1,20 @@
-import { chunkKey, quantizeTileObjects, type CarPose, type TileObjects, type WorldManifest } from '@nn/shared';
+import { chunkKey, quantizeTileObjects, type CarPose, type Shop, type TileObjects } from '@nn/shared';
 
-/** The object lists of the version 2 manifest that go into the sim tiles. */
-export type PlannedObjects = Pick<WorldManifest, 'lamps' | 'trees' | 'tramStops' | 'shops' | 'bikeRacks' | 'bikes' | 'parked'>;
+/**
+ * The world's objects as the pipeline plans them (x, z rounded to 1 cm, no heights yet), before they go into the sim
+ * tiles. lamps, trees: [x, z]. tramStops: shelter centres, heading = track direction (the track to the left). bikeRacks:
+ * one per hoop, kind 0 stand / 1 wall loop, heading = the direction bikes stand in. bikes: type = index in BIKE_TYPES,
+ * bikes[0] is the cargo bike at the spawn (spawnBike), down = lying. parked: type = index in CAR_TYPES (missing: 0).
+ */
+export type PlannedObjects = {
+  lamps: [number, number][];
+  trees: [number, number][];
+  tramStops: { name: string; x: number; z: number; heading: number }[];
+  shops: Shop[];
+  bikeRacks: { x: number; z: number; heading: number; kind: 0 | 1 }[];
+  bikes: { x: number; z: number; heading: number; type: number; color: number; down?: boolean }[];
+  parked: { x: number; z: number; heading: number; color: number; type?: number }[];
+};
 
 /**
  * Where an object's final pose comes from (the shared functions the server uses at load today): height = heightAt on
@@ -19,9 +32,9 @@ export type UnposedObjects = TileObjects;
 const empty = (): TileObjects => ({ lamps: [], trees: [], parked: [], bikes: [], racks: [], shops: [], tramStops: [] });
 
 /**
- * The manifest's objects per chunk: quantised first (int32 mm, float32 angles: quantizeTileObjects), then put into the
- * chunk of their quantised x, z (chunkKey: a point on a chunk line belongs to the chunk it starts), manifest order kept
- * within a chunk. spawnBike: where manifest bikes[0] (the cargo bike at the spawn) went, null without bikes.
+ * The planned objects per chunk: quantised first (int32 mm, float32 angles: quantizeTileObjects), then put into the
+ * chunk of their quantised x, z (chunkKey: a point on a chunk line belongs to the chunk it starts), list order kept
+ * within a chunk. spawnBike: where bikes[0] (the cargo bike at the spawn) went, null without bikes.
  */
 export function assignObjects(p: PlannedObjects): { chunks: Map<string, UnposedObjects>; spawnBike: { key: string; index: number } | null } {
   const q = quantizeTileObjects({

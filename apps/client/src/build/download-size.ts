@@ -9,7 +9,7 @@ import { createReadStream } from 'node:fs';
 import { mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { dirname, join, relative } from 'node:path';
 import { createGzip, constants } from 'node:zlib';
-import { TILE_MANIFEST_FILE } from '../../../../packages/shared/src/assets/world-index';
+import { MANIFEST_FILE } from '../../../../packages/shared/src/assets/world-index';
 
 export interface DownloadSize {
   /** Bytes until the game is playable and the city around the spawn has streamed in. */
@@ -100,7 +100,7 @@ export async function measureDownload(publicDir: string, cacheFile: string): Pro
   const worldDir = join(publicDir, 'world');
   let manifest: ManifestLike;
   try {
-    manifest = JSON.parse(await readFile(join(worldDir, TILE_MANIFEST_FILE), 'utf8')) as ManifestLike;
+    manifest = JSON.parse(await readFile(join(worldDir, MANIFEST_FILE), 'utf8')) as ManifestLike;
   } catch {
     return null;
   }

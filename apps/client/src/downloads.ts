@@ -6,7 +6,7 @@
  * compressed Content-Length, but its body stream yields the decompressed bytes; while it is still arriving its wire
  * bytes are estimated with the compression ratio of the encoded responses finished so far.
  */
-import { TILE_MANIFEST_FILE } from '@nn/shared';
+import { MANIFEST_FILE } from '@nn/shared';
 
 export type DownloadCategory = 'physics' | 'city' | 'models' | 'map' | 'sound' | 'other';
 
@@ -28,7 +28,7 @@ export function categoryOf(url: string, nameOf?: NameOf): DownloadCategory {
   if (/^sim_-?\d+_-?\d+\.bin$/.test(file)) return 'physics';
   if (file.startsWith('chunk_') || file.startsWith('model_')) return 'city';
   if (/^(car|bike|rack|character)_/.test(file)) return 'models';
-  if (file === TILE_MANIFEST_FILE || file === 'index.json' || file === 'roadgraph.json') return 'map';
+  if (file === MANIFEST_FILE || file === 'index.json' || file === 'roadgraph.json') return 'map';
   // the map overview and the map tiles
   if (/^map_.+\.json$/.test(file)) return 'map';
   return 'other';

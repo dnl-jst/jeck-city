@@ -1,4 +1,5 @@
-import { carTypeFor, SIGN_Y, type WorldManifest } from '@nn/shared';
+import { carTypeFor, SIGN_Y, type Shop } from '@nn/shared';
+import type { PlannedObjects } from './tiles/objects.js';
 import type { BuildingMesh } from './buildings.js';
 import type { BuildingRecord } from './buildingstore.js';
 import { FLAG_BACKDROP } from './chunks.js';
@@ -27,9 +28,9 @@ export function classifyBuildings<B extends { centroid: Pt; flags: number }>(bui
  */
 export function assignShops(
   shops: (OsmFeatures['shops'][number] & { label?: string })[], boundary: Pt[], buildings: readonly BuildingRecord[], roads: Road[] = [],
-): WorldManifest['shops'] {
+): Shop[] {
   const candidates = buildings.filter((b) => (b.flags & FLAG_BACKDROP) === 0);
-  const out: WorldManifest['shops'] = [];
+  const out: Shop[] = [];
   for (const s of shops) {
     if (!pointInPolygon(s.pos, boundary)) continue;
     let best: BuildingRecord | undefined;
@@ -41,7 +42,7 @@ export function assignShops(
       if (d <= bestD) [best, bestD] = [b, d];
       if (d === 0) break;
     }
-    const shop: WorldManifest['shops'][number] = { x: s.pos.x, z: s.pos.z, label: s.label ?? s.type, type: s.type };
+    const shop: Shop = { x: s.pos.x, z: s.pos.z, label: s.label ?? s.type, type: s.type };
     if (best) {
       shop.buildingId = best.id;
       const sign = roads.length ? shopSign(best, s.pos, roads) : undefined;
@@ -52,7 +53,7 @@ export function assignShops(
   return out;
 }
 
-export type ShopSign = NonNullable<WorldManifest['shops'][number]['sign']>;
+export type ShopSign = NonNullable<Shop['sign']>;
 
 const SIGN_MAX_WIDTH = 6;
 /** Gap between wall and sign board (m), so the board never z-fights the facade. */
@@ -135,7 +136,7 @@ export const PARKED_PALETTE = [0xf2f2ee, 0x161616, 0xb9bdc1, 0x6a6d71, 0x1d2a45,
  * Parked cars on the spots: colour from the palette, type mixed over CAR_TYPES by CAR_TYPE_WEIGHTS, both drawn per
  * position (placeRand: a car keeps its look when other spots come or go). spots[0] is the spawn car, always a kleinwagen.
  */
-export function parkedCars(spots: { pos: Pt; heading: number }[], seed: number): WorldManifest['parked'] {
+export function parkedCars(spots: { pos: Pt; heading: number }[], seed: number): PlannedObjects['parked'] {
   return spots.map((s, i) => ({
     x: s.pos.x, z: s.pos.z, heading: s.heading, color: PARKED_PALETTE[Math.floor(placeRand(seed, s.pos, 2) * PARKED_PALETTE.length)]!,
     type: carTypeFor(placeRand(seed, s.pos, 3)),

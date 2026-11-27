@@ -12,7 +12,7 @@ import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { parseArgs } from 'node:util';
-import { ChunkDirectory, fileSource, parseManifestV3, TILE_MANIFEST_FILE, WORLD_INDEX_FILE, worldHash } from '@nn/shared';
+import { ChunkDirectory, fileSource, parseManifestV3, MANIFEST_FILE, WORLD_INDEX_FILE, worldHash } from '@nn/shared';
 import { loadConfig } from '../config';
 import { connectBot, prng, type BotRole, type ConnectedBot, type VehicleSpot } from './bot';
 import { vehiclesNear } from './world';
@@ -92,7 +92,7 @@ function plan(near: { cars: VehicleSpot[]; bikes: VehicleSpot[] }, rng: () => nu
 
 async function main(): Promise<number> {
   const cfg = loadConfig(process.env);
-  const manifest = parseManifestV3(JSON.parse(readFileSync(join(cfg.worldDir, TILE_MANIFEST_FILE), 'utf8')));
+  const manifest = parseManifestV3(JSON.parse(readFileSync(join(cfg.worldDir, MANIFEST_FILE), 'utf8')));
   const read = async (f: string): Promise<ArrayBuffer> => {
     const b = await readFile(join(cfg.worldDir, f));
     return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength) as ArrayBuffer;

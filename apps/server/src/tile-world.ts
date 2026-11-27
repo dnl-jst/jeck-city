@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { ChunkDirectory, fileSource, parseManifestV3, TILE_MANIFEST_FILE, WORLD_INDEX_FILE, type TiledWorldSource, type WorldIndex } from '@nn/shared';
+import { ChunkDirectory, fileSource, parseManifestV3, MANIFEST_FILE, WORLD_INDEX_FILE, type TiledWorldSource, type WorldIndex } from '@nn/shared';
 import { staleWorldFiles } from './world-complete';
 
 /** The content hash index.json records for a file: the first 32 hex digits of the SHA-256 of its bytes. */
@@ -14,7 +14,7 @@ const list = (names: readonly string[]): string => names.slice(0, LIST_MAX).join
 
 /** The error for a world directory without a tile world (a world from before the tiles, or none at all). */
 export function noTilesMessage(worldDir: string): string {
-  return `keine Kacheln in ${worldDir} (${TILE_MANIFEST_FILE} fehlt): 'npm run pipeline' ausführen oder NN_WORLD_DIR auf eine Welt mit Kacheln zeigen lassen`;
+  return `keine Kacheln in ${worldDir} (${MANIFEST_FILE} fehlt): 'npm run pipeline' ausführen oder NN_WORLD_DIR auf eine Welt mit Kacheln zeigen lassen`;
 }
 
 const staleMessage = (files: readonly string[], worldDir: string): string =>
@@ -27,14 +27,14 @@ const staleMessage = (files: readonly string[], worldDir: string): string =>
  * naming the file.
  */
 export async function openTileWorld(worldDir: string, index: WorldIndex): Promise<TiledWorldSource> {
-  if (!existsSync(join(worldDir, TILE_MANIFEST_FILE))) throw new Error(noTilesMessage(worldDir));
+  if (!existsSync(join(worldDir, MANIFEST_FILE))) throw new Error(noTilesMessage(worldDir));
   const read = async (file: string): Promise<ArrayBuffer> => {
     const b = await readFile(join(worldDir, file));
     const stale = staleWorldFiles(index, { [file]: fileHash(b) });
     if (stale.length > 0) throw new Error(staleMessage(stale, worldDir));
     return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength) as ArrayBuffer;
   };
-  const manifest = parseManifestV3(JSON.parse(new TextDecoder().decode(await read(TILE_MANIFEST_FILE))));
+  const manifest = parseManifestV3(JSON.parse(new TextDecoder().decode(await read(MANIFEST_FILE))));
   const dir = new ChunkDirectory(manifest.chunks);
   const files = manifest.chunks.map((e) => e.sim.file);
   const unlisted = files.filter((f) => !Object.hasOwn(index.files, f));
@@ -42,7 +42,7 @@ export async function openTileWorld(worldDir: string, index: WorldIndex): Promis
   const present = new Set(await readdir(worldDir));
   const missing = files.filter((f) => !present.has(f));
   if (missing.length > 0) {
-    throw new Error(`${missing.length} von ${files.length} Kacheln aus ${TILE_MANIFEST_FILE} fehlen in ${worldDir} (${list(missing)}): 'npm run pipeline' ausführen`);
+    throw new Error(`${missing.length} von ${files.length} Kacheln aus ${MANIFEST_FILE} fehlen in ${worldDir} (${list(missing)}): 'npm run pipeline' ausführen`);
   }
   return { manifest, source: fileSource(read, dir) };
 }

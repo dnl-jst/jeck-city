@@ -39,6 +39,13 @@ const BIKE_TYPE_COUNT = BIKE_TYPES.length;
  */
 export const SIGN_Y = 3.975;
 
+/**
+ * A shop: label = invented name shown on the sign; sign = board centre in front of the street-facing wall of the
+ * building, y = board centre height (LoD2 base of the building + SIGN_Y), heading = outward wall normal (the side it is
+ * read from), width in m.
+ */
+export type Shop = { x: number; z: number; label: string; type: string; buildingId?: string; sign?: { x: number; y: number; z: number; heading: number; width: number } };
+
 export type WorldManifest = {
   version: 2;
   origin: { e: number; n: number };
@@ -59,7 +66,7 @@ export type WorldManifest = {
    * the building, y = board centre height (LoD2 base of the building + SIGN_Y), heading = outward wall normal
    * (the side it is read from), width in m.
    */
-  shops: { x: number; z: number; label: string; type: string; buildingId?: string; sign?: { x: number; y: number; z: number; heading: number; width: number } }[];
+  shops: Shop[];
   /** Parked cars: type = index in CAR_TYPES (missing in older manifests → 0, kleinwagen). */
   parked: { x: number; z: number; heading: number; color: number; type?: number }[];
   /** Car models (car_<type>.glb and its distance version car_<type>_lod.glb, nodes per data/models/cars/README.md). Missing in older manifests → []. */
@@ -194,7 +201,7 @@ export function parseManifest(json: unknown): WorldManifest {
     tramStops: arr(o.tramStops, 'tramStops', (v, p) => ({ name: str(obj(v, p).name, `${p}.name`), ...nums(v, p, ['x', 'z', 'heading']) })),
     shops: arr(o.shops, 'shops', (v, p) => {
       const s = obj(v, p);
-      const shop: WorldManifest['shops'][number] = { ...nums(s, p, ['x', 'z']), label: str(s.label, `${p}.label`), type: str(s.type, `${p}.type`) };
+      const shop: Shop = { ...nums(s, p, ['x', 'z']), label: str(s.label, `${p}.label`), type: str(s.type, `${p}.type`) };
       if (s.buildingId !== undefined) shop.buildingId = str(s.buildingId, `${p}.buildingId`);
       if (s.sign !== undefined) shop.sign = nums(s.sign, `${p}.sign`, ['x', 'y', 'z', 'heading', 'width']);
       return shop;

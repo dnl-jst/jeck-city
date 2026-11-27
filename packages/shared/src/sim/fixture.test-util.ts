@@ -163,11 +163,11 @@ export function fixtureWorld(a: WorldAssets = fixtureAssets()): TiledWorldSource
 const REPO = fileURLToPath(new URL('../../../../', import.meta.url));
 const TILE_DIR = (process.env.NN_TILE_WORLD ?? 'data/reference/world-s2').replace(/^(?!\/)/, REPO).replace(/\/?$/, '/');
 /** The pipeline's tile world exists (NN_TILE_WORLD, default data/reference/world-s2; not versioned). */
-export const haveRealWorld = existsSync(TILE_DIR + 'manifest3.json');
+export const haveRealWorld = existsSync(TILE_DIR + 'manifest.json');
 
 /** The real world as sim tiles, read from disk as they are needed (fileSource). */
 export function realWorld(): TiledWorldSource {
-  const manifest = parseManifestV3(JSON.parse(readFileSync(TILE_DIR + 'manifest3.json', 'utf8')));
+  const manifest = parseManifestV3(JSON.parse(readFileSync(TILE_DIR + 'manifest.json', 'utf8')));
   const read = async (f: string): Promise<ArrayBuffer> => {
     const b = await readFile(TILE_DIR + f);
     return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength) as ArrayBuffer;

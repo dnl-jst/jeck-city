@@ -354,7 +354,7 @@ export class SoupBuilder {
 }
 
 /**
- * collision.bin content: building walls/roofs, kerbs and sidewalks (raised street surfaces at y = 0.12,
+ * The city's static collision (into the sim tiles, with the Stadtbahn's): building walls/roofs, kerbs and sidewalks (raised street surfaces at y = 0.12,
  * inside the world area) and, without `terrain`, one ground rectangle at y = 0 covering the boundary bbox + 200 m
  * (with `terrain` the physics heightfield collider is the ground instead).
  * Vertices are welded; zero-area triangles and overridden buildings are left out. `extra`: further world-space

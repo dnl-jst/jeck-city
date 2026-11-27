@@ -1,6 +1,7 @@
 import { readFile, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
-import { CAR_TYPES, type WorldManifest } from '@nn/shared';
+import { CAR_TYPES, MANIFEST_FILE, parseManifestV3, type WorldManifestV3 } from '@nn/shared';
+import type { PlannedObjects } from './tiles/objects.js';
 import { prepareProp } from './models.js';
 import { writeWorldIndex } from './worldindex.js';
 
@@ -14,13 +15,13 @@ export const CAR_MODELS = 'data/models/cars';
 export const HELI_SPOT = { x: -199, z: -702, heading: 0.6, color: 0xe69e0d, type: CAR_TYPES.indexOf('heli') };
 
 /** `parked` with the helicopter at its end (once). */
-export function withHeli(parked: WorldManifest['parked']): WorldManifest['parked'] {
+export function withHeli(parked: PlannedObjects['parked']): PlannedObjects['parked'] {
   return parked.some((c) => c.type === HELI_SPOT.type) ? parked : [...parked, HELI_SPOT];
 }
 
 /** Re-encodes <type>.glb and its distance version <type>_lod.glb (meshopt) into `outDir`; returns the manifest entries. */
-export async function shipCarModels(outDir: string, srcDir = CAR_MODELS): Promise<WorldManifest['carModels']> {
-  const out: WorldManifest['carModels'] = [];
+export async function shipCarModels(outDir: string, srcDir = CAR_MODELS): Promise<WorldManifestV3['carModels']> {
+  const out: WorldManifestV3['carModels'] = [];
   for (const type of CAR_TYPES) {
     let bytes = 0;
     for (const suffix of ['', '_lod']) {
@@ -35,15 +36,14 @@ export async function shipCarModels(outDir: string, srcDir = CAR_MODELS): Promis
 
 /**
  * `npm run ship-cars [-- worldDir]`: ships only the car models into an existing world (default
- * apps/client/public/world) and updates its manifest (models, and the helicopter among the parked cars), without
- * rerunning the whole pipeline, then refreshes index.json.
+ * apps/client/public/world) and updates its manifest's car models, without rerunning the whole pipeline, then
+ * refreshes index.json. (The parked cars, the helicopter among them, are in the sim tiles: a full run places them.)
  */
 if (import.meta.url === `file://${resolve(process.argv[1] ?? '')}`) {
   const dir = process.argv[2] ?? 'apps/client/public/world';
-  const path = join(dir, 'manifest.json');
-  const manifest = JSON.parse(await readFile(path, 'utf8')) as WorldManifest;
+  const path = join(dir, MANIFEST_FILE);
+  const manifest = parseManifestV3(JSON.parse(await readFile(path, 'utf8')));
   manifest.carModels = await shipCarModels(dir);
-  manifest.parked = withHeli(manifest.parked); // (a world built before there was a helicopter)
   await writeFile(path, JSON.stringify(manifest));
   await writeWorldIndex(dir); // (last write: the content hashes changed)
   console.log(`car models: ${manifest.carModels.map((c) => `${c.type} ${(c.bytes / 1024).toFixed(0)} KB`).join(', ')}`);

@@ -6,10 +6,10 @@ import { carveRiverBed, findWater, type Water } from '../water.js';
 import { commitVersion, type TerrainFile } from './file.js';
 
 /**
- * The four terrain versions, each a file in terrain.bin's layout, quantised relative to its own lowest point:
+ * The four terrain versions, each a terrain file (terrain/file.ts), quantised relative to its own lowest point:
  *   T0 the blurred DGM (buildings stand on it), T1 after the models' cuts (the water is found on it), T2 after the
  *   river bed (the bridges are planned on it), T3 after the fills behind the abutments (everything else, and the
- *   world's terrain.bin).
+ *   terrain of the sim tiles).
  * Also the water (found on T1), the bridges (planned on T2) and the number of grid points the river bed lowered.
  */
 export type TerrainVersions = { t0: TerrainFile; t1: TerrainFile; t2: TerrainFile; t3: TerrainFile; water: Water; bridges: BridgePlan; carved: number };

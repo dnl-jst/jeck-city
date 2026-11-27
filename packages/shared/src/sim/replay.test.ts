@@ -168,7 +168,7 @@ const worlds: PredictionWorld[] = [
     server: async () => WorldSim.create(await realAssets()), client: async (at) => WorldSim.create(await realAssets(), { streamCity: [at] }), car: lonelyCar, bike: () => 0,
   },
   {
-    name: haveRealWorld ? 'real tiles' : 'real tiles [SKIPPED: data/reference/world-s2/manifest3.json not found — set NN_TILE_WORLD]', skip: !haveRealWorld,
+    name: haveRealWorld ? 'real tiles' : 'real tiles [SKIPPED: data/reference/world-s2/manifest.json not found — set NN_TILE_WORLD]', skip: !haveRealWorld,
     server: () => WorldSim.create(realWorld(), { active: 'all' }), client: (at) => WorldSim.create(realWorld(), { active: 'players', streamCity: [at] }),
     car: lonelyCar, bike: () => realWorld().manifest.spawnBike!,
   },

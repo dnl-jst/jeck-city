@@ -4,10 +4,10 @@ import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
   BikeRacks, chunkKey, chunkPieces, ChunkDirectory, CHUNK_SIZE, createPhysicsWorld, decodeSimTile, heightAt as sharedHeightAt, MAX_PIECE_TRIANGLES, ParkedBikes,
-  parkedPose, parseManifestV3, prepareCollision, simTileFile, TERRAIN_RING, type ChunkEntry, type SimTile, type WorldManifest,
+  parkedPose, parseManifestV3, prepareCollision, simTileFile, TERRAIN_RING, type ChunkEntry, type SimTile,
 } from '@nn/shared';
 import { assignObjects } from './objects.js';
-import { buildSimTiles, chunkCollision, manifestV3, tileCollision, tileTerrain } from './simtiles.js';
+import { buildSimTiles, chunkCollision, tileCollision, tileTerrain, worldManifest } from './simtiles.js';
 import { synthWorld, type SynthWorld } from './world.test-util.js';
 
 let dir: string;
@@ -218,20 +218,20 @@ describe('sim tiles: independence from the area', () => {
   });
 });
 
-describe('manifestV3', () => {
-  it('keeps the world-wide fields of the version 2 manifest, adds the directory, spawnBike, boundary heights and map tiles', () => {
-    const v2: WorldManifest = {
-      version: 2, origin: { e: 1, n: 2 }, chunkSize: 200, chunks: [], spawn: { x: 1, y: 2, z: 3, heading: 0.5 }, boundary: [[0, 0], [10, 0], [10, 10]],
-      lamps: [[1, 1]], trees: [], tramStops: [], shops: [], parked: [], carModels: [], models: [{ id: 'm', chunk: '0_0', file: 'model_m.glb', bytes: 3 }],
-      bikeRacks: [], bikes: [], bikeModels: [], rackModels: [], characterModels: [], terrain: { file: 'terrain.bin', bytes: 9 }, datum: 42, farGroundY: 1.5,
-      transitCollision: { file: 'transit-collision.bin', bytes: 4 }, attribution: '©',
+describe('worldManifest', () => {
+  it('holds the world-wide fields, the directory, spawnBike and the map tiles, and parses as version 3; nothing of the objects', () => {
+    const w = {
+      origin: { e: 1, n: 2 }, spawn: { x: 1, y: 2, z: 3, heading: 0.5 }, boundary: [[0, 1.25, 0], [10, 2, 0], [10, 3, 10]] as [number, number, number][],
+      carModels: [], models: [{ id: 'm', chunk: '0_0', file: 'model_m.glb', bytes: 3 }], bikeModels: [], rackModels: [], characterModels: [], datum: 42, farGroundY: 1.5,
+      attribution: '©',
     };
     const chunks = [...built.values()].map((b) => b.entry);
     const mapTiles = { size: 1000 as const, tiles: [{ key: '0_0', file: 'map_0_0.json', bytes: 5 }], overview: { file: 'map_overview.json', bytes: 6 } };
-    const m = manifestV3(v2, { chunks, spawnBike: 3, boundary: [[0, 1.25, 0], [10, 2, 0], [10, 3, 10]], mapTiles });
+    const m = worldManifest(w, { chunks, spawnBike: 3, mapTiles });
     expect(parseManifestV3(JSON.parse(JSON.stringify(m)))).toEqual(m);
-    expect(m).toMatchObject({ version: 3, origin: v2.origin, spawn: v2.spawn, spawnBike: 3, models: v2.models, datum: 42, farGroundY: 1.5, attribution: '©', mapTiles, chunks });
-    for (const k of ['lamps', 'trees', 'parked', 'bikes', 'bikeRacks', 'shops', 'tramStops', 'terrain', 'transitCollision']) expect(m).not.toHaveProperty(k);
+    expect(m).toMatchObject({ version: 3, chunkSize: 200, origin: w.origin, spawn: w.spawn, spawnBike: 3, boundary: w.boundary, models: w.models, datum: 42, farGroundY: 1.5, attribution: '©', mapTiles, chunks });
+    expect(Object.keys(m)).toEqual(['version', 'origin', 'chunkSize', 'chunks', 'spawn', 'spawnBike', 'boundary', 'carModels', 'models', 'bikeModels', 'rackModels',
+      'characterModels', 'datum', 'farGroundY', 'mapTiles', 'attribution']); // (the order of the manifests stage 2 wrote: the bytes stay comparable)
     expect(m).not.toHaveProperty('transit');
   });
 });

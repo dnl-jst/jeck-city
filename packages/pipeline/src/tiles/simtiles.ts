@@ -1,7 +1,7 @@
 import {
   CHUNK_SIZE, compactMesh, createPhysicsWorld, dropZeroAreaTriangles, encodeSimTile, parkedPose, parseManifestV3, prepareCollision, simTileFile,
   surfaceBelow, TERRAIN_RING, terrainCollider, TUNING, VEHICLE_REST_Y, type ChunkEntry, type CollisionAsset, type Piece, type PhysicsWorld,
-  type Prepared, type TerrainGrid, type TileObjects, type WorldManifest, type WorldManifestV3,
+  type Prepared, type TerrainGrid, type TileObjects, type WorldManifestV3,
 } from '@nn/shared';
 import { windowInfo, type TerrainFile } from '../terrain/file.js';
 import { heightAt, TerrainSampler } from '../terrain/height.js';
@@ -20,7 +20,7 @@ const parseKey = (key: string): [number, number] => key.split('_').map(Number) a
 
 /**
  * The terrain of chunk (ix, iz)'s tile: file.window of the chunk's cells (grid points on [ix·200, ix·200 + 200], as
- * groundSpan) plus TERRAIN_RING cells on every side, clipped to the grid; decoded exactly as terrain.bin. A chunk
+ * groundSpan) plus TERRAIN_RING cells on every side, clipped to the grid; decoded exactly as the file stores it. A chunk
  * without a cell of the grid gets an empty terrain (0 × 0 at the chunk's corner).
  */
 export function tileTerrain(file: TerrainFile, ix: number, iz: number): TerrainGrid {
@@ -70,8 +70,8 @@ export function chunkCollision(prepared: Prepared): Map<string, Prepared> {
 }
 
 /**
- * The collision of the tiles: `c` (collision.bin merged with the Stadtbahn's file, as decoded) prepared once as
- * createPhysicsWorld prepares it, grouped by chunk, and each chunk's vertices put on the 1 cm lattice the tile stores
+ * The collision of the tiles: `c` (the city's merged with the Stadtbahn's, on the 1 cm lattice) prepared once
+ * (prepareCollision), grouped by chunk, and each chunk's vertices put on the 1 cm lattice the tile stores
  * them on (decodeSimTile gives exactly these values). A triangle the rounding made zero-area is dropped (`dropped`; the
  * pieces stay free of them), a piece left empty goes, and so does a chunk left without pieces. triangles: what the tiles
  * hold in all. The preparation's "no edge longer than maxTriangleEdge" holds before the rounding; after it an edge can be
@@ -219,16 +219,17 @@ async function chunkWorld(ix: number, iz: number, points: readonly { x: number; 
 }
 
 /**
- * The version 3 manifest of the world whose version 2 manifest is `m`: its world-wide fields unchanged, plus the chunk
- * directory, the id of the spawn bike, the boundary with heights and the map tiles; no object lists, no terrain or
- * transit collision file. Validated with parseManifestV3 (throws if it does not parse).
+ * The manifest (version 3) of a world: its world-wide fields `w`, the chunk directory, the id of the spawn bike and
+ * the map tiles; the objects, the terrain and the collision live in the sim tiles. Validated with parseManifestV3
+ * (throws if it does not parse).
  */
-export function manifestV3(m: WorldManifest, o: { chunks: ChunkEntry[]; spawnBike: number | null; boundary: [number, number, number][]; mapTiles: WorldManifestV3['mapTiles'] }): WorldManifestV3 {
-  const v3: WorldManifestV3 = {
-    version: 3, origin: m.origin, chunkSize: m.chunkSize, chunks: o.chunks, spawn: m.spawn, spawnBike: o.spawnBike, boundary: o.boundary,
-    carModels: m.carModels, models: m.models, bikeModels: m.bikeModels, rackModels: m.rackModels, characterModels: m.characterModels,
-    datum: m.datum, farGroundY: m.farGroundY, ...(m.transit ? { transit: m.transit } : {}), mapTiles: o.mapTiles, attribution: m.attribution,
+export function worldManifest(w: Omit<WorldManifestV3, 'version' | 'chunkSize' | 'chunks' | 'spawnBike' | 'mapTiles'>,
+  o: { chunks: ChunkEntry[]; spawnBike: number | null; mapTiles: WorldManifestV3['mapTiles'] }): WorldManifestV3 {
+  const m: WorldManifestV3 = {
+    version: 3, origin: w.origin, chunkSize: CHUNK_SIZE, chunks: o.chunks, spawn: w.spawn, spawnBike: o.spawnBike, boundary: w.boundary,
+    carModels: w.carModels, models: w.models, bikeModels: w.bikeModels, rackModels: w.rackModels, characterModels: w.characterModels,
+    datum: w.datum, farGroundY: w.farGroundY, ...(w.transit ? { transit: w.transit } : {}), mapTiles: o.mapTiles, attribution: w.attribution,
   };
-  parseManifestV3(JSON.parse(JSON.stringify(v3)));
-  return v3;
+  parseManifestV3(JSON.parse(JSON.stringify(m)));
+  return m;
 }

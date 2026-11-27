@@ -19,7 +19,7 @@ afterEach(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-/** The grid as a terrain file (quantised as terrain.bin), and the dense grid that file decodes to. */
+/** The grid as a terrain file (quantised as a terrain file), and the dense grid that file decodes to. */
 function fileOf(t: TerrainGrid): { file: TerrainFile; dense: TerrainGrid } {
   const file = writeTerrainFile(join(dir, `t${opened.length}.bin`), t, (r, out) => out.set(t.heights.subarray(r * t.cols, (r + 1) * t.cols)));
   opened.push(file);

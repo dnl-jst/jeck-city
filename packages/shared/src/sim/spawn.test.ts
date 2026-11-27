@@ -62,7 +62,7 @@ for (const tiles of [false, true]) describe(tiles ? 'spawn (tiles)' : 'spawn', (
   test.skipIf(!have)(
     have
       ? `real ${tiles ? 'tiles' : 'manifest'}: candidates run along the sidewalk; 30 spawns in a row all land on it, apart and within 60 m`
-      : `real spawn candidates [SKIPPED: ${tiles ? 'data/reference/world-s2/manifest3.json' : 'apps/client/public/world'} not found]`,
+      : `real spawn candidates [SKIPPED: ${tiles ? 'data/reference/world-s2/manifest.json' : 'apps/client/public/world'} not found]`,
     async () => {
       const { pw, manifest, ground } = tiles ? await tiled(realWorld(), false, false) : await whole(await realAssets(), false);
       const sp = manifest.spawn;

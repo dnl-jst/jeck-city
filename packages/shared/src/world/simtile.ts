@@ -1,5 +1,5 @@
 import { decodeCollision, encodeCollision } from '../assets/collision';
-import type { WorldManifest } from '../assets/manifest';
+import type { Shop } from '../assets/manifest';
 import type { TerrainGrid } from '../assets/terrain';
 import type { Piece } from '../physics/world';
 
@@ -25,7 +25,7 @@ export type TileObjects = {
   parked: { x: number; y: number; z: number; qx: number; qy: number; qz: number; qw: number; heading: number; color: number; type: number }[];
   bikes: { x: number; y: number; z: number; heading: number; type: number; color: number; down: boolean }[];
   racks: { x: number; y: number; z: number; heading: number; kind: number }[];
-  shops: WorldManifest['shops'];
+  shops: Shop[];
   tramStops: { name: string; x: number; y: number; z: number; heading: number }[];
 };
 

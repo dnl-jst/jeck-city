@@ -1,5 +1,5 @@
 import {
-  ChunkDirectory, decodeSimTile, GROUND_MARGIN, parseManifestV3, TILE_MANIFEST_FILE, WorldSim, type SimTile, type TileObjects, type TileSource,
+  ChunkDirectory, decodeSimTile, GROUND_MARGIN, parseManifestV3, MANIFEST_FILE, WorldSim, type SimTile, type TileObjects, type TileSource,
   type WorldManifestV3,
 } from '@nn/shared';
 import { RETRY_DELAYS_MS } from './loader';
@@ -375,7 +375,7 @@ export async function loadTiledSim(
   fetchFile: (name: string, init?: { signal?: AbortSignal }) => Promise<Response>, start: XZ | undefined, decode: DecodeTile, sliceMs?: number,
   take?: (key: string) => SimTile | undefined,
 ): Promise<{ sim: WorldSim; manifest: WorldManifestV3; dir: ChunkDirectory; source: ClientTileSource }> {
-  const manifest = parseManifestV3(await (await fetchFile(TILE_MANIFEST_FILE)).json());
+  const manifest = parseManifestV3(await (await fetchFile(MANIFEST_FILE)).json());
   const dir = new ChunkDirectory(manifest.chunks);
   const source = new ClientTileSource(async (f, signal) => (await fetchFile(f, { signal })).arrayBuffer(), dir, decode);
   // in slices: the page (name field, loading screen) stays responsive while the colliders are built

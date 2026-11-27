@@ -8,7 +8,6 @@ import { chunkGeometries, meshSource, type ChunkGeometry, type Rect } from '../c
 import { followDeviation, followTerrain } from '../follow.js';
 import { chunkWindow, groundMesh } from '../ground.js';
 import type { Mesh } from '../streets.js';
-import { contentHash, fileContentHash } from '../worldindex.js';
 import { TerrainFile, writeTerrainFile } from './file.js';
 import { TerrainSampler } from './height.js';
 import { randomGrid, rng } from './testgrid.test-util.js';
@@ -146,11 +145,6 @@ describe('scattered readers on point queries', () => {
       expect(meshBytes(got)).toEqual(meshBytes(want));
       expect(followDeviation(got, s)).toEqual(followDeviation(want, ref));
     }
-  });
-
-  it('fileContentHash of a terrain file is contentHash of its bytes (the transit env stamp)', () => {
-    const { file } = fileOf(randomGrid(300, 200, 2), 1);
-    expect(fileContentHash(file)).toBe(contentHash(readFileSync(file.path)));
   });
 
   it('the @nn/shared import scan catches every form that can bring heightAt in', () => {

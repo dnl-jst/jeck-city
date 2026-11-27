@@ -15,7 +15,7 @@ describe('download categories', () => {
   test('the tile world: sim tiles are physics, the version 3 manifest and the map tiles map', () => {
     expect(categoryOf('/world/sim_12_-3.bin')).toBe('physics');
     expect(categoryOf('https://b.example/objects/ab/ab01.bin', () => 'sim_0_0.bin')).toBe('physics');
-    expect(categoryOf('/world/manifest3.json')).toBe('map');
+    expect(categoryOf('/world/manifest.json')).toBe('map');
     expect(categoryOf('/world/map_-1_2.json')).toBe('map');
     expect(categoryOf('/world/map_overview.json')).toBe('map');
     expect(categoryOf('/world/simulation.bin')).toBe('other');

@@ -45,7 +45,7 @@ const dist = (a: { x: number; z: number }, b: { x: number; z: number }) => Math.
 const worlds: [string, () => Promise<WorldSim>, boolean][] = [
   ...FIXTURE_WORLDS.map((w): [string, () => Promise<WorldSim>, boolean] => [w.name, () => w.sim(), false]),
   [haveRealAssets ? 'real assets' : 'real assets [SKIPPED: apps/client/public/world not found — run the pipeline]', async () => WorldSim.create(await realAssets()), !haveRealAssets],
-  [haveRealWorld ? 'real tiles' : 'real tiles [SKIPPED: data/reference/world-s2/manifest3.json not found — set NN_TILE_WORLD]', () => WorldSim.create(realWorld(), { active: 'all' }), !haveRealWorld],
+  [haveRealWorld ? 'real tiles' : 'real tiles [SKIPPED: data/reference/world-s2/manifest.json not found — set NN_TILE_WORLD]', () => WorldSim.create(realWorld(), { active: 'all' }), !haveRealWorld],
 ];
 
 for (const [name, world, skip] of worlds) {

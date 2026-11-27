@@ -2,7 +2,7 @@ import { BufferAttribute, BufferGeometry, Group, Mesh, MeshStandardMaterial, typ
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.js';
 import {
-  CHUNK_SIZE, ChunkDirectory, parseManifestV3, TILE_MANIFEST_FILE, type BikeType, type CarType, type TileObjects, type WorldManifestV3,
+  CHUNK_SIZE, ChunkDirectory, parseManifestV3, MANIFEST_FILE, type BikeType, type CarType, type TileObjects, type WorldManifestV3,
 } from '@nn/shared';
 import { CharacterModels } from './characters';
 import type { ChunkIndex, DrawTiles } from './draw-tiles';
@@ -154,7 +154,7 @@ export class WorldLoader {
     tiles?: DrawTiles,
   ): Promise<WorldManifestV3> {
     onStatus('Karte …');
-    const manifest = await (manifestLoad ?? this.files.fetch(TILE_MANIFEST_FILE).then(async (r) => parseManifestV3(await r.json())));
+    const manifest = await (manifestLoad ?? this.files.fetch(MANIFEST_FILE).then(async (r) => parseManifestV3(await r.json())));
     this.manifest = manifest;
     this.dir = new ChunkDirectory(manifest.chunks);
     this.tiles = tiles ?? null;

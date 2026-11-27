@@ -3,7 +3,7 @@ import {
 } from 'three';
 import {
   CHARACTER_VARIANTS, ChunkDirectory, localToWgs84, parseManifestV3, parseMapData, parseTimeOverride, SECTION_STRIDE, sectionStates, sunState, surfaceY,
-  TILE_MANIFEST_FILE, UNKNOWN_WEATHER, weatherPreset, worldHash,
+  MANIFEST_FILE, UNKNOWN_WEATHER, weatherPreset, worldHash,
   type ChatChannel, type SunState, type Weather, type WorldManifestV3,
 } from '@nn/shared';
 import { NoWebGLError } from './errors';
@@ -422,7 +422,7 @@ renderer.setAnimationLoop((t: number) => {
  * The version 3 manifest, downloaded once: the chunk loader and the views read it, and loadTiledSim gets the same text
  * (it parses it itself).
  */
-const manifestText: Promise<string> = files.fetch(TILE_MANIFEST_FILE).then((r) => r.text());
+const manifestText: Promise<string> = files.fetch(MANIFEST_FILE).then((r) => r.text());
 const manifestLoad: Promise<WorldManifestV3> = manifestText.then((t) => parseManifestV3(JSON.parse(t)));
 /** The drawn chunks' objects: every sim tile decoded passes through it; the views draw from it (set once the manifest is in). */
 let drawTiles: DrawTiles | null = null;
@@ -441,7 +441,7 @@ async function loadSim(): Promise<Awaited<ReturnType<typeof loadTiledSim>>> {
     return tile;
   };
   const fetchFile = (name: string, init?: { signal?: AbortSignal }): Promise<Response> =>
-    (name === TILE_MANIFEST_FILE ? manifestText.then((t) => new Response(t)) : files.fetch(name, init));
+    (name === MANIFEST_FILE ? manifestText.then((t) => new Response(t)) : files.fetch(name, init));
   // a tile fetched for drawing ahead of the simulation is handed to it when it gets there (no second download), and
   // chunks drawn beyond the simulated ones are fetched through the simulation's source (a request in flight is shared)
   const tiles = await drawTilesLoad;

@@ -1,6 +1,6 @@
 import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { JOIN_PER_IP_PER_MIN, MAX_PLAYERS, RECONNECT_S, TILE_MANIFEST_FILE, WEATHER_PRESETS, weatherPreset, type Weather } from '@nn/shared';
+import { JOIN_PER_IP_PER_MIN, MAX_PLAYERS, RECONNECT_S, MANIFEST_FILE, WEATHER_PRESETS, weatherPreset, type Weather } from '@nn/shared';
 
 export type LogLevel = 'debug' | 'info' | 'warn' | 'error';
 export const LOG_LEVELS: readonly LogLevel[] = ['debug', 'info', 'warn', 'error'];
@@ -23,7 +23,7 @@ export type Config = {
   logLevel: LogLevel;
   /** NODE_ENV !== 'production': dev hooks (devTeleport, fake lag, client fly mode) allowed. */
   dev: boolean;
-  /** Directory with index.json, the version 3 manifest (TILE_MANIFEST_FILE) and the sim tiles (sim_<ix>_<iz>.bin); NN_WORLD_DIR. */
+  /** Directory with index.json, the version 3 manifest (MANIFEST_FILE) and the sim tiles (sim_<ix>_<iz>.bin); NN_WORLD_DIR. */
   worldDir: string;
   /** Built client to serve (apps/client/dist), or null when there is none. */
   clientDir: string | null;
@@ -52,7 +52,7 @@ const repoPath = (p: string): string => fileURLToPath(new URL(`../../../${p}`, i
 /** apps/client/dist/world (built client) if it holds a tile world, else apps/client/public/world (pipeline output). */
 function defaultWorldDir(): string {
   const dist = repoPath('apps/client/dist/world');
-  return existsSync(`${dist}/${TILE_MANIFEST_FILE}`) ? dist : repoPath('apps/client/public/world');
+  return existsSync(`${dist}/${MANIFEST_FILE}`) ? dist : repoPath('apps/client/public/world');
 }
 
 /** apps/client/dist if it has been built. */

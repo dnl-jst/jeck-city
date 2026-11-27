@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Client } from '@colyseus/sdk';
 import { afterAll, describe, expect, it } from 'vitest';
-import { encodeSimTile, PROTOCOL_VERSION, simTileFile, TILE_MANIFEST_FILE, WORLD_INDEX_FILE, worldHash, type TileSource, type WorldIndex } from '@nn/shared';
+import { encodeSimTile, PROTOCOL_VERSION, simTileFile, MANIFEST_FILE, WORLD_INDEX_FILE, worldHash, type TileSource, type WorldIndex } from '@nn/shared';
 import { fixtureWorld } from '../../../packages/shared/src/sim/fixture.test-util';
 import { loadConfig } from './config';
 import { startServer } from './server';
@@ -29,7 +29,7 @@ function fixtureDir(): string {
     files[simTileFile(t.ix, t.iz)] = b;
     return { ...e, sim: { file: simTileFile(t.ix, t.iz), bytes: b.byteLength } };
   });
-  files[TILE_MANIFEST_FILE] = new TextEncoder().encode(JSON.stringify({ ...w.manifest, chunks }));
+  files[MANIFEST_FILE] = new TextEncoder().encode(JSON.stringify({ ...w.manifest, chunks }));
   writeIndex(dir, files);
   return dir;
 }
@@ -76,8 +76,8 @@ describe('server start on a tile world', () => {
 
   it('a world without the tile manifest fails with what to do', async () => {
     const dir = fixtureDir();
-    unlinkSync(join(dir, TILE_MANIFEST_FILE));
-    await expect(startServer(config(dir))).rejects.toThrow(`keine Kacheln in ${dir} (${TILE_MANIFEST_FILE} fehlt): 'npm run pipeline' ausführen oder NN_WORLD_DIR`);
+    unlinkSync(join(dir, MANIFEST_FILE));
+    await expect(startServer(config(dir))).rejects.toThrow(`keine Kacheln in ${dir} (${MANIFEST_FILE} fehlt): 'npm run pipeline' ausführen oder NN_WORLD_DIR`);
   });
 
   it('a tile named in the directory but missing fails before the server listens, naming the file', async () => {
@@ -85,7 +85,7 @@ describe('server start on a tile world', () => {
     const tile = Object.keys(readIndex(dir).files).find((f) => f.startsWith('sim_'))!;
     unlinkSync(join(dir, tile));
     const port = await freePort();
-    await expect(startServer(config(dir, port))).rejects.toThrow(new RegExp(`1 von \\d+ Kacheln aus ${TILE_MANIFEST_FILE} fehlen in .*\\(${tile}\\): 'npm run pipeline'`));
+    await expect(startServer(config(dir, port))).rejects.toThrow(new RegExp(`1 von \\d+ Kacheln aus ${MANIFEST_FILE} fehlen in .*\\(${tile}\\): 'npm run pipeline'`));
     await expect(fetch(`http://127.0.0.1:${port}/healthz`)).rejects.toThrow();
   });
 
@@ -113,9 +113,9 @@ describe('server start on a tile world', () => {
     writeFileSync(join(dir, WORLD_INDEX_FILE), JSON.stringify(index));
     await expect(startServer(config(dir))).rejects.toThrow(`${tile} passt nicht zu ${WORLD_INDEX_FILE}`);
     index.files[tile] = { hash: fileHash(readFileSync(join(dir, tile))), bytes: 1 };
-    index.files[TILE_MANIFEST_FILE]!.hash = 'f'.repeat(32);
+    index.files[MANIFEST_FILE]!.hash = 'f'.repeat(32);
     writeFileSync(join(dir, WORLD_INDEX_FILE), JSON.stringify(index));
-    await expect(startServer(config(dir))).rejects.toThrow(`${TILE_MANIFEST_FILE} passt nicht zu ${WORLD_INDEX_FILE}`);
+    await expect(startServer(config(dir))).rejects.toThrow(`${MANIFEST_FILE} passt nicht zu ${WORLD_INDEX_FILE}`);
   });
 
   it('/healthz answers 503 with loading: true while the world loads, then 200 without it', async () => {

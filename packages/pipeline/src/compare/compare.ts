@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { NodeIO } from '@gltf-transform/core';
 import { EXTMeshoptCompression } from '@gltf-transform/extensions';
 import { MeshoptDecoder } from 'meshoptimizer';
-import { decodeSimTile, decodeTerrain, parseWorldIndex, WORLD_INDEX_FILE, worldHash, type SimTile, type TerrainGrid, type WorldIndex } from '@nn/shared';
+import { decodeSimTile, MANIFEST_FILE, parseWorldIndex, WORLD_INDEX_FILE, worldHash, type SimTile, type TerrainGrid, type WorldIndex } from '@nn/shared';
 import { buildWorldIndex } from '../worldindex.js';
 
 export type FileDiff = { name: string; kind: 'missing-a' | 'missing-b' | 'different'; detail?: string };
@@ -54,8 +54,7 @@ function sameIndex(x: WorldIndex, y: WorldIndex): boolean {
 /** What differs inside a file, for the kinds of file that can say more than "different". */
 async function explain(name: string, pa: string, pb: string): Promise<string | undefined> {
   try {
-    if (name === 'terrain.bin') return explainTerrain(await readFile(pa), await readFile(pb));
-    if (name === 'manifest.json' || name === 'manifest3.json') return explainManifest(await readFile(pa, 'utf8'), await readFile(pb, 'utf8'));
+    if (name === MANIFEST_FILE) return explainManifest(await readFile(pa, 'utf8'), await readFile(pb, 'utf8'));
     if (/^sim_-?\d+_-?\d+\.bin$/.test(name)) return explainSimTile(await readFile(pa), await readFile(pb), name);
     if (name.endsWith('.glb')) return await explainGlb(await readFile(pa), await readFile(pb));
   } catch (err) {
@@ -65,10 +64,6 @@ async function explain(name: string, pa: string, pb: string): Promise<string | u
 }
 
 /** "<n> heights differ, max <d> cm" (heights are stored in whole centimetres), plus header differences. */
-function explainTerrain(a: Buffer, b: Buffer): string {
-  return explainGrids(decodeTerrain(toArrayBuffer(a)), decodeTerrain(toArrayBuffer(b)));
-}
-
 function explainGrids(ta: TerrainGrid, tb: TerrainGrid): string {
   if (ta.cols !== tb.cols || ta.rows !== tb.rows) return `grid ${ta.cols}×${ta.rows} vs ${tb.cols}×${tb.rows}`;
   const parts: string[] = [];
@@ -86,7 +81,7 @@ function explainGrids(ta: TerrainGrid, tb: TerrainGrid): string {
 }
 
 /**
- * Per section of two sim tiles what differs: the terrain as explainTerrain, the collision by its counts (triangles,
+ * Per section of two sim tiles what differs: the terrain as explainGrids, the collision by its counts (triangles,
  * vertices, pieces), each object kind by its count (or "contents differ" at the same count).
  */
 function explainSimTile(a: Buffer, b: Buffer, name: string): string {

@@ -24,7 +24,7 @@ function gridManifest(): WorldManifestV3 {
 const gridDir = (): ChunkDirectory => new ChunkDirectory(gridManifest().chunks);
 /** World files of gridManifest() without a bucket (loaded from /world/). */
 function gridFiles(): WorldFiles {
-  const files: WorldIndex['files'] = { 'manifest3.json': { hash: '0'.repeat(32), bytes: 1 } };
+  const files: WorldIndex['files'] = { 'manifest.json': { hash: '0'.repeat(32), bytes: 1 } };
   for (const c of gridManifest().chunks) files[c.glb!.file] = { hash: '1'.repeat(32), bytes: 1 };
   return new WorldFiles({ version: 1, files }, null);
 }
@@ -149,7 +149,7 @@ describe('WorldLoader', () => {
     m.spawn = { x: 700, y: 0, z: 700, heading: 0 };
     vi.stubGlobal('fetch', (url: string) => {
       urls.push(url);
-      if (url.endsWith('manifest3.json')) return Promise.resolve({ ok: manifestStatus === 200, status: manifestStatus, json: () => Promise.resolve(m) });
+      if (url.endsWith('manifest.json')) return Promise.resolve({ ok: manifestStatus === 200, status: manifestStatus, json: () => Promise.resolve(m) });
       return new Promise(() => {});
     });
     return urls;
@@ -161,7 +161,7 @@ describe('WorldLoader', () => {
     void loader.init(() => {});
     await new Promise((r) => setTimeout(r, 0));
     loader.update({ x: 0, z: 0 });
-    expect(urls[0]).toBe('/world/manifest3.json');
+    expect(urls[0]).toBe('/world/manifest.json');
     expect(urls.slice(1)).toEqual(['/world/chunk_3_3.glb', expect.stringMatching(/chunk_(2_3|4_3|3_2|3_4)\.glb/)]); // nearest to (700, 700), 2 at a time
   });
 
@@ -177,7 +177,7 @@ describe('WorldLoader', () => {
     const urls: string[] = [];
     vi.stubGlobal('fetch', (url: string) => {
       urls.push(url);
-      if (url.endsWith('manifest3.json')) return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(m) });
+      if (url.endsWith('manifest.json')) return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(m) });
       return new Promise(() => {});
     });
     const loader = new WorldLoader(new Scene(), gridFiles());
@@ -201,7 +201,7 @@ describe('WorldLoader', () => {
     const urls: string[] = [];
     vi.stubGlobal('fetch', (url: string) => {
       urls.push(url);
-      if (url.endsWith('manifest3.json')) return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(m) });
+      if (url.endsWith('manifest.json')) return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(m) });
       return Promise.resolve({ ok: false, status: 503 });
     });
     const errors = vi.spyOn(console, 'error').mockImplementation(() => {});

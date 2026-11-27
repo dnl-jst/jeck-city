@@ -29,7 +29,7 @@ const emptyLists = (): Lists => ({ roads: [], buildings: [], greens: [], water: 
 /**
  * The map cut into MAP_TILE squares, key 'kx_kz' (kx = floor(x / MAP_TILE)): an item goes into every tile whose
  * half-open square [kx·1000, kx·1000 + 1000) × [kz·1000, …) its bounding box overlaps, so every point of an item lies
- * in a tile that holds it; order of map.json kept. A tile is a MapData: bounds = its square, boundary empty (the
+ * in a tile that holds it; order of the whole map kept. A tile is a MapData: bounds = its square, boundary empty (the
  * overview has it). Keys sorted by kz, then kx; only tiles with at least one item.
  */
 export function mapTiles(map: MapData): Map<string, MapData> {
@@ -63,7 +63,7 @@ export function mapTiles(map: MapData): Map<string, MapData> {
 
 /**
  * The zoomed-out map: bounds, boundary, water, greens, squares, tram and tram stops whole, roads of OVERVIEW_ROAD_KINDS;
- * no buildings (12.9 of map.json's 15.7 MB).
+ * no buildings (12.9 of the whole map's 15.7 MB).
  */
 export function mapOverview(map: MapData): MapData {
   return parseMapData({
