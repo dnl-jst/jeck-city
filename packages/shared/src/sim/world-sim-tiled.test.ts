@@ -9,7 +9,7 @@ import { fixtureAssets, fixtureWorld, type WorldIds } from './fixture.test-util'
 import { ownStateOf, type OwnState } from './replay';
 import { headingOf, type CarPose } from './rules';
 import { buildSnapshot, snapshotRound } from './snapshot';
-import { WorldSim, type TiledWorldSource } from './world-sim';
+import { GROUND_MARGIN, WorldSim, type TiledWorldSource } from './world-sim';
 
 const N = NEUTRAL_INPUT(0);
 const USE: PlayerInput = { ...N, use: true };
@@ -160,6 +160,20 @@ describe('WorldSim on tiles, active players', () => {
     // (a source without the failure loads it)
     const again = await WorldSim.create({ ...w, source: memorySource(w.tiles) }, { active: 'all' });
     expect(again.cars.has(id.car(2))).toBe(true);
+  }, 60_000);
+
+  test('ensureAround with a budget builds the want chunks fetched so far; without one only the need chunks', async () => {
+    const { sim } = await players();
+    await sim.ensureAround([{ x: 20, z: 0 }]);
+    sim.addPlayer(1, { x: 20, z: 0 });
+    // (20, 0): need 160 reaches the chunks 0_* (inside); want 260 reaches 1_* (180 m away)
+    await sim.ensureAround();
+    await sim.tiled!.settled();
+    await sim.ensureAround();
+    expect(sim.tiled!.loaded('0_0')).toBe(true);
+    expect(sim.tiled!.loaded('1_0')).toBe(false);
+    await sim.ensureAround([], 50);
+    expect(sim.tiled!.loaded('1_0')).toBe(true);
   }, 60_000);
 });
 
@@ -363,5 +377,23 @@ describe('objects a players client never loaded', () => {
     expect(client.groundReady()).toBe(true);
     client.replay(1, from, inputs);
     expect(client.player(1).mode).toBe('walk'); // got out with the E press
+  }, 60_000);
+
+  test('a correction inside loaded ground whose need ring is still loading replays its inputs (no jump back)', async () => {
+    const w = fixtureWorld(strip());
+    const server = await WorldSim.create(w, { active: 'all' }), client = await WorldSim.create(w, { active: 'players' });
+    // at x = 150 the need distance reaches chunk 1_* (50 m), which the client has not loaded; GROUND_MARGIN does not
+    const at = { x: 150, z: 0 };
+    expect(GROUND_MARGIN).toBeLessThan(50);
+    server.addPlayer(1, at);
+    client.addPlayer(1, { x: 0, z: 0 });
+    run(server, 30);
+    const from = ownStateOf(snapOwn(server, 1));
+    const run20: PlayerInput[] = Array.from({ length: 20 }, () => ({ ...N, forward: 1, yaw: Math.PI / 2 }));
+    client.replay(1, from, run20);
+    expect(client.groundReady()).toBe(false);
+    expect(client.groundReady(GROUND_MARGIN)).toBe(true);
+    // the 20 inputs were replayed: about 20 ticks of walking along +x
+    expect(client.player(1).pos.x - from.char.x).toBeGreaterThan(0.5);
   }, 60_000);
 });

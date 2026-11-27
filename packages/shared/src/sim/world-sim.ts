@@ -124,6 +124,13 @@ const FACE_MIN_SPEED = 0.2;
 const BELL_EVERY = 15;
 
 /**
+ * m: a correction (replay) re-applies its inputs where the chunks within this distance of the own figure are loaded
+ * (the need ring may still be loading: the steps move it a few metres at most); the client holds its prediction where
+ * they are not (see the client's TileStreamer).
+ */
+export const GROUND_MARGIN = 30;
+
+/**
  * The shared simulation: physics world, street props, the car pool and the players, advanced one fixed tick
  * (TUNING.world.dt) per step(). DOM- and Three.js-free and deterministic (time is the tick counter), so the server,
  * the client's prediction and offline play all run the same code.
@@ -276,11 +283,13 @@ export class WorldSim {
    * The new colliders take part in the next step at once, but scene queries (surface rays, the spawn test) see them only
    * after it, as with CityTiles: no world step happens here (even one of zero length changes what follows), so an
    * addPlayer right after stands the player on the terrain of the new chunks, not on a kerb or deck there.
+   * budgetMs: time for building the want chunks fetched so far (nearest first), so that a chunk is built ahead, a little
+   * per call, before it is needed (the client, every frame); 0 builds only the need chunks.
    */
-  async ensureAround(points: readonly XZ[] = []): Promise<void> {
+  async ensureAround(points: readonly XZ[] = [], budgetMs = 0): Promise<void> {
     if (!this.tiled || this.active === 'all') return;
     const foci = this.foci === 'players' ? [] : this.foci;
-    await this.tiled.ensure([...this.playerPoints(), ...foci, ...points], 0);
+    await this.tiled.ensure([...this.playerPoints(), ...foci, ...points], budgetMs);
   }
 
   /**
@@ -489,7 +498,7 @@ export class WorldSim {
     // a correction may move the player far (a teleport, a respawn): the city there must exist before the replay
     this.pw.city?.update(this.playerPoints(), 0);
     // tiles not loaded there: the state is set, the steps wait (getting out would ask the ground there; see groundReady)
-    if (!this.groundReady()) {
+    if (!this.groundReady(GROUND_MARGIN)) {
       this.cars.sync();
       this.bikes.sync();
       return;
@@ -528,17 +537,18 @@ export class WorldSim {
   }
 
   /**
-   * Whether the chunks around every player are loaded (always in the whole world and with active 'all'). False after a
-   * correction into unloaded ground: replay then set the state without its steps; await ensureAround.
+   * Whether the chunks around every player (within the need distance, or `within` m) are loaded (always in the whole
+   * world and with active 'all'). False within GROUND_MARGIN after a correction into unloaded ground: replay then set
+   * the state without its steps; await ensureAround.
    */
-  groundReady(): boolean {
+  groundReady(within?: number): boolean {
     if (!this.tiled || this.active === 'all') return true;
     const pts: XZ[] = [];
     for (const pl of this.list.values()) {
       const v = pl.car !== null ? this.cars.vehicle(pl.car) : null;
       pts.push(v ? v.pose() : this.whereIs(pl));
     }
-    return this.tiled.ready(pts);
+    return this.tiled.ready(pts, within);
   }
 
   player(id: PlayerId): PlayerSnapshot {

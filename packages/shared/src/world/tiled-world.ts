@@ -126,9 +126,10 @@ export class TiledWorld {
     return [...this.chunks.keys()];
   }
 
-  /** Whether every chunk within the need distance of `points` is loaded. */
-  ready(points: readonly XZ[]): boolean {
-    return this.active.plan(points).need.every((k) => this.chunks.has(k));
+  /** Whether every chunk within the need distance (or `within` m) of `points` is loaded. */
+  ready(points: readonly XZ[], within?: number): boolean {
+    if (within === undefined) return this.active.plan(points).need.every((k) => this.chunks.has(k));
+    return points.every((p) => this.dir.near(p.x, p.z, within).every((e) => this.chunks.has(e.key)));
   }
 
   /**
