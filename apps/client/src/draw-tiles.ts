@@ -8,7 +8,7 @@ export type ChunkIndex = Pick<ChunkDirectory, 'near' | 'entry' | 'firstId' | 'lo
 export const UNHELD_KEEP_S = 30;
 /**
  * A whole tile fetched for drawing (a chunk ahead of the simulation) is kept this long (s), at most FRESH_KEEP of them,
- * so that the simulation takes it when it gets there instead of downloading it again (shareWith).
+ * so that the simulation takes it when it gets there instead of downloading it again (take).
  */
 export const FRESH_KEEP_S = 30;
 export const FRESH_KEEP = 16;
@@ -101,16 +101,14 @@ export class DrawTiles {
   }
 
   /**
-   * The simulation's tile loading (`load`: its tile source) that first takes a whole tile fetched for drawing a moment
-   * ago: a chunk drawn ahead of the simulation is downloaded and decoded once. Every tile is taken once.
+   * A whole tile fetched for drawing a moment ago, taken out (undefined if none): the simulation's tile source asks
+   * here first (takingFirst in sim-tiles.ts), so a chunk drawn ahead of the simulation is downloaded and decoded once.
+   * Every tile is taken once.
    */
-  shareWith(load: (key: string) => Promise<SimTile>): (key: string) => Promise<SimTile> {
-    return (key) => {
-      const f = this.fresh.get(key);
-      if (!f) return load(key);
-      this.fresh.delete(key);
-      return Promise.resolve(f.t);
-    };
+  take(key: string): SimTile | undefined {
+    const f = this.fresh.get(key);
+    if (f) this.fresh.delete(key);
+    return f?.t;
   }
 
   /** Chunk `key` is drawn with objects `o`. */

@@ -442,12 +442,11 @@ async function loadSim(): Promise<Awaited<ReturnType<typeof loadTiledSim>>> {
   };
   const fetchFile = (name: string, init?: { signal?: AbortSignal }): Promise<Response> =>
     (name === TILE_MANIFEST_FILE ? manifestText.then((t) => new Response(t)) : files.fetch(name, init));
-  const t = await loadTiledSim(fetchFile, start, decode, 12);
-  // chunks drawn beyond the simulated ones: their tiles through the same source (a request in flight is shared), and a
-  // tile fetched for drawing ahead of the simulation is handed to it when it gets there (no second download)
-  const tiles = await drawTilesLoad, fromSource = t.source.load.bind(t.source);
-  tiles.attach(fromSource);
-  t.source.load = tiles.shareWith(fromSource);
+  // a tile fetched for drawing ahead of the simulation is handed to it when it gets there (no second download), and
+  // chunks drawn beyond the simulated ones are fetched through the simulation's source (a request in flight is shared)
+  const tiles = await drawTilesLoad;
+  const t = await loadTiledSim(fetchFile, start, decode, 12, (key) => tiles.take(key));
+  tiles.attach((key) => t.source.load(key));
   physicsLoading = false; // only once the world is built
   showStatus();
   return t;

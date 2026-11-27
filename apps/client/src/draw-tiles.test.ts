@@ -5,7 +5,7 @@ import { DrawTiles, FRESH_KEEP_S, nearestStop, STOP_SEARCH, UNHELD_KEEP_S } from
 import { WorldLoader } from './loader';
 import { WorldFiles } from './world-files';
 import { BoundaryGlow } from './boundary-glow';
-import { decodeHere, groundOf, loadTiledSim } from './sim-tiles';
+import { decodeHere, groundOf, loadTiledSim, takingFirst } from './sim-tiles';
 import { tileFiles } from './tile-world.test-util';
 
 const empty = (): TileObjects => ({ lamps: [], trees: [], parked: [], bikes: [], racks: [], shops: [], tramStops: [] });
@@ -137,7 +137,7 @@ test('a tile fetched for drawing is handed to the simulation when it wants it so
   const asked: string[] = [];
   const load = async (key: string) => { asked.push(key); const [ix, iz] = key.split('_').map(Number); return tile(ix!, iz!); };
   tiles.attach(load);
-  const simLoad = tiles.shareWith(load);
+  const simLoad = (key: string) => takingFirst((k) => tiles.take(k), { load }).load(key);
   await tiles.load('1_0');
   await tiles.load('2_0');
   const t = await simLoad('1_0');
@@ -149,4 +149,61 @@ test('a tile fetched for drawing is handed to the simulation when it wants it so
   tiles.prune();
   await simLoad('2_0');
   expect(asked).toEqual(['1_0', '2_0', '1_0', '2_0']);
+});
+
+test('booted as boot.ts wires it: a tile fetched for drawing is handed to the simulation without a second download', async () => {
+  const w = tileFiles();
+  const asked: string[] = [];
+  const fetchFile = async (name: string) => { asked.push(name); return new Response(w.files.get(name)!.slice(0)); };
+  const tiles = new DrawTiles(new ChunkDirectory(w.manifest.chunks));
+  const { sim, source } = await loadTiledSim(fetchFile, undefined, tiles.tap(decodeHere), 12, (key) => tiles.take(key));
+  await sim.tiled!.settled();
+  tiles.attach((key) => source.load(key));
+  expect((await tiles.load('7_0')).lamps.map((l) => l.x)).toEqual([1400]); // drawn ahead of the simulation
+  await new Promise((r) => setTimeout(r, 0)); // (the draw side's request is over: not one the simulation could join)
+  expect(sim.tiled!.loaded('7_0')).toBe(false);
+  await sim.tiled!.ensure([{ x: 1400, z: 0 }], 1000);
+  expect(sim.tiled!.loaded('7_0')).toBe(true);
+  expect(asked.filter((f) => f === 'sim_7_0.bin')).toEqual(['sim_7_0.bin']);
+});
+
+/** A loader over chunks 0_0 (objects only, its tile answered by the test) and 5_0 (GLB, never answered), booted at 0_0. */
+async function pendingLoader() {
+  const m: WorldManifestV3 = {
+    version: 3, origin: { e: 0, n: 0 }, chunkSize: 200, chunks: [entry(0, 0, false), entry(5, 0)], spawn: { x: 100, y: 0, z: 100, heading: 0 }, spawnBike: null,
+    boundary: [], models: [], bikeModels: [], rackModels: [], carModels: [], characterModels: [], datum: 0, farGroundY: 0,
+    mapTiles: { size: 1000, tiles: [], overview: { file: 'map_overview.json', bytes: 1 } }, attribution: '',
+  };
+  vi.stubGlobal('fetch', () => new Promise(() => {}));
+  const tiles = new DrawTiles(new ChunkDirectory(m.chunks));
+  const answers: ((t: SimTile) => void)[] = [];
+  tiles.attach((key) => (key === '0_0' ? new Promise<SimTile>((r) => answers.push(r)) : new Promise(() => {})));
+  const loader = new WorldLoader(new Scene(), new WorldFiles({ version: 1, files: { 'chunk_5_0.glb': { hash: '1'.repeat(32), bytes: 1 } } }, null));
+  await loader.init(() => {}, undefined, undefined, Promise.resolve(m), tiles);
+  expect([...loader.loadedKeys()]).toEqual(['0_0']);
+  const lamps = { ...empty(), lamps: [{ x: 50, y: 3, z: 50 }] };
+  const settle = () => new Promise((r) => setTimeout(r, 0));
+  return { loader, tiles, answer: () => answers.forEach((r) => r(tile(0, 0, lamps))), asked: () => answers.length, lamps, settle };
+}
+
+test('objects that arrive after their chunk was unloaded are not drawn', async () => {
+  const { loader, tiles, answer, settle } = await pendingLoader();
+  loader.update({ x: 1100, z: 100 }, 1e6); // 0_0 unloads while its tile is still on its way
+  expect(loader.loadedKeys().has('0_0')).toBe(false);
+  answer();
+  await settle();
+  expect(tiles.drawn.has('0_0')).toBe(false);
+  expect(tiles.revision).toBe(0);
+});
+
+test('a chunk unloaded and loaded again while its first objects are pending is drawn once, with them, when they come', async () => {
+  const { loader, tiles, answer, asked, lamps, settle } = await pendingLoader();
+  loader.update({ x: 1100, z: 100 }, 1e6);
+  loader.update({ x: 100, z: 100 }, 2e6); // back: 0_0 loads again; its objects are the same request
+  expect(loader.loadedKeys().has('0_0')).toBe(true);
+  expect(asked()).toBe(1);
+  answer();
+  await settle();
+  expect(tiles.drawn.get('0_0')).toEqual(lamps);
+  expect(tiles.revision).toBe(1);
 });

@@ -358,17 +358,27 @@ export function groundNotice(heldS: number, failing: ReadonlyMap<string, { retry
 }
 
 /**
+ * `source` that first asks `take` for a tile somebody else fetched already (DrawTiles.take: a chunk drawn ahead of the
+ * simulation), so that tile is downloaded and decoded once.
+ */
+export function takingFirst(take: (key: string) => SimTile | undefined, source: TileSource): TileSource {
+  return { load: (key) => { const t = take(key); return t ? Promise.resolve(t) : source.load(key); } };
+}
+
+/**
  * The simulation the client starts with: the version 3 manifest, then (WorldSim.create, active 'players') the sim tiles
- * needed around the manifest's spawn and `start` (a ?cam link), the ones wanted around them fetched ahead. Nothing of
- * the whole world: no collision.bin, terrain.bin or transit-collision.bin. fetchFile: WorldFiles.fetch.
+ * needed around the manifest's spawn and `start` (a ?cam link), the ones wanted around them fetched ahead; nothing of
+ * the whole world. fetchFile: WorldFiles.fetch. take: tiles fetched for drawing, taken before `source` downloads
+ * (takingFirst); `source` is the raw download (the draw side fetches through it).
  */
 export async function loadTiledSim(
   fetchFile: (name: string, init?: { signal?: AbortSignal }) => Promise<Response>, start: XZ | undefined, decode: DecodeTile, sliceMs?: number,
+  take?: (key: string) => SimTile | undefined,
 ): Promise<{ sim: WorldSim; manifest: WorldManifestV3; dir: ChunkDirectory; source: ClientTileSource }> {
   const manifest = parseManifestV3(await (await fetchFile(TILE_MANIFEST_FILE)).json());
   const dir = new ChunkDirectory(manifest.chunks);
   const source = new ClientTileSource(async (f, signal) => (await fetchFile(f, { signal })).arrayBuffer(), dir, decode);
   // in slices: the page (name field, loading screen) stays responsive while the colliders are built
-  const sim = await WorldSim.create({ manifest, source }, { active: 'players', sliceMs, streamCity: start ? [start] : [] });
+  const sim = await WorldSim.create({ manifest, source: take ? takingFirst(take, source) : source }, { active: 'players', sliceMs, streamCity: start ? [start] : [] });
   return { sim, manifest, dir, source };
 }
