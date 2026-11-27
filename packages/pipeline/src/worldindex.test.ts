@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promis
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { beginWorldWrite, buildWorldIndex, contentHash, writeWorldIndex } from './worldindex.js';
+import { beginWorldWrite, buildWorldIndex, contentHash, FULL_RUN_FILES, writeWorldIndex } from './worldindex.js';
 
 let dir: string;
 beforeEach(async () => { dir = await mkdtemp(join(tmpdir(), 'worldindex-')); });
@@ -57,5 +57,13 @@ describe('beginWorldWrite', () => {
     await beginWorldWrite(dir, /^transit_.*\.glb$/);
     await beginWorldWrite(join(dir, 'new', 'world'), /^transit_.*\.glb$/);
     expect(await readdir(join(dir, 'new', 'world'))).toEqual([]);
+  });
+
+  it('the full run also removes the old sim tiles and map tiles (their set changes with the world), never map.json', async () => {
+    const files = ['index.json', 'manifest.json', 'manifest3.json', 'map.json', 'map_0_-1.json', 'map_overview.json', 'sim_0_0.bin', 'sim_-3_12.bin', 'terrain.bin', 'collision.bin',
+      'chunk_-1_2.glb', 'model_dom.glb', 'transit_1_2.glb', 'bike_1.glb', 'roadgraph.json'];
+    for (const f of files) await writeFile(join(dir, f), 'x');
+    await beginWorldWrite(dir, FULL_RUN_FILES);
+    expect((await readdir(dir)).sort()).toEqual(['bike_1.glb', 'collision.bin', 'manifest.json', 'manifest3.json', 'map.json', 'roadgraph.json', 'terrain.bin']);
   });
 });

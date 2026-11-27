@@ -37,12 +37,18 @@ export async function writeWorldIndex(dir: string): Promise<WorldIndex> {
 }
 
 /**
- * Before the first write into a world folder: removes its index.json (a folder without a finished run never carries
- * an index: an aborted run leaves none, and the index is written last) and the old GLBs matching `glbs` (the run
- * writes their current set). Creates the folder if needed.
+ * What a full run writes anew and whose set changes with the world: the chunk, model and Stadtbahn GLBs, the sim tiles
+ * and the map tiles (map_<kx>_<kz>.json, map_overview.json; not map.json). beginWorldWrite removes the old ones first.
  */
-export async function beginWorldWrite(dir: string, glbs: RegExp): Promise<void> {
+export const FULL_RUN_FILES = /^((chunk|model|transit)_.*\.glb|sim_-?\d+_-?\d+\.bin|map_.+\.json)$/;
+
+/**
+ * Before the first write into a world folder: removes its index.json (a folder without a finished run never carries
+ * an index: an aborted run leaves none, and the index is written last) and the old files matching `stale` (the run
+ * writes their current set, e.g. FULL_RUN_FILES). Creates the folder if needed.
+ */
+export async function beginWorldWrite(dir: string, stale: RegExp): Promise<void> {
   await mkdir(dir, { recursive: true });
   await rm(join(dir, WORLD_INDEX_FILE), { force: true });
-  for (const file of await readdir(dir)) if (glbs.test(file)) await rm(join(dir, file));
+  for (const file of await readdir(dir)) if (stale.test(file)) await rm(join(dir, file));
 }

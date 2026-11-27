@@ -2,7 +2,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { encodeTerrain, type TerrainGrid } from '@nn/shared';
+import { encodeSimTile, encodeTerrain, type SimTile, type TerrainGrid } from '@nn/shared';
 import { writeWorldIndex } from '../worldindex.js';
 import { compareWorlds } from './compare.js';
 
@@ -103,5 +103,20 @@ describe('compareWorlds', () => {
     expect(r.diffs[0]!.detail).toContain('lamps');
     expect(r.diffs[0]!.detail).not.toContain('chunks');
     expect(r.diffs[0]!.detail).not.toContain('shops');
+  });
+
+  it('explains a sim tile difference by section: terrain heights, collision counts, object counts', async () => {
+    const tile = (h: number, bikes: number, lift: number): SimTile => ({
+      ix: 1, iz: -2, terrain: { ...grid([1, 2, 3, h]), x0: 192, z0: -408 },
+      pieces: [{ x0: 200, z0: -400, size: 100, idx: Uint32Array.from([0, 1, 2]) }], vertices: Float32Array.from([200, 1, -400, 201, 1, -400, 200, 1 + lift, -399]),
+      objects: { lamps: [], trees: [], parked: [], racks: [], shops: [], tramStops: [], bikes: Array.from({ length: bikes }, (_, i) => ({ x: 200 + i, y: 1, z: -400, heading: 0, type: 0, color: 1, down: false })) },
+    });
+    const sa = new Uint8Array(encodeSimTile(tile(4, 2, 0), 1)), sb = new Uint8Array(encodeSimTile(tile(4.05, 3, 0.5), 1));
+    await worlds({ 'sim_1_-2.bin': sa, 'manifest3.json': JSON.stringify({ version: 3, chunks: [1] }) }, { 'sim_1_-2.bin': sb, 'manifest3.json': JSON.stringify({ version: 3, chunks: [2] }) });
+    const r = await compareWorlds(a, b);
+    expect(r.diffs).toEqual([
+      { name: 'manifest3.json', kind: 'different', detail: 'top-level keys differ: chunks' },
+      { name: 'sim_1_-2.bin', kind: 'different', detail: 'terrain: 1 heights differ, max 5 cm; collision: same counts (1 triangles, 3 vertices, 1 pieces), contents differ; bikes: A 2, B 3' },
+    ]);
   });
 });

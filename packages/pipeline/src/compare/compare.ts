@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { NodeIO } from '@gltf-transform/core';
 import { EXTMeshoptCompression } from '@gltf-transform/extensions';
 import { MeshoptDecoder } from 'meshoptimizer';
-import { decodeTerrain, parseWorldIndex, WORLD_INDEX_FILE, worldHash, type WorldIndex } from '@nn/shared';
+import { decodeSimTile, decodeTerrain, parseWorldIndex, WORLD_INDEX_FILE, worldHash, type SimTile, type TerrainGrid, type WorldIndex } from '@nn/shared';
 import { buildWorldIndex } from '../worldindex.js';
 
 export type FileDiff = { name: string; kind: 'missing-a' | 'missing-b' | 'different'; detail?: string };
@@ -55,7 +55,8 @@ function sameIndex(x: WorldIndex, y: WorldIndex): boolean {
 async function explain(name: string, pa: string, pb: string): Promise<string | undefined> {
   try {
     if (name === 'terrain.bin') return explainTerrain(await readFile(pa), await readFile(pb));
-    if (name === 'manifest.json') return explainManifest(await readFile(pa, 'utf8'), await readFile(pb, 'utf8'));
+    if (name === 'manifest.json' || name === 'manifest3.json') return explainManifest(await readFile(pa, 'utf8'), await readFile(pb, 'utf8'));
+    if (/^sim_-?\d+_-?\d+\.bin$/.test(name)) return explainSimTile(await readFile(pa), await readFile(pb), name);
     if (name.endsWith('.glb')) return await explainGlb(await readFile(pa), await readFile(pb));
   } catch (err) {
     return `(could not compare the contents: ${err instanceof Error ? err.message : String(err)})`;
@@ -65,7 +66,10 @@ async function explain(name: string, pa: string, pb: string): Promise<string | u
 
 /** "<n> heights differ, max <d> cm" (heights are stored in whole centimetres), plus header differences. */
 function explainTerrain(a: Buffer, b: Buffer): string {
-  const ta = decodeTerrain(toArrayBuffer(a)), tb = decodeTerrain(toArrayBuffer(b));
+  return explainGrids(decodeTerrain(toArrayBuffer(a)), decodeTerrain(toArrayBuffer(b)));
+}
+
+function explainGrids(ta: TerrainGrid, tb: TerrainGrid): string {
   if (ta.cols !== tb.cols || ta.rows !== tb.rows) return `grid ${ta.cols}×${ta.rows} vs ${tb.cols}×${tb.rows}`;
   const parts: string[] = [];
   for (const k of ['x0', 'z0', 'datum'] as const) if (ta[k] !== tb[k]) parts.push(`${k} ${ta[k]} vs ${tb[k]}`);
@@ -79,6 +83,29 @@ function explainTerrain(a: Buffer, b: Buffer): string {
   }
   if (n > 0 || parts.length === 0) parts.unshift(`${n} heights differ, max ${maxCm} cm`);
   return parts.join('; ');
+}
+
+/**
+ * Per section of two sim tiles what differs: the terrain as explainTerrain, the collision by its counts (triangles,
+ * vertices, pieces), each object kind by its count (or "contents differ" at the same count).
+ */
+function explainSimTile(a: Buffer, b: Buffer, name: string): string {
+  const sa = decodeSimTile(toArrayBuffer(a), name), sb = decodeSimTile(toArrayBuffer(b), name);
+  const parts: string[] = [];
+  if (sa.ix !== sb.ix || sa.iz !== sb.iz) parts.push(`chunk ${sa.ix}_${sa.iz} vs ${sb.ix}_${sb.iz}`);
+  const ga = sa.terrain, gb = sb.terrain;
+  const sameGrid = ga.cols === gb.cols && ga.rows === gb.rows && ga.x0 === gb.x0 && ga.z0 === gb.z0 && ga.datum === gb.datum && ga.heights.every((h, i) => h === gb.heights[i]);
+  if (!sameGrid) parts.push(`terrain: ${explainGrids(ga, gb)}`);
+  const counts = (t: SimTile) => `${t.pieces.reduce((n, p) => n + p.idx.length / 3, 0)} triangles, ${t.vertices.length / 3} vertices, ${t.pieces.length} pieces`;
+  const sameCollision = sa.vertices.length === sb.vertices.length && sa.vertices.every((v, i) => v === sb.vertices[i])
+    && JSON.stringify(sa.pieces.map((p) => [p.x0, p.z0, p.size, [...p.idx]])) === JSON.stringify(sb.pieces.map((p) => [p.x0, p.z0, p.size, [...p.idx]]));
+  if (!sameCollision) parts.push(counts(sa) === counts(sb) ? `collision: same counts (${counts(sa)}), contents differ` : `collision: A ${counts(sa)}, B ${counts(sb)}`);
+  for (const kind of ['lamps', 'trees', 'parked', 'bikes', 'racks', 'shops', 'tramStops'] as const) {
+    const oa = sa.objects[kind], ob = sb.objects[kind];
+    if (oa.length !== ob.length) parts.push(`${kind}: A ${oa.length}, B ${ob.length}`);
+    else if (JSON.stringify(oa) !== JSON.stringify(ob)) parts.push(`${kind}: ${oa.length}, contents differ`);
+  }
+  return parts.length ? parts.join('; ') : 'same decoded contents, different bytes';
 }
 
 /** The top-level keys whose values differ. */
