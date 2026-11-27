@@ -16,6 +16,9 @@ type Field = { ix: number; iz: number; grid: TerrainGrid; collider: RAPIER.Colli
 /** Numeric chunk key (|ix|, |iz| < 32768: ±6500 km). */
 const slot = (ix: number, iz: number): number => (ix + 32768) * 65536 + (iz + 32768);
 const name = (ix: number, iz: number): string => `${ix}_${iz}`;
+/** Whether grid g's samples reach (x, z) (its closed extent; false without a cell). */
+const within = (g: TerrainGrid, x: number, z: number): boolean =>
+  g.cols >= 2 && g.rows >= 2 && x >= g.x0 && x <= g.x0 + g.cols - 1 && z >= g.z0 && z <= g.z0 + g.rows - 1;
 
 /**
  * The terrain as one heightfield per CHUNK_SIZE chunk, added and removed as chunks load (a sim tile's terrain: the
@@ -27,7 +30,8 @@ const name = (ix: number, iz: number): string => `${ix}_${iz}`;
  * which see both fields there; that stays within the noise floor.
  *
  * Heights and normals come from the tile that owns the point (the chunk containing it, Math.floor(x / CHUNK_SIZE)),
- * not from a ring, so two tiles never disagree; a point in a chunk not loaded throws (covers() asks without throwing).
+ * not from a ring, so two tiles never disagree; a point in a chunk not loaded, or beyond its tile's grid (clipped at the
+ * terrain's edge, or 0 × 0), throws (covers() asks without throwing).
  *
  * Sets pw.terrain (every field counts for the stairwell exemption) and pw.contactFilter; a world has either this or
  * createPhysicsWorld's one whole-grid heightfield, not both.
@@ -36,7 +40,12 @@ export class TerrainFields {
   private readonly body: RAPIER.RigidBody;
   private readonly byChunk = new Map<number, Field>();
   private readonly byHandle = new Map<number, Field>();
-  /** Body handle → its field's collider handle, kept from step to step (the hysteresis needs the last owner); and the spare map the next one is built in. */
+  /**
+   * Body handle → its field's collider handle, kept from step to step (the hysteresis needs the last owner); and the
+   * spare map the next one is built in. The owner is history, not state of the simulation: it is in no snapshot, so a
+   * client and the server may pick different owners for a body within FIELD_HYSTERESIS of a chunk line, where both
+   * candidate fields hold the same samples (the ring).
+   */
   private owner = new Map<number, number>();
   private spare = new Map<number, number>();
 
@@ -90,18 +99,22 @@ export class TerrainFields {
     return this.byChunk.has(slot(ix, iz));
   }
 
-  /** Whether heightAt(x, z) answers: the chunk of (x, z) is loaded and has terrain. */
+  /** Whether heightAt(x, z) answers: the chunk of (x, z) is loaded and its tile's grid reaches (x, z). */
   covers(x: number, z: number): boolean {
     const f = this.byChunk.get(slot(Math.floor(x / CHUNK_SIZE), Math.floor(z / CHUNK_SIZE)));
-    return !!f && f.grid.cols > 0 && f.grid.rows > 0;
+    return !!f && within(f.grid, x, z);
   }
 
-  /** The terrain of the tile that owns (x, z): its chunk's. Throws, naming the chunk, if that is not loaded or has no terrain. */
+  /**
+   * The terrain of the tile that owns (x, z): its chunk's. Throws, naming the chunk, if that is not loaded, or its
+   * grid does not reach (x, z): a tile clipped at the terrain's edge, or one without terrain (0 × 0). Never clamps.
+   */
   gridAt(x: number, z: number): TerrainGrid {
     const ix = Math.floor(x / CHUNK_SIZE), iz = Math.floor(z / CHUNK_SIZE);
     const f = this.byChunk.get(slot(ix, iz));
     if (!f) throw new Error(`terrain: chunk ${name(ix, iz)} is not loaded (at ${x}, ${z})`);
     if (f.grid.cols === 0 || f.grid.rows === 0) throw new Error(`terrain: chunk ${name(ix, iz)} has no terrain (at ${x}, ${z})`);
+    if (!within(f.grid, x, z)) throw new Error(`terrain: (${x}, ${z}) is outside chunk ${name(ix, iz)}'s terrain`);
     return f.grid;
   }
 
@@ -113,6 +126,11 @@ export class TerrainFields {
   /** Unit normal of the terrain triangle under (x, z), as terrainNormal on the whole grid. */
   normalAt(x: number, z: number): { x: number; y: number; z: number } {
     return terrainNormal(this.gridAt(x, z), x, z);
+  }
+
+  /** The collider handle of the field that owns dynamic body `body` (as of the last step), or undefined (tests, debugging). */
+  ownerOf(body: number): number | undefined {
+    return this.owner.get(body);
   }
 
   /** The chunk square field handle h answers for (undefined if h is no field). */

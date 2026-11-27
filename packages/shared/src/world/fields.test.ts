@@ -84,6 +84,21 @@ describe('TerrainFields', () => {
     pw.world.free();
   });
 
+  test('a point outside the owning tile’s grid (a tile clipped at the terrain’s edge) throws like a 0 × 0 tile; covers() is false there', async () => {
+    // terrain x, z −50..50: chunk −1_−1's tile is clipped to −50..8, chunk 0_0's to −8..50
+    const { pw, fields } = await fieldsWorld(grid(-50, -50, 101, 101, () => 1));
+    for (const [x, z] of [[-50, -50], [-10, -10], [0, 0], [50, 50], [-50, 8]] as const) {
+      expect(fields.covers(x, z)).toBe(true);
+      expect(fields.heightAt(x, z)).toBeCloseTo(1, 5);
+    }
+    for (const [x, z] of [[-100, -10], [-10, -50.001], [60, 10], [10, 199], [50.001, 0]] as const) {
+      expect(fields.covers(x, z), `${x}, ${z}`).toBe(false);
+      expect(() => fields.heightAt(x, z), `${x}, ${z}`).toThrow(/outside|no terrain/);
+      expect(() => fields.normalAt(x, z)).toThrow(/outside|no terrain/);
+    }
+    pw.world.free();
+  });
+
   test('a chunk without terrain (0 × 0 grid) is loaded but has no field', async () => {
     const pw = await createPhysicsWorld(NO_CITY);
     const fields = new TerrainFields(pw);
@@ -127,17 +142,37 @@ describe('TerrainFields', () => {
     expect(fields.heightAt(0, 50)).toBe(0);
   });
 
-  test('a car resting in a neighbour field’s ring stays up when its own chunk’s field is removed (owner falls back)', async () => {
+  test('a sleeping body resting in a neighbour field’s ring stays up when its own chunk’s field is removed (owner falls back)', async () => {
     const t = grid(-400, -200, 801, 601, () => 0);
     const { pw, fields } = await fieldsWorld(t);
-    // x = 2: chunk 0, within chunk −1's ring (it reaches x = 8)
-    const car = new Vehicle(pw, { x: 2, z: 50, heading: 0, y: 0 });
-    for (let i = 0; i < 240; i++) pw.step();
-    const y0 = car.pose().y;
+    const R = pw.rapier;
+    // x = 2: chunk 0, within chunk −1's ring (it reaches x = 8); a box resting on the ground, owned by chunk 0's field
+    const box = pw.world.createRigidBody(R.RigidBodyDesc.dynamic().setTranslation(2, 0.5, 50));
+    pw.world.createCollider(R.ColliderDesc.cuboid(0.5, 0.5, 0.5), box);
+    for (let i = 0; i < 600 && !box.isSleeping(); i++) pw.step();
+    expect(box.isSleeping()).toBe(true);
+    const own = fields.ownerOf(box.handle);
+    expect(own !== undefined && pw.terrain!.area!(own)!.x0).toBe(0);
+    const y0 = box.translation().y;
     fields.remove(0, 0);
-    car.chassis.wakeUp();
-    for (let i = 0; i < 120; i++) pw.step();
-    expect(Math.abs(car.pose().y - y0)).toBeLessThan(0.02);
+    // the next owner pass sees it asleep with its owning field gone (the removal wakes it inside that step): it gets no
+    // owner, as its chunk has no field, so every field under it counts from then on. Kept, the dead handle would filter
+    // out every field for it. (Rapier solves the step it wakes in with the contacts from when it fell asleep, so that one
+    // step looks the same either way: the owner is what tells them apart.)
+    pw.step();
+    expect(box.isSleeping()).toBe(false);
+    expect(fields.ownerOf(box.handle)).toBeUndefined();
+    // and woken by an impulse later on, it stays up
+    for (let i = 0; i < 600 && !box.isSleeping(); i++) pw.step();
+    box.applyImpulse({ x: 0, y: 0.5, z: 0 }, true);
+    let low = y0;
+    for (let i = 0; i < 120; i++) {
+      pw.step();
+      low = Math.min(low, box.translation().y);
+    }
+    expect(y0 - low).toBeLessThan(0.02);
+    expect(Math.abs(box.translation().y - y0)).toBeLessThan(0.02);
+    pw.world.free();
   });
 
   test('adding and removing a field is cheap, and so is the owner hook with 200 cars (FIELDS_REPORT=1 prints the numbers)', async () => {
