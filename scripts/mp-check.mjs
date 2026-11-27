@@ -26,7 +26,9 @@ const lag = args.includes('--lag');
 const base = args.find((a) => !a.startsWith('--')) ?? 'http://localhost:5173/';
 const HANG_MS = 15 * 60_000;
 const STALL_MS = 10_000;
-const STEPS = { enter: 300, engine: 300, drive: 1800, stop: 900, exit: 300, tele: 300, mount: 300, ride: 900, see: 300, join: 600 };
+// engine: the ignition needs about 242 client steps (84 ticks of starting plus the boarding walk); the server counts its own
+// ticks, so a busy machine can take more client steps than that
+const STEPS = { enter: 300, engine: 450, drive: 1800, stop: 900, exit: 300, tele: 300, mount: 300, ride: 900, see: 300, join: 600 };
 const LAG_STEPS = 1200; // 20 s
 const P95_MAX = 0.2;
 const JUMP_MAX = 1;
