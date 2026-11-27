@@ -16,9 +16,8 @@ npm run typecheck
 `npm run pipeline` prüft zuerst `data/raw` gegen `data/raw.lock.json` und lädt, was fehlt oder nicht passt, aus dem
 öffentlichen Spiegel (ohne Zugangsdaten; beim ersten Mal 328 MB, entpackt 1,9 GB). Overpass, opengeodata.nrw.de und
 download.vrs.de fragt ein normaler Lauf nie. Ein Lauf dauert etwa 5,6–7,5 Minuten und braucht höchstens 4 GB
-Arbeitsspeicher (gemessen ≈ 2,1 GB Spitze mit vorhandenem Gebäude-Cache; wird der Cache neu gebaut, 2,1–2,6 GB; Node
-läuft mit `--max-old-space-size=4096`). Das Gelände liegt nie als ganzes Raster im Speicher: Seine Fassungen T0–T3 sind Dateien
-im Format von `terrain.bin` in einem eigenen Arbeitsordner je Lauf (`data/cache/terrain/<pid>-<zufall>/`, am Ende des
+Arbeitsspeicher (gemessen ≈ 2,3 GB Spitze mit vorhandenem Gebäude-Cache; Node läuft mit `--max-old-space-size=4096`). Das Gelände liegt nie als ganzes Raster im Speicher: Seine Fassungen T0–T3 sind
+Geländedateien (`terrain/file.ts`) in einem eigenen Arbeitsordner je Lauf (`data/cache/terrain/<pid>-<zufall>/`, am Ende des
 Laufs gelöscht, auch bei einem Fehler; nach einem Abbruch räumt der nächste Lauf den Ordner weg), gelesen über kleine
 Fenster und Punktabfragen. Der Arbeitsordner belegt während eines Laufs bis zu ≈ 0,3 GB auf der Platte (die vier
 Geländefassungen zu je ≈ 75 MB beim heutigen Spielgebiet, danach nur noch T3; wächst linear mit der Fläche). Gebäude werden in `data/cache/buildings/`
@@ -26,16 +25,43 @@ zwischengespeichert und neu gebaut, sobald sich Rohdaten, Gelände oder der Code
 Fahrten aus dem Fahrplan (`data/cache/gtfs-trips.json`, auch abhängig vom Spielgebiet). Ist der Spiegel nicht
 erreichbar, versucht es die Pipeline dreimal und bricht dann mit „mirror unreachable … try again later“ ab: später
 erneut starten, **nicht** `npm run raw:update`. Die letzte Zeile eines Laufs nennt den Welt-Hash (`world hash …`).
-Während eines Laufs hat der Zielordner keine `index.json`; ein abgebrochener Lauf hinterlässt keine.
+Während eines Laufs hat der Zielordner keine `index.json`; ein abgebrochener Lauf hinterlässt keine. Dateien des
+Formats vor den Kacheln (`collision.bin`, `terrain.bin`, `transit-collision.bin`, `map.json`, `manifest3.json`) löscht
+ein voller Lauf aus dem Zielordner.
 
 ```
 npm run pipeline -- --out <ordner>                   # Welt woanders hin schreiben (unbekannte Argumente: Exit 2)
-npm run transit -- [--out <ordner>]                  # nur die Stadtbahn neu, in eine Welt, die der letzte volle Lauf schrieb
 npm run world:compare -- <ordnerA> <ordnerB>         # zwei Welten Datei für Datei vergleichen (Exit 0 = gleich)
 node scripts/pipeline-peak.mjs [--max <MB>] --       # Pipeline mit Laufzeit und Spitzen-Speicher (Exit 1 über --max)
 ```
 
-Die Pipeline ist deterministisch: Dieselben Rohdaten ergeben Byte für Byte dieselbe Welt (denselben Welt-Hash).
+Die Pipeline ist deterministisch: Dieselben Rohdaten ergeben Byte für Byte dieselbe Welt (denselben Welt-Hash). Die
+Stadtbahn allein lässt sich nicht mehr neu bauen: Ihre Kollision steckt mit der der Stadt in den Kacheln, also immer
+ein voller Lauf.
+
+### Die Welt
+
+Die Stadt ist in Chunks von 200 × 200 m geteilt. Ein voller Lauf schreibt in den Weltordner:
+
+- `manifest.json`: was für die ganze Welt gilt (Ursprung, Spawn, Grenze mit Höhen, Modelle, Stadtbahn, Karten-Kacheln)
+  und das Chunk-Verzeichnis: je Chunk seine Dateien und die Zahl seiner Autos, Räder und Laternen (daraus die IDs);
+- `sim_<ix>_<iz>.bin`: je Chunk die Kachel der Simulation – Gelände (mit 8 m Rand), Kollision (Stadt und Stadtbahn,
+  fertig zerlegt), Laternen, Bäume, Autos, Räder, Ständer, Läden und Haltestellen mit ihrer fertigen Lage. Server und
+  Client lesen dieselben Kacheln; der Server alle beim Start, der Client die um den Spieler;
+- `chunk_<ix>_<iz>.glb`, `model_*.glb`, `transit_<ix>_<iz>.glb`: was gezeichnet wird;
+- `map_<kx>_<kz>.json` (1 km) und `map_overview.json`: die Karte (Minikarte, Straßenname, große Karte);
+- die Fahrzeug-, Ständer- und Figurenmodelle, `roadgraph.json` und zuletzt `index.json` (Hash jeder Datei).
+
+Gibt es Dateien des Formats vor den Kacheln noch in einem Weltordner, gehören sie zu einer alten Welt.
+
+### Prüfungen im Browser
+
+Die Skripte in `scripts/` steuern das Spiel in Chromium ohne Fenster gegen einen laufenden Dev-Server (`npm run dev`,
+Basis-URL als erstes Argument, Standard `http://localhost:5173/`; Einzelheiten im Kopf jedes Skripts). Sie lesen
+Spawn, Autos, Räder und Stadtbahn aus `manifest.json` und den Kacheln (`scripts/world-read.mjs`):
+`drive-check`, `ride-check`, `heli-check`, `transit-check`, `ride-along-check`, `touch-check` (Telefon),
+`pop-in-check` (Download vor dem Start, längster Frame beim Flug), `fly-teleport-check`, sowie mit dem Spielserver
+`mp-check`, `chat-check` und `restart-check`. Auf dem Mac `NN_ANGLE=metal` setzen.
 
 ### Rohdaten
 
@@ -74,13 +100,13 @@ npm run pipeline
 docker build -f apps/server/Dockerfile -t nippes-nights .
 ```
 
-Fehlt `apps/client/public/world/` (oder darin `index.json`, `manifest3.json` oder die Kacheln `sim_*.bin`), bricht der
+Fehlt `apps/client/public/world/` (oder darin `index.json`, `manifest.json` oder die Kacheln `sim_*.bin`), bricht der
 Build mit einer klaren Meldung ab. `.dockerignore` darf den Ordner nicht ausschließen.
 
 Das Build-Argument `WORLD_FILES` bestimmt, wie viel Welt ins Image kommt:
 
 - `full` (Standard): die ganze Welt; der Server liefert sie selbst unter `/world/` aus.
-- `server`: nur die Dateien, die der Server lädt (`index.json`, `manifest3.json` und je Chunk die Kachel
+- `server`: nur die Dateien, die der Server lädt (`index.json`, `manifest.json` und je Chunk die Kachel
   `sim_<ix>_<iz>.bin`). Die Browser laden die Welt dann aus dem Objektspeicher (`WORLD_URL`, siehe
   „Welt im Objektspeicher“). Deutlich kleineres Image; ohne `WORLD_URL` startet es nicht (der Server meldet, dass
   Weltdateien aus `index.json` fehlen).

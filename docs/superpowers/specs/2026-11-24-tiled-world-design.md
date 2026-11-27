@@ -157,8 +157,8 @@ wird sie nicht neu gebaut. Der Vermerk liegt lokal unter `data/cache/` und – m
   `worlds/<hash>.json` zuletzt); lokal bleiben nur die Dateien, die der Server braucht. Bereits gebaute Kacheln werden
   nicht heruntergeladen, außer den Server-Dateien.
 
-**`--transit-only`** bleibt als schneller Weg erhalten, solange der normale Lauf mit unveränderten Eingaben länger
-als eine Minute braucht; danach entfällt die Sonderform.
+**`--transit-only`** ist mit Stufe 2 entfallen (siehe dort): Die Kollision der Stadtbahn steckt mit der der Stadt
+in den `sim`-Kacheln, ein Neubau der Stadtbahn allein müsste die ganze Kollision und das Gelände vorhalten.
 
 ## Das Weltformat
 
@@ -173,8 +173,8 @@ Dazu Kartenkacheln in gröberem Raster (Vorschlag 1 km) plus eine Übersicht fü
 Modelle (Autos, Räder, Figuren, Ersatzgebäude, Stadtbahn) wie heute, `manifest.json` und `index.json`.
 
 **`sim_ix_iz.bin`** (versioniert, Abschnitte überspringbar):
-- **Gelände:** Höhen des Chunks im 1-m-Raster einschließlich der gemeinsamen Randzeile und -spalte, auf 1 cm
-  quantisiert. Die dekodierten Höhen sind dieselben wie heute in `terrain.bin`.
+- **Gelände:** Höhen des Chunks im 1-m-Raster mit 8 Rasterpunkten Rand auf jeder Seite (217 × 217, D1 in Stufe 2),
+  auf 1 cm quantisiert. Die dekodierten Höhen sind dieselben wie vorher in `terrain.bin`.
 - **Kollision:** die Dreiecke dieses Chunks, fertig aufbereitet (ohne flächenlose Dreiecke, große unterteilt, in
   Stücke bis höchstens 1500 Dreiecke zerlegt – das erledigt heute `createPhysicsWorld` beim Laden für die ganze
   Stadt). Die Kollision der Stadtbahn ist enthalten; `transit-collision.bin` entfällt.
@@ -231,7 +231,8 @@ Gelände):
 Figur, Rad und Auto darüber ohne Ruck laufen, ist vor dem Rest zu klären: Ein Versuch am Anfang von Baustufe 2
 fährt und geht aufgezeichnete Eingaben über Kachelgrenzen und vergleicht mit der heutigen Welt aus einem Höhenfeld.
 Abweichung höchstens die Toleranz der Vorhersage (1 cm, 0,002 rad). Trägt die einfache Lösung nicht, entscheidet der
-Umsetzende zwischen überlappenden Feldern und einem mitwandernden Fenster und hält das Ergebnis hier fest.
+Umsetzende zwischen überlappenden Feldern und einem mitwandernden Fenster und hält das Ergebnis hier fest. *(Ergebnis
+und geänderte Toleranz: „Umgesetzt“ bei Stufe 2, D1 und D2.)*
 
 ## Client
 
@@ -274,7 +275,7 @@ dem Schreiben freigegeben; geplant wird global auf leichten Daten. Rohdaten komm
 **Prüfstein: Die erzeugte Welt ist Datei für Datei bytegleich mit der Referenzwelt** – das ist die heutige Welt,
 gebaut aus demselben Rohdatenstand, ergänzt um den Fahrplan mit festen Stichtagen. Spitzen-RAM unter 4 GB. Client
 und Server ändern sich nicht. „Nur Geändertes bauen“ gehört noch nicht dazu (Stufe 3); `--transit-only` bleibt bis
-dahin.
+dahin *(entfallen schon mit Stufe 2)*.
 
 *Beim Planen geändert (24.11.2026):* In dieser Stufe bleiben das Gelände ein Raster im Speicher (152 MB beim
 heutigen Gebiet) und die Kollision ein globaler Schritt. Die kachelweise Erzeugung des Geländes („Gelände in
@@ -288,6 +289,65 @@ ist.
 Die Pipeline schreibt das neue Format; die alten Sammeldateien entfallen. Client und Server benutzen die gemeinsame
 Schicht. Der Server lädt in dieser Stufe noch alle Kacheln beim Start (aktive Menge = alles) – so ändert sich sein
 Verhalten nicht, und der Vergleich mit vorher bleibt möglich. Der Versuch zur Nahtlosigkeit steht am Anfang.
+
+*Umgesetzt (27.11.2026):* Die Pipeline schreibt nur noch das Kachelformat: je Chunk `sim_<ix>_<iz>.bin` (Gelände,
+Kollision samt Stadtbahn, Objekte mit fertiger Lage), Kartenkacheln `map_<kx>_<kz>.json` (1 km) und
+`map_overview.json`, `manifest.json` in Version 3 mit dem Chunk-Verzeichnis. `collision.bin`, `terrain.bin`,
+`transit-collision.bin` und `map.json` entfallen; ein voller Lauf löscht sie (und das Zwischen-`manifest3.json`) aus
+einem alten Weltordner. Client und Server laufen nur noch auf den Kacheln über dieselbe Schicht (`TiledWorld`,
+`TerrainFields`, Kachelquelle, aktive Menge); `WorldAssets`, das Manifest der Version 2, die Physikwelt aus einem
+Höhenfeld und `CityTiles` sind entfernt, ein Test prüft das an den Quellen. Der Server lädt alle Kacheln beim Start.
+`--transit-only` ist entfallen: Die Kollision der Stadtbahn wird mit der der Stadt gemeinsam aufbereitet und auf die
+Kacheln verteilt; ein korrekter Neubau der Stadtbahn allein müsste die ganze Kollision und das Gelände
+zwischenspeichern – genau die Dateien dieser Stufe – und jede berührte Kachel neu schreiben (der alte Modus war schon
+nicht bytegleich mit einem vollen Lauf). Entscheidungen:
+- **D1 Nähte:** Gemeinsame Randpunkte allein genügen nicht (ein Autoboden über der Naht ruckt bis 18,7 cm / 178 mrad,
+  abhängig von der Ladereihenfolge). Jedes Höhenfeld reicht 8 Rasterpunkte über seinen Chunk hinaus (217 × 217), und
+  jeder bewegliche Körper hat Kontakt mit genau einem Feld: dem des Chunks seines Mittelpunkts, gewechselt 3 m hinter
+  der Grenze (Kontakt-Hook; `PhysicsWorld.step` übergibt dafür eine Ereignis-Queue).
+- **D2 Toleranz:** 1 cm / 0,002 rad sind auch ohne Naht nicht in jedem Fall erreichbar (dasselbe eine Feld, anders
+  zentriert, weicht beim Rad mit 40 km/h bis 58,7 cm ab). Der bleibende Naht-Test lässt einen Fall innerhalb der
+  Toleranz oder innerhalb des doppelten gemessenen Rauschbodens zu. Entscheidend ist, dass Client und Server dieselben
+  Felder bauen – aus denselben Kacheln.
+- **D3 Geländekodierung:** Eine Kachel speichert den `base` der Geländedatei (float64) und uint16 cm wie vorher
+  `terrain.bin`; die Höhen dekodieren also bitgleich. Das Raster ist schon das absolute Zentimeterraster. Die Bytes
+  einer Kachel hängen damit vom globalen `base` ab; „Unabhängigkeit von der Fläche“ gilt für die dekodierte Kachel.
+  Ein `base` je Kachel (Bytestabilität fürs inkrementelle Bauen) entscheidet Stufe 3.
+- **D4** Die Verfeinerung der Bordsteine bleibt ein globaler Schritt; ihre Dreiecke kommen danach nach Schwerpunkt in
+  die Chunks. **D5** Die Aufbereitung der Kollision (flächenlose Dreiecke weg, große unterteilt, 100-m-Stücke, dichte
+  geteilt) ist ein reines Modul in `packages/shared`, das die Pipeline aufruft. 260 von 5,5 Mio. Dreiecken werden erst
+  durch die 1-cm-Rundung der Kachel flächenlos und entfallen; Client und Server lesen beide die Kacheln.
+- **D6** Die Lage der Objekte rechnet die Pipeline mit denselben Funktionen wie vorher der Server (`heightAt`,
+  `parkedPose`, `surfaceBelow` gegen eine Rapier-Welt aus dem Chunk und seinen acht Nachbarn). Positionen stehen in
+  Millimetern (int32), Winkel als float32.
+- **D7 IDs:** Summe der Anzahlen aller Chunks davor im Verzeichnis (nach `iz`, dann `ix`) plus Index im Chunk; das
+  Lastenrad am Spawn nennt das Manifest (`spawnBike`). Eine ID, deren Chunk nicht geladen und deren Objekt nicht
+  verstellt ist, ist „unbekannt“ (nicht die Lage aus der Kachel); unbekannte verstellte Objekte holt der Client über
+  ihre Heimatkachel.
+- **D8** Altes und neues Format standen von Aufgabe 3 bis zur letzten Aufgabe nebeneinander, sodass das Spiel nach
+  jeder Aufgabe lief.
+- Chunks jenseits des Geländes bekommen Kacheln mit 0 × 0-Gelände (30 nur mit Laternen, einer nur mit Kollision).
+  Die Grenzwände entstehen je Chunk aus dessen Gelände (Höhen nur an den Ringpunkten ließen Lücken bis 2,75 m).
+  `GROUND_MARGIN` 48 m (schnellstes Fahrzeug × längste Wiederholung + Reichweite), Zeitlimit eines Kachel-Downloads
+  20 s, `/healthz` antwortet mit 503 und `loading: true`, bis die Welt geladen ist.
+- Client: Gezeichnet werden die Chunks, deren GLB geladen ist; für ihre Objekte wird die ganze Kachel geholt (die
+  Objekte sind ≈ 2 % davon; eine eigene Objektdatei je Chunk ist ein Vorschlag für später). Die Kartenübersicht
+  enthält alle befahrbaren Straßen, Grünflächen und Plätze (keine Gebäude und Fußwege); die große Karte wechselt ab
+  0,5 px/m auf die Kacheln.
+- Bekannt und bis Stufe 3 hingenommen: `syncState` des Raums prüft jeden dritten Tick jede Auto- und Rad-ID und ist
+  über die nach ID geführten Pools langsamer (Tick-p95 ohne Spieler +1…1,5 ms; unter Last kein Rückschritt). Das
+  steht am Anfang von Stufe 3 („keine Schleife über die Welt“).
+
+Gemessen (Entwicklungsrechner; „vorher“ = Stand vor Stufe 2, aus den Berichten der Aufgaben übernommen, nicht neu
+gemessen): Download vor dem Start (Weltdateien) ≈ 216 MB → 41 MB. JS-Heap nach dem Flug (38 m/s, nach einer
+Speicherbereinigung) 272–276 MB bei niedriger Qualität, 387–388 MB bei hoher; zwei Flüge nacheinander über dieselbe
+Strecke wachsen nicht (276 → 272 MB, 388 → 387 MB). Server: Start 6,2–6,6 s → 6,4 s, RSS im Leerlauf ≈ 1,8 GB →
+1,70 GB, Tick-p95 mit 60 Bots 11,80 ms → 13,2 / 13,9 ms (zwei Läufe; nach Aufgabe 7 waren es 11,04 ms – der Anstieg ist nicht untersucht, das Budget von 16,7 ms hält). Pipeline ≈ 2,1 GB / 350–400 s → 2,33 GB / 446 s. Welt
+1166 Dateien / 1664 MiB → 2290 Dateien / 1686 MiB (davon 1046 `sim`-Kacheln 192 MiB, 82 Kartendateien 19 MiB);
+Welt-Hash `3803f144a4b7`. Alle Chunk-, Modell- und Stadtbahn-GLBs sind bytegleich mit der letzten Welt im alten
+Format (`4f2df36c7e41`). Ein Flug bei niedriger Qualität hat ein Bild über 50 ms (65 ms, das erste Zeichnen eines
+Stadt-GLBs, schon vorher so); bei hoher Qualität zeichnet der Headless-Browser nur ≈ 11 Bilder/s, dort ist das
+50-ms-Maß nicht auswertbar.
 
 **Stufe 3 – Server lädt nach Spielern; nur Geändertes bauen.**
 Aktive Menge um Spieler, keine Schleifen über die Welt, Laden in Zeitscheiben. Die Pipeline überspringt Gebautes

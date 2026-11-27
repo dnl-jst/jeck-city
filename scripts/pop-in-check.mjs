@@ -1,4 +1,4 @@
-// Usage: node scripts/pop-in-check.mjs [baseUrl] [--speed m/s] [--seconds s] [--quality level]
+// Usage: node scripts/pop-in-check.mjs [baseUrl] [--speed m/s] [--seconds s] [--quality level] [--flights n]
 // Measures how many world chunks arrive only after they have come into view. Flies the dev camera in headless
 // Chromium (?offline=1: no server session) in a straight line through the middle of the world at the helicopter's top
 // speed and compares, for every chunk, the moment its nearest point comes within the view distance of the camera with
@@ -10,7 +10,9 @@
 // frames, how many took longer than 50 ms and which of those had a sim tile built in them (the free-fly camera pulls
 // the sim tiles along, as a helicopter would), the sim tiles built and their build times, the sim tiles downloaded
 // (simulated, or only drawn: their objects), what is drawn at the end (__nnDraw: shop sign atlases alive, instance
-// buffers) and the JS heap after it.
+// buffers) and the JS heap after it. --flights n (default 1): flies the same line n times in the same page (back to the
+// start between them) and prints the JS heap after each flight after a garbage collection: a heap that keeps growing
+// from one flight to the next at the same place would be a leak.
 import { chromium } from 'playwright';
 import { browserArgs } from './browser-args.mjs';
 import { openWorld } from './world-read.mjs';
@@ -24,6 +26,7 @@ const base = argv.find((a, i) => !a.startsWith('--') && !argv[i - 1]?.startsWith
 const speed = Number(opt('speed', 38));
 const seconds = Number(opt('seconds', 50));
 const quality = opt('quality', 'low');
+const flights = Number(opt('flights', 1));
 /** Day view distance (m) per quality level (apps/client/src/quality.ts). */
 const VIEW = { high: 650, medium: 450, low: 300, minimal: 280 };
 const view = VIEW[quality];
@@ -44,7 +47,7 @@ const length = speed * seconds;
 const x0 = midX - length / 2;
 console.log(`flying ${length.toFixed(0)} m east at ${speed} m/s through z = ${midZ.toFixed(0)}, ${quality} quality (view ${view} m)`);
 
-const browser = await chromium.launch({ args: [...browserArgs, '--enable-precise-memory-info'] });
+const browser = await chromium.launch({ args: [...browserArgs, '--enable-precise-memory-info', '--js-flags=--expose-gc'] });
 const page = await browser.newPage({ viewport: { width: 1280, height: 720 } });
 page.on('pageerror', (e) => console.error('page error:', e.message));
 // (the default buffer of 250 entries would drop downloads of the boot: the dev server serves every module on its own)
@@ -185,6 +188,36 @@ try {
   const mb = flown.reduce((sum, d) => sum + d.mb, 0);
   console.log(`downloads during the flight: ${flown.length} chunks, ${mb.toFixed(0)} MB uncompressed, ${(mb / (seconds + 3)).toFixed(1)} MB/s; ` +
     `one chunk took ${median(flown.map((d) => d.s)).toFixed(1)} s (median), ${Math.max(0, ...flown.map((d) => d.s)).toFixed(1)} s at worst`);
+
+  // the JS heap after a garbage collection, after the first flight and after each further one along the same line
+  const collected = () => page.evaluate(async () => {
+    for (let k = 0; k < 3; k++) { window.gc?.(); await new Promise((r) => setTimeout(r, 300)); }
+    return performance.memory ? performance.memory.usedJSHeapSize : null;
+  });
+  const heaps = [await collected()];
+  for (let n = 2; n <= flights; n++) {
+    const over50 = await page.evaluate(async ([x0, z, height, speed, seconds]) => {
+      window.__nnFlyTo(x0, height, z, 90, -15);
+      await new Promise((r) => setTimeout(r, 8000)); // (back at the start: its chunks arrive again)
+      const t0 = performance.now();
+      let last = t0, over = 0;
+      await new Promise((done) => {
+        const frame = () => {
+          const now = performance.now(), t = (now - t0) / 1000;
+          if (now - last > 50) over++;
+          last = now;
+          window.__nnFlyTo(x0 + Math.min(t, seconds) * speed, height, z, 90, -15);
+          if (t < seconds + 3) requestAnimationFrame(frame);
+          else done();
+        };
+        frame();
+      });
+      return over;
+    }, [x0, midZ, HEIGHT, speed, seconds]);
+    heaps.push(await collected());
+    console.log(`flight ${n}: ${over50} frames longer than 50 ms`);
+  }
+  if (heaps[0] !== null) console.log(`JS heap after a garbage collection, after flight 1${flights > 1 ? `…${flights}` : ''}: ${heaps.map((h) => `${(h / 1e6).toFixed(0)} MB`).join(', ')}`);
 } finally {
   await browser.close();
 }
