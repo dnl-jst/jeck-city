@@ -62,6 +62,8 @@ class FakeNet {
   private lastBikes = new Map<string, BikePose>();
   /** Cars left out of the snapshots (as if out of the client's interest). */
   hiddenCars = new Set<number>();
+  /** Lying lamps added to the slow state (as if knocked over by someone else), by id. */
+  extraLamps = new Map<number, Pose>();
 
   constructor(readonly server: WorldSim, private readonly oneWayMs: number) {
     const net = this;
@@ -163,6 +165,7 @@ class FakeNet {
     this.lastCars = cars;
     const lamps = new Map<string, unknown>();
     for (const i of s.lampsDown()) if (s.lampState(i) === 'lying') lamps.set(String(i), s.props.lampPose(i));
+    for (const [i, p] of this.extraLamps) lamps.set(String(i), p);
     // likewise a bike's pose: when the entry appears and while it is unridden and not rolling
     const bikes = new Map<string, BikePose & { rider: number }>(), rolling = new Set(s.bikes.awake());
     s.bikes.ids().forEach((i) => {
@@ -654,8 +657,8 @@ describe('remoteList', () => {
 
 describe('OnlineSession on tiles (a players client of an all server)', () => {
   /** Server: every chunk of the strip; client: active players, tiles from a source that answers only while open. */
-  async function tiled(at: { x: number; z: number }) {
-    const w = tileFiles(), dir = new ChunkDirectory(w.manifest.chunks);
+  async function tiled(at: { x: number; z: number }, plan = stripPlan()) {
+    const w = tileFiles(plan), dir = new ChunkDirectory(w.manifest.chunks);
     let open = true;
     const waiting: (() => void)[] = [];
     const read = async (f: string) => {
@@ -663,7 +666,7 @@ describe('OnlineSession on tiles (a players client of an all server)', () => {
       if (!open && f !== 'sim_7_0.bin') await new Promise<void>((r) => waiting.push(r));
       return w.files.get(f)!.slice(0);
     };
-    const server = await WorldSim.create(fixtureWorld(stripPlan()), { active: 'all' });
+    const server = await WorldSim.create(fixtureWorld(plan), { active: 'all' });
     const client = await WorldSim.create({ manifest: w.manifest, source: new ClientTileSource(read, dir, decodeHere) }, { active: 'players', streamCity: [at] });
     server.addPlayer(ME, at);
     client.addPlayer(ME, at);
@@ -683,17 +686,99 @@ describe('OnlineSession on tiles (a players client of an all server)', () => {
 
   /** Frames of ~16 ms for `ms`, the streamer updated and pending promises run between them. */
   async function frames(t: Awaited<ReturnType<typeof tiled>>, ms: number, rnd: () => number, input: () => PlayerInput = () => N) {
-    const out: { held: boolean; steps: number; x: number; y: number; mode: string }[] = [];
+    const out: { held: boolean; steps: number; x: number; y: number; mode: string; events: SimEvent[] }[] = [];
     const end = t.net.t + ms;
     while (t.net.t < end) {
-      play(t.net, t.session, 16, input, rnd);
+      const events = play(t.net, t.session, 16, input, rnd).flatMap((f) => f.events);
       t.streamer.update();
       await new Promise((r) => setTimeout(r, 0));
       const p = t.client.player(ME);
-      out.push({ held: t.session.held, steps: t.session.steps, x: p.pos.x, y: p.pos.y, mode: p.mode });
+      out.push({ held: t.session.held, steps: t.session.steps, x: p.pos.x, y: p.pos.y, mode: p.mode, events });
     }
     return out;
   }
+
+  /** The dev teleport on the server (a fresh figure at p); the client follows with its correction. */
+  const teleport = (t: Awaited<ReturnType<typeof tiled>>, p: { x: number; z: number }) => {
+    t.server.removePlayer(ME);
+    t.server.addPlayer(ME, p);
+  };
+  const near = (a: { x: number; y: number; z: number } | undefined, b: { x: number; y: number; z: number }) =>
+    a ? Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z) : Infinity;
+  /** The strip with a second bike at (1400, −20), in chunk 7_0 with car 2 and lamp 1. */
+  const farBike = () => {
+    const a = stripPlan();
+    a.bikes.push({ x: 1400, z: -20, heading: 0, type: 0, color: 0xcc3333 });
+    return a;
+  };
+
+  test('a car someone parked here before we joined, from a chunk we never loaded: adopted, where the server has it, with a body', async () => {
+    const t = await tiled({ x: 0, z: -40 });
+    const car = t.w.ids.car(2); // home at x = 1400 (chunk 7_0)
+    t.server.cars.place(car, { ...t.server.cars.pose(car)!, x: 60, z: -50 });
+    for (let k = 0; k < 60; k++) t.server.step(new Map());
+    await frames(t, 1500, prng(31));
+    expect(t.client.tiled!.loaded('7_0')).toBe(false);
+    expect(t.wanted).toContain(`car:${car}`);
+    expect(t.client.cars.has(car)).toBe(true);
+    const s = t.server.cars.vehicle(car)!.pose();
+    expect(near(t.client.cars.vehicle(car)?.pose(), s)).toBeLessThan(0.05);
+  }, 120_000);
+
+  test('a car resting where we have no ground, its home far away too: placed where the server has it once its home chunk loads, not at home', async () => {
+    const t = await tiled({ x: 0, z: -40 });
+    const car = t.w.ids.car(2);
+    t.server.cars.place(car, { ...t.server.cars.pose(car)!, x: 800, z: -50 }); // chunk 4_−1, far from both
+    const rnd = prng(32);
+    await frames(t, 500, rnd);
+    expect(t.client.cars.has(car)).toBe(false);
+    teleport(t, { x: 1380, z: -40 });
+    await frames(t, 3000, rnd);
+    expect(t.client.tiled!.loaded('7_0')).toBe(true);
+    expect(t.client.player(ME).pos.x).toBeGreaterThan(1300);
+    expect(near(t.client.cars.pose(car), t.server.cars.pose(car)!)).toBeLessThan(0.05);
+    expect(t.client.cars.vehicle(car)).toBeNull(); // (no ground under it here)
+  }, 120_000);
+
+  test('a bike someone left here before we joined, from a chunk we never loaded: adopted, where the server has it, with a body', async () => {
+    const t = await tiled({ x: 0, z: -40 }, farBike());
+    const bike = t.w.ids.bike(1);
+    t.server.bikes.place(bike, { ...t.server.bikes.pose(bike)!, x: 30, z: -50, heading: 1 }); // (within the 60 m of bike bodies)
+    for (let k = 0; k < 60; k++) t.server.step(new Map());
+    await frames(t, 1500, prng(33));
+    expect(t.client.tiled!.loaded('7_0')).toBe(false);
+    expect(t.wanted).toContain(`bike:${bike}`);
+    expect(t.client.bikes.has(bike)).toBe(true);
+    expect(t.client.bikes.body(bike)).toBeDefined();
+    expect(near(t.client.bikes.pose(bike), t.server.bikes.pose(bike)!)).toBeLessThan(0.05);
+  }, 120_000);
+
+  test('a bike resting where we have no ground: placed where the server has it once its home chunk loads, not at home', async () => {
+    const t = await tiled({ x: 0, z: -40 }, farBike());
+    const bike = t.w.ids.bike(1);
+    t.server.bikes.place(bike, { ...t.server.bikes.pose(bike)!, x: 800, z: -50, heading: 1 });
+    const rnd = prng(34);
+    await frames(t, 500, rnd);
+    expect(t.client.bikes.has(bike)).toBe(false);
+    teleport(t, { x: 1380, z: -40 });
+    await frames(t, 3000, rnd);
+    expect(t.client.tiled!.loaded('7_0')).toBe(true);
+    expect(near(t.client.bikes.pose(bike), t.server.bikes.pose(bike)!)).toBeLessThan(0.05);
+  }, 120_000);
+
+  test('a lamp the server reports lying in a chunk we have not loaded: no event every frame; lying there once its chunk loads, one event', async () => {
+    const t = await tiled({ x: 0, z: -40 });
+    const lamp = t.w.ids.lamp(1); // at (1400, 30), chunk 7_0
+    const lying = { x: 1401, y: 0.2, z: 30, qx: 0, qy: 0, qz: Math.SQRT1_2, qw: Math.SQRT1_2 };
+    t.net.extraLamps.set(lamp, lying);
+    const rnd = prng(35);
+    const lampEvents = (f: { events: SimEvent[] }[]) => f.flatMap((x) => x.events).filter((e) => e.t === 'lamp' && e.i === lamp).length;
+    expect(lampEvents(await frames(t, 1000, rnd))).toBe(0);
+    teleport(t, { x: 1380, z: 0 });
+    expect(lampEvents(await frames(t, 3000, rnd))).toBe(1);
+    expect(t.client.props.isStanding(lamp)).toBe(false);
+    expect(near(t.client.props.lampPose(lamp), lying)).toBeLessThan(0.01);
+  }, 120_000);
 
   test('teleported by the server into a car 1.4 km away: the car is adopted, the prediction holds until the ground there is loaded, then drives on from there', async () => {
     const t = await tiled({ x: 0, z: -40 });

@@ -553,6 +553,8 @@ export class OnlineSession implements Session {
 
     const props = this.sim.props;
     const fallen = (i: number, pose: PropPose): void => {
+      // a lamp not here (its chunk not loaded) stays in the slow state: it falls once its chunk loads
+      if (props.lampPose(i) === undefined) return;
       if (props.isStanding(i)) ev.push({ t: 'lamp', i });
       props.follow(i, poseOf(pose));
       this.lampSeen.set(i, this.steps);
@@ -570,12 +572,20 @@ export class OnlineSession implements Session {
    * Unridden bikes the slow state reports away from their spot (moved before we joined, or come to rest): placed there
    * once per new resting pose; a bike that left the slow state went back to its manifest spot (idle reset). As with
    * cars, a pose seen while the bike was ridden or streamed only counts as seen (the server writes it at rest).
+   * Tiles: a bike the pool does not hold is wanted (adopted from its home tile) if it rests on ground loaded here.
    */
   private placeRestingBikes(streamed: ReadonlyMap<number, BikePose>): void {
     const bikes = this.sim.bikes, seen = new Set<number>(), own = this.sim.player(this.me).bikeId;
     this.link.state.bikes?.forEach((b, key) => {
       const i = Number(key);
       seen.add(i);
+      if (!bikes.has(i)) {
+        // not held here (its chunk never loaded): adopted where this client has ground under it, else it arrives with
+        // its chunk; either way it is placed in the first frame it is here (no pose counts as seen before that)
+        this.bikeRest.delete(i);
+        if (bikes.hasGround(b.x, b.z)) this.want('bike', i);
+        return;
+      }
       const k = bikeKey(b);
       if (this.bikeRest.get(i) === k) return;
       this.bikeRest.set(i, k);
@@ -594,12 +604,19 @@ export class OnlineSession implements Session {
    * interest): placed there once per new resting pose; a car that left the slow state went back to its manifest spot
    * (idle reset). A pose seen while the car was driven or streamed only counts as seen: the server writes a car's pose
    * when it comes to rest, so a pose kept from before it moved (e.g. right after its driver got out) is not placed.
+   * Tiles: a car the pool does not hold is wanted (adopted from its home tile) if it rests on ground loaded here.
    */
   private placeRestingCars(streamed: ReadonlyMap<number, CarPose>): void {
     const cars = this.sim.cars, seen = new Set<number>(), own = this.sim.player(this.me).carId;
     this.link.state.cars.forEach((c, key) => {
       const i = Number(key);
       seen.add(i);
+      if (!cars.has(i)) {
+        // as bikes (placeRestingBikes): adopted where there is ground here, placed once it is here
+        this.carRest.delete(i);
+        if (cars.hasGround(c.x, c.z)) this.want('car', i);
+        return;
+      }
       const k = carKey(c);
       if (this.carRest.get(i) === k) return;
       this.carRest.set(i, k);
