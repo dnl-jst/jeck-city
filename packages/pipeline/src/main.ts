@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs';
 import { copyFile, mkdir, readdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
-import { BIKE_TYPES, CAR_TYPES, CHUNK_SIZE, chunkKey, encodeCollision, openingTest, ORIGIN_UTM, WORLD_INDEX_FILE, type WorldManifest, worldHash } from '@nn/shared';
+import { BIKE_TYPES, CAR_TYPES, CHUNK_SIZE, ChunkDirectory, chunkKey, decodeCollision, encodeCollision, mergeCollision, openingTest, ORIGIN_UTM, WORLD_INDEX_FILE, type MapData, type WorldManifest, type WorldManifestV3, worldHash } from '@nn/shared';
 import { BuildingStore, type BuildingRecord } from './buildingstore.js';
 import { parsePipelineArgs, type PipelineArgs, UsageError } from './args.js';
 import { CODE_ROOTS, codeHash } from './codehash.js';
@@ -18,7 +18,10 @@ import { insideAnyFootprint } from './footprint.js';
 import { prepareModel, prepareProp, type PreparedModel } from './models.js';
 import { shipCharacterModels } from './characters.js';
 import { shipCarModels, withHeli } from './ship-cars.js';
-import { beginWorldWrite, fileContentHash, writeWorldIndex } from './worldindex.js';
+import { beginWorldWrite, fileContentHash, FULL_RUN_FILES, writeWorldIndex } from './worldindex.js';
+import { MAP_OVERVIEW_FILE, MAP_TILE, mapOverview, mapTileFile, mapTiles } from './tiles/maptiles.js';
+import { assignObjects } from './tiles/objects.js';
+import { buildSimTiles, manifestV3, tileCollision, type TileStats } from './tiles/simtiles.js';
 import { DGM_TILES, LOD2_TILES, TRANSIT_ROUTES_FILE } from './fetch.js';
 import { GTFS_ZIP, readRawLock, requireTimetable } from './raw/lock.js';
 import { unpackGtfs } from './raw/gtfs-zip.js';
@@ -253,7 +256,7 @@ async function buildWorld(args: PipelineArgs, timetable: Timetable, terrainDir: 
   const spawn = placeSpawn(SPAWN_AT, SPAWN_LOOK_AT, f.boundary, buildings);
 
   // (no index.json from here until the run has finished: see beginWorldWrite)
-  await beginWorldWrite(outDir, /^(chunk|model|transit)_.*\.glb$/);
+  await beginWorldWrite(outDir, FULL_RUN_FILES);
 
   const chunks: WorldManifest['chunks'] = [];
   // one chunk at a time: build → punch → encode → write, then let it go
@@ -316,13 +319,16 @@ async function buildWorld(args: PipelineArgs, timetable: Timetable, terrainDir: 
     kerbFile.close();
   }
   const deckCollision = [...deckSurfaces.map(triangleSoup), bodies.collision];
-  const collision = await buildCollision({ buildings: store.meshes(), curb, sidewalk, boundary: f.boundary, overrides, extra: [...modelCollision, ...deckCollision], terrain: t3 });
+  let collision: Awaited<ReturnType<typeof buildCollision>> | undefined = await buildCollision({ buildings: store.meshes(), curb, sidewalk, boundary: f.boundary, overrides, extra: [...modelCollision, ...deckCollision], terrain: t3 });
   console.log(`collision: ${collision.vertices.length / 3} vertices, ${collision.indices.length / 3} triangles`);
   // the spawn stands on the walkable surface there: pavement if any, else the terrain
   const spawnGround = heightAt(terrain, spawn.x, spawn.z);
   const spawnY = topSurface(collision, spawn.x, spawn.z, spawnGround);
   console.log(`spawn: (${spawn.x.toFixed(1)}, ${spawn.z.toFixed(1)}) on the Domplatte, ${(spawnY - spawnGround).toFixed(2)} m above the terrain`);
-  await writeFile(join(outDir, 'collision.bin'), new Uint8Array(encodeCollision(collision)));
+  // (kept encoded for the sim tiles, which decode it as the server does; the mesh itself is let go)
+  const collisionBin = encodeCollision(collision);
+  collision = undefined;
+  await writeFile(join(outDir, 'collision.bin'), new Uint8Array(collisionBin));
   await copyFile(t3.path, join(outDir, 'terrain.bin'));
   await writeAtomic(TRANSIT_ENV, envBin);
 
@@ -415,8 +421,9 @@ async function buildWorld(args: PipelineArgs, timetable: Timetable, terrainDir: 
     ...(transitBuild && transitFiles ? { transit: transitBuild.transit, transitCollision: transitFiles.collision } : {}),
     attribution: ATTRIBUTION,
   };
-  t3.close();
   await writeFile(join(outDir, 'manifest.json'), JSON.stringify(manifest));
+  await writeTiles(outDir, { terrain, collisionBin, transitBin: transitFiles?.bin ?? null, manifest, map, chunks });
+  t3.close();
   await writeWorldIndex(outDir); // (last write: the dev script restarts the game server when index.json changes)
   console.log(`manifest: ${chunks.length} chunks, ${manifest.shops.length} shops, ${manifest.tramStops.length} tram stops, ${manifest.parked.length} parked cars`);
 
@@ -427,11 +434,63 @@ async function buildWorld(args: PipelineArgs, timetable: Timetable, terrainDir: 
     sizes.push([file, size]);
     total += size;
   }
-  for (const [file, size] of sizes.filter(([n]) => !n.startsWith('chunk_'))) console.log(`  ${file.padEnd(22)} ${mb(size)}`);
-  const chunkBytes = sizes.filter(([n]) => n.startsWith('chunk_')).map(([, s]) => s);
-  console.log(`  chunk_*.glb (${chunkBytes.length})       ${mb(chunkBytes.reduce((a, b) => a + b, 0))} (max ${mb(Math.max(...chunkBytes))})`);
+  const groups = [['chunk_*.glb', /^chunk_/], ['sim_*.bin', /^sim_/], ['map_*.json', /^map_-?\d/]] as const;
+  for (const [file, size] of sizes.filter(([n]) => !groups.some(([, re]) => re.test(n)))) console.log(`  ${file.padEnd(22)} ${mb(size)}`);
+  for (const [label, re] of groups) {
+    const bytes = sizes.filter(([n]) => re.test(n)).map(([, s]) => s);
+    console.log(`  ${`${label} (${bytes.length})`.padEnd(22)} ${mb(bytes.reduce((a, b) => a + b, 0))} (max ${mb(Math.max(...bytes))})`);
+  }
   console.log(`world total: ${mb(total)}`); // report only: visual quality wins over download size
   await logWorldHash(outDir);
+}
+
+/**
+ * The tiled world beside today's files (they stay as they are until the old format goes): one sim_<ix>_<iz>.bin per
+ * chunk of the directory (terrain, collision as the server prepares it today with the Stadtbahn's merged in, objects with
+ * their final poses), the map in 1 km tiles plus its overview, and manifest3.json (the version 3 manifest).
+ */
+async function writeTiles(outDir: string, o: {
+  terrain: TerrainSampler; collisionBin: ArrayBuffer; transitBin: Uint8Array | null; manifest: WorldManifest; map: MapData; chunks: WorldManifest['chunks'];
+}): Promise<void> {
+  const t0 = performance.now();
+  // the collision exactly as the server decodes and merges it today (collision.bin, transit-collision.bin)
+  let city = decodeCollision(o.collisionBin);
+  if (o.transitBin) city = mergeCollision(city, decodeCollision(o.transitBin.buffer.slice(o.transitBin.byteOffset, o.transitBin.byteOffset + o.transitBin.byteLength) as ArrayBuffer));
+  const collision = tileCollision(city);
+  const prepMs = performance.now() - t0;
+  console.log(`tiles: collision prepared in ${(prepMs / 1000).toFixed(1)} s: ${collision.triangles} triangles in ${collision.chunks.size} chunks (${collision.dropped} zero-area after the 1 cm rounding dropped)`);
+  const { chunks: objects, spawnBike } = assignObjects(o.manifest);
+  const glbs = new Map(o.chunks.map((c) => [c.key, { file: c.file, bytes: c.bytes }]));
+  const stats: TileStats = { tiles: 0, bytes: 0, largest: null, poseMs: 0, worlds: 0 };
+  const entries: WorldManifestV3['chunks'] = [];
+  const t1 = performance.now();
+  for await (const { entry, data } of buildSimTiles({ terrain: o.terrain.file, collision: collision.chunks, objects, glbs }, stats)) {
+    await writeFile(join(outDir, entry.sim.file), new Uint8Array(data));
+    entries.push(entry);
+  }
+  const sum = (k: 'cars' | 'bikes' | 'lamps') => entries.reduce((n, e) => n + e[k], 0);
+  console.log(`tiles: ${stats.tiles} sim tiles, ${mb(stats.bytes)} (largest ${stats.largest?.file} ${mb(stats.largest?.bytes ?? 0)}) in ${((performance.now() - t1) / 1000).toFixed(1)} s, object poses ${(stats.poseMs / 1000).toFixed(1)} s (${stats.worlds} chunk worlds); ${sum('cars')} cars, ${sum('bikes')} bikes, ${sum('lamps')} lamps`);
+
+  const tiles: WorldManifestV3['mapTiles']['tiles'] = [];
+  let mapBytes = 0;
+  for (const [key, tile] of mapTiles(o.map)) {
+    const json = JSON.stringify(tile);
+    await writeFile(join(outDir, mapTileFile(key)), json);
+    tiles.push({ key, file: mapTileFile(key), bytes: Buffer.byteLength(json) });
+    mapBytes += Buffer.byteLength(json);
+  }
+  const overview = JSON.stringify(mapOverview(o.map));
+  await writeFile(join(outDir, MAP_OVERVIEW_FILE), overview);
+  console.log(`map tiles: ${tiles.length} × ${MAP_TILE} m, ${mb(mapBytes)}; overview ${mb(Buffer.byteLength(overview))}`);
+
+  const dir = new ChunkDirectory(entries);
+  const m3 = manifestV3(o.manifest, {
+    chunks: entries,
+    spawnBike: spawnBike ? dir.firstId('bike', spawnBike.key) + spawnBike.index : null,
+    boundary: o.manifest.boundary.map(([x, z]) => [x, r2(heightAt(o.terrain, x, z)), z]),
+    mapTiles: { size: MAP_TILE, tiles, overview: { file: MAP_OVERVIEW_FILE, bytes: Buffer.byteLength(overview) } },
+  });
+  await writeFile(join(outDir, 'manifest3.json'), JSON.stringify(m3));
 }
 
 /** The last line of a run: `world hash <12 hex>`, the hash of the index.json just written (CI and humans compare it). */
@@ -465,7 +524,7 @@ async function withTimetable(build: TransitBuild, area: Rect, timetable: Timetab
 }
 
 /** Writes the Stadtbahn's files (its models per chunk, its collision) and returns their manifest entries. */
-async function writeTransit(outDir: string, build: TransitBuild, chunkKeys: Set<string>): Promise<{ models: WorldManifest['models']; collision: NonNullable<WorldManifest['transitCollision']> }> {
+async function writeTransit(outDir: string, build: TransitBuild, chunkKeys: Set<string>): Promise<{ models: WorldManifest['models']; collision: NonNullable<WorldManifest['transitCollision']>; bin: Uint8Array }> {
   const models: WorldManifest['models'] = [];
   for (const [key, glb] of build.models) {
     if (!chunkKeys.has(key)) throw new Error(`transit: chunk ${key} does not exist`);
@@ -477,7 +536,7 @@ async function writeTransit(outDir: string, build: TransitBuild, chunkKeys: Set<
   const col = new Uint8Array(encodeCollision({ vertices: build.collision, indices: Uint32Array.from({ length: build.collision.length / 3 }, (_, i) => i), boundary: new Float32Array() }));
   await writeFile(join(outDir, TRANSIT_COLLISION), col);
   console.log(`transit: ${build.models.size} models, ${build.collision.length / 9} collision triangles, ${build.openings.length} openings in the ground`);
-  return { models, collision: { file: TRANSIT_COLLISION, bytes: col.byteLength } };
+  return { models, collision: { file: TRANSIT_COLLISION, bytes: col.byteLength }, bin: col };
 }
 
 /**
