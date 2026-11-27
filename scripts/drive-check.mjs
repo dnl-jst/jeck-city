@@ -87,7 +87,7 @@ async function drive(page, time, shot, wheelShot) {
     const info = await page.evaluate(() => window.__nnInfo());
     console.log(`saved ${shot} (draw calls ${info.calls})`);
   }
-  await away(30, STEPS.away30).catch((e) => console.error(e.message));
+  await away(30, STEPS.away30); // (clearCar picks a car with a clear corridor: stopping short is a failure)
   await page.keyboard.up('KeyW');
   const s = await state();
   const moved = Math.hypot(s.x - s0.x, s.z - s0.z);

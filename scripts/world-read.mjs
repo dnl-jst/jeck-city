@@ -17,6 +17,8 @@ import { build } from 'esbuild';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const CHUNK = 200;
+/** The version 3 manifest's file name (TILE_MANIFEST_FILE in packages/shared). */
+const MANIFEST = 'manifest3.json';
 
 /** decodeSimTile and ChunkDirectory from packages/shared, bundled (cached per process). */
 let shared = null;
@@ -24,7 +26,10 @@ async function sharedCode() {
   if (shared) return shared;
   const src = join(root, 'packages/shared/src/world');
   const out = await build({
-    stdin: { contents: `export { decodeSimTile } from './simtile'; export { ChunkDirectory } from './directory';`, resolveDir: src, loader: 'ts' },
+    stdin: {
+      contents: `export { decodeSimTile } from './simtile'; export { ChunkDirectory } from './directory'; export { heightAt } from '../assets/terrain';`,
+      resolveDir: src, loader: 'ts',
+    },
     bundle: true, write: false, format: 'esm', platform: 'node', logLevel: 'silent',
   });
   shared = await import(`data:text/javascript;base64,${Buffer.from(out.outputFiles[0].text).toString('base64')}`);
@@ -36,7 +41,7 @@ async function sharedCode() {
  * Tiles are read once each and kept.
  */
 export async function openWorld(base) {
-  const { decodeSimTile, ChunkDirectory } = await sharedCode();
+  const { decodeSimTile, ChunkDirectory, heightAt } = await sharedCode();
   const http = /^https?:/.test(base);
   const read = async (file) => {
     if (!http) return readFile(join(base, file));
@@ -44,8 +49,8 @@ export async function openWorld(base) {
     if (!r.ok) throw new Error(`${file}: HTTP ${r.status}`);
     return r;
   };
-  const manifest = http ? await (await read('manifest3.json')).json() : JSON.parse(await read('manifest3.json'));
-  if (manifest.version !== 3) throw new Error(`manifest3.json: version ${manifest.version}`);
+  const manifest = http ? await (await read(MANIFEST)).json() : JSON.parse(await read(MANIFEST));
+  if (manifest.version !== 3) throw new Error(`${MANIFEST}: version ${manifest.version}`);
   const dir = new ChunkDirectory(manifest.chunks);
   const tiles = new Map();
   const tile = (key) => {
@@ -61,11 +66,12 @@ export async function openWorld(base) {
     }
     return t;
   };
-  /** The objects of the given chunk entries; cars and bikes with their sim ids. */
+  /** The objects of the given chunk entries; cars and bikes with their sim ids; `tiles`: the decoded tiles by chunk key. */
   const objectsOf = async (entries) => {
-    const out = { parked: [], bikes: [], lamps: [], trees: [], racks: [], shops: [], tramStops: [] };
+    const out = { parked: [], bikes: [], lamps: [], trees: [], racks: [], shops: [], tramStops: [], tiles: new Map() };
     const all = await Promise.all(entries.map(async (e) => ({ e, t: await tile(e.key) })));
     for (const { e, t } of all) {
+      out.tiles.set(e.key, t);
       const o = t.objects;
       const car0 = dir.firstId('car', e.key), bike0 = dir.firstId('bike', e.key), lamp0 = dir.firstId('lamp', e.key);
       o.parked.forEach((c, k) => out.parked.push({ ...c, id: car0 + k }));
@@ -74,6 +80,52 @@ export async function openWorld(base) {
       for (const kind of ['trees', 'racks', 'shops', 'tramStops']) out[kind].push(...o[kind]);
     }
     return out;
+  };
+  /**
+   * Whether the corridor a car drives straight through from (c.x, c.z) along c.heading holds no collision triangle of
+   * the tiles: 2–45 m ahead, |side| < 1.5 m (half a car and a margin), 0.3–2 m above the terrain (above kerbs and
+   * pavement, below decks). Triangles are sampled at their corners, along their edges and inside every ≤ 0.5 m; only
+   * the pieces whose square comes near the corridor are looked at. `tiles`: the decoded tiles by chunk key (all within
+   * 50 m of the car must be there).
+   */
+  const clearOfCollision = (c, tiles) => {
+    const sx = Math.sin(c.heading), cz = Math.cos(c.heading);
+    const ex = c.x + 45 * sx, ez = c.z + 45 * cz;
+    const lo = { x: Math.min(c.x, ex) - 2, z: Math.min(c.z, ez) - 2 }, hi = { x: Math.max(c.x, ex) + 2, z: Math.max(c.z, ez) + 2 };
+    const ground = (x, z) => {
+      const t = tiles.get(`${Math.floor(x / CHUNK)}_${Math.floor(z / CHUNK)}`);
+      return t && t.terrain.cols >= 2 ? heightAt(t.terrain, x, z) : null;
+    };
+    const blocked = (x, y, z) => {
+      const dx = x - c.x, dz = z - c.z, along = dx * sx + dz * cz, side = dx * cz - dz * sx;
+      if (!(along > 2 && along < 45 && Math.abs(side) < 1.5)) return false;
+      const g = ground(x, z);
+      return g !== null && y > g + 0.3 && y < g + 2;
+    };
+    for (const e of dir.near(c.x, c.z, 50)) {
+      const t = tiles.get(e.key);
+      if (!t) throw new Error(`clearCar: tile ${e.key} near (${c.x}, ${c.z}) not read`);
+      const v = t.vertices;
+      for (const p of t.pieces) {
+        // (a triangle reaches at most 32 m beyond its piece's square)
+        if (p.x0 + p.size + 32 < lo.x || p.x0 - 32 > hi.x || p.z0 + p.size + 32 < lo.z || p.z0 - 32 > hi.z) continue;
+        for (let k = 0; k < p.idx.length; k += 3) {
+          const a = 3 * p.idx[k], b = 3 * p.idx[k + 1], d = 3 * p.idx[k + 2];
+          const xs = [v[a], v[b], v[d]], zs = [v[a + 2], v[b + 2], v[d + 2]];
+          if (Math.max(...xs) < lo.x || Math.min(...xs) > hi.x || Math.max(...zs) < lo.z || Math.min(...zs) > hi.z) continue;
+          const len = Math.max(Math.hypot(v[b] - v[a], v[b + 1] - v[a + 1], v[b + 2] - v[a + 2]), Math.hypot(v[d] - v[a], v[d + 1] - v[a + 1], v[d + 2] - v[a + 2]),
+            Math.hypot(v[d] - v[b], v[d + 1] - v[b + 1], v[d + 2] - v[b + 2]));
+          const n = Math.max(1, Math.ceil(len / 0.5));
+          for (let i = 0; i <= n; i++) {
+            for (let j = 0; i + j <= n; j++) {
+              const u = i / n, w = j / n, s = 1 - u - w;
+              if (blocked(s * v[a] + u * v[b] + w * v[d], s * v[a + 1] + u * v[b + 1] + w * v[d + 1], s * v[a + 2] + u * v[b + 2] + w * v[d + 2])) return false;
+            }
+          }
+        }
+      }
+    }
+    return true;
   };
   return {
     manifest,
@@ -92,8 +144,8 @@ export async function openWorld(base) {
         const all = entries.length === manifest.chunks.length;
         // (a match farther than r − margin may have a nearer one, or neighbours, in the next ring: taken from there)
         const list = (kind === 'car' ? near.parked : near.bikes).map((o) => ({ ...o, d: Math.hypot(o.x - x, o.z - z) }))
-          .filter((o) => (all || o.d <= r - margin) && pred(o, near)).sort((a, b) => a.d - b.d);
-        const hit = list[0];
+          .filter((o) => all || o.d <= r - margin).sort((a, b) => a.d - b.d);
+        const hit = list.find((o) => pred(o, near)); // (nearest first: pred may be costly)
         if (hit) return hit;
         if (all) break;
       }
@@ -101,8 +153,8 @@ export async function openWorld(base) {
     },
     /**
      * The parked car nearest the spawn that a check can drive off in: no bike within 8 m (with a bike in reach, E enters
-     * the one the figure faces) and no other parked car in the 45 m ahead of it (driving W straight on must not end
-     * behind a bumper).
+     * the one the figure faces), no other parked car in the 45 m ahead of it (driving W straight on must not end
+     * behind a bumper), and no static collision in that corridor either (clearOfCollision: a wall, a building corner).
      */
     clearCar() {
       const clearAhead = (c, parked) => parked.every((o) => {
@@ -111,7 +163,8 @@ export async function openWorld(base) {
         const along = dx * Math.sin(c.heading) + dz * Math.cos(c.heading), side = dx * Math.cos(c.heading) - dz * Math.sin(c.heading);
         return !(along > -3 && along < 45 && Math.abs(side) < 3);
       });
-      return this.find('car', (c, near) => near.bikes.every((k) => Math.hypot(k.x - c.x, k.z - c.z) > 8) && clearAhead(c, near.parked));
+      return this.find('car', (c, near) => near.bikes.every((k) => Math.hypot(k.x - c.x, k.z - c.z) > 8) && clearAhead(c, near.parked)
+        && clearOfCollision(c, near.tiles));
     },
     /** Bike `id` (sim id) as its tile has it. */
     async bike(id) {

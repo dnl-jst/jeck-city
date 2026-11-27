@@ -75,7 +75,7 @@ try {
       if (['collision.bin', 'terrain.bin', 'transit-collision.bin'].includes(file)) return 'whole-world physics (must be 0)';
       if (file.startsWith('chunk_') || file.startsWith('model_') || file.startsWith('transit_')) return 'city (GLB)';
       if (/^(car|bike|rack|character)_/.test(file)) return 'vehicles and figures';
-      if (file.startsWith('map')) return file === 'map.json' ? 'map.json (until Task 10)' : 'map tiles';
+      if (file.startsWith('map_')) return 'map tiles and overview';
       if (file === 'manifest.json') return 'manifest.json v2 (must be 0)';
       return file;
     };
