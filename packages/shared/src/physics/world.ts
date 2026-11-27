@@ -369,8 +369,9 @@ function skipSoftBodyRemap(world: RAPIER.World): void {
  * Rapier heightfield for the grid. Rapier wants an (nrows+1)×(ncols+1) matrix in column-major order, matrix rows along
  * local z and columns along local x, nrows/ncols being cell counts; the field spans ±scale/2 around the collider
  * translation, so it is placed at the grid centre. Verified against heightAt by the 'heightfield matches heightAt' test.
+ * (Exported for the chunk-seam test, which builds one per chunk from sub-grids.)
  */
-function terrainCollider(t: TerrainGrid): RAPIER.ColliderDesc {
+export function terrainCollider(t: TerrainGrid): RAPIER.ColliderDesc {
   const { cols, rows } = t;
   if (cols < 2 || rows < 2) throw new Error('terrain: grid needs at least 2×2 points');
   const h = new Float32Array(cols * rows);
