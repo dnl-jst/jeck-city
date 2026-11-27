@@ -8,7 +8,7 @@ import { ChunkDirectory } from './directory';
 import { TerrainFields } from './fields';
 import { compactMesh } from './prepare';
 import type { SimTile } from './simtile';
-import type { TileSource } from './source';
+import { ChunkUnavailable, chunkUnavailable, type TileSource } from './source';
 
 type XZ = { x: number; z: number };
 /** The part of a boundary edge inside one chunk; y0/y1 interpolated between the manifest's ring heights. */
@@ -68,6 +68,8 @@ export class TiledWorld {
   /**
    * Adds chunk (tile.ix, tile.iz): field, pieces, walls, then onChunk. Throws, before adding anything, if it is loaded,
    * not in the directory, or its tile holds other numbers of cars, bikes or lamps than the directory says (the ids).
+   * A failure while building, onChunk included, takes out what was added (onChunk(key, false) for the listener's part)
+   * and throws a ChunkUnavailable for the key.
    */
   addChunk(tile: SimTile): void {
     const key = `${tile.ix}_${tile.iz}`;
@@ -95,15 +97,22 @@ export class TiledWorld {
         const { bottom, height } = wallSpan(s, tile.terrain);
         colliders.push(world.createCollider(boundaryWall(s.x0, s.z0, s.x1, s.z1, bottom, height), this.body));
       }
+      this.chunks.set(key, { ix: tile.ix, iz: tile.iz, colliders });
+      this.onChunk(key, true, tile);
     } catch (err) {
-      // never half a chunk: take out what was built
+      // never half a chunk: take out what was built, and what the listener took (its physics still there, as on removal)
+      if (this.chunks.delete(key)) {
+        try {
+          this.onChunk(key, false);
+        } catch (undo) {
+          console.error(`tiled world: chunk ${key}: rolling back its objects failed`, undo);
+        }
+      }
       for (const c of colliders) world.removeCollider(c, false);
       if (field) this.fields.remove(tile.ix, tile.iz); // (only the field this call added)
-      throw new Error(`tiled world: chunk ${key}: ${err instanceof Error ? err.message : String(err)}`, { cause: err });
+      throw new ChunkUnavailable(key, `tiled world: chunk ${key}: ${err instanceof Error ? err.message : String(err)}`, { cause: err });
     }
-    this.chunks.set(key, { ix: tile.ix, iz: tile.iz, colliders });
     this.fetched.delete(key);
-    this.onChunk(key, true, tile);
   }
 
   /** Removes chunk `key` (onChunk first, then its colliders and field); no-op if it is not loaded. */
@@ -212,14 +221,18 @@ export class TiledWorld {
     }
   }
 
-  /** addChunk; a tile that cannot be built is dropped and its error kept for the ensure calls (one bad tile must not keep the others out). */
+  /**
+   * addChunk; a tile that cannot be built is dropped and its error (a ChunkUnavailable for the key) kept for the ensure
+   * calls (one bad tile must not keep the others out); the source hears of it (TileSource.unusable: its backoff).
+   */
   private build(key: string, t: SimTile): void {
     try {
       this.addChunk(t);
     } catch (err) {
       this.fetched.delete(key);
-      const msg = err instanceof Error ? err.message : String(err);
-      this.broken.set(key, msg.includes(key) ? err : new Error(`sim tile ${key}: ${msg}`, { cause: err }));
+      const e = chunkUnavailable(key, err);
+      this.broken.set(key, e);
+      this.source.unusable?.(key, e);
     }
   }
 
@@ -237,13 +250,12 @@ export class TiledWorld {
     if (!p) {
       p = this.source.load(key).then(
         (t) => {
-          if (`${t.ix}_${t.iz}` !== key) throw new Error(`sim tile ${key}: the source gave chunk ${t.ix}_${t.iz}`);
+          if (`${t.ix}_${t.iz}` !== key) throw new ChunkUnavailable(key, `sim tile ${key}: the source gave chunk ${t.ix}_${t.iz}`);
           if (!this.chunks.has(key)) this.fetched.set(key, t); // (added by the next update that needs it)
           return t;
         },
         (err: unknown) => {
-          const msg = err instanceof Error ? err.message : String(err);
-          throw msg.includes(key) ? err : new Error(`sim tile ${key}: ${msg}`, { cause: err });
+          throw chunkUnavailable(key, err);
         },
       ).finally(() => this.fetching.delete(key));
       this.fetching.set(key, p);

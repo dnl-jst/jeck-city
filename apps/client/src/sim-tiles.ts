@@ -1,5 +1,5 @@
 import {
-  ChunkDirectory, decodeSimTile, GROUND_MARGIN, parseManifestV3, MANIFEST_FILE, WorldSim, type SimTile, type TileObjects, type TileSource,
+  ChunkDirectory, ChunkUnavailable, chunkUnavailable, decodeSimTile, GROUND_MARGIN, parseManifestV3, MANIFEST_FILE, WorldSim, type SimTile, type TileObjects, type TileSource,
   type WorldManifestV3,
 } from '@nn/shared';
 import { RETRY_DELAYS_MS } from './loader';
@@ -84,17 +84,20 @@ export const retryDelayMs = (failures: number): number => RETRY_DELAYS_MS[Math.m
 export const TILE_TIMEOUT_MS = 20_000;
 
 /** A tile asked for while it waits for its retry: the load rejects at once (no request is made). */
-export class TileBackoff extends Error {}
+export class TileBackoff extends ChunkUnavailable {}
 
 /**
  * The client's sim tiles: downloaded through `read` (WorldFiles: the bucket or /world/; the signal aborts it),
  * decoded by `decode`. A tile that does not arrive within timeoutMs, or fails, is not asked for again before its
  * backoff (5, 15, 45 s, then every 45 s) is over: until then load rejects at once (TileBackoff), so the ensure calls
- * of every frame do not hammer the server. Loads of one key at the same time share one request.
+ * of every frame do not hammer the server. Loads of one key at the same time share one request. A tile that arrived
+ * but could not be built (unusable) enters the same backoff; its count grows with each such failure in a row.
  */
 export class ClientTileSource implements TileSource {
   private readonly failed = new Map<string, { count: number; retryAt: number }>();
   private readonly loading = new Map<string, Promise<SimTile>>();
+  /** Builds in a row that failed per key (a download that succeeds does not reset it; one that builds is not reported). */
+  private readonly unbuilt = new Map<string, number>();
 
   constructor(
     private readonly read: (file: string, signal: AbortSignal) => Promise<ArrayBuffer>, private readonly dir: ChunkDirectory,
@@ -105,10 +108,10 @@ export class ClientTileSource implements TileSource {
     const busy = this.loading.get(key);
     if (busy) return busy;
     const e = this.dir.entry(key);
-    if (!e) return Promise.reject(new Error(`sim tile ${key}: not in the chunk directory`));
+    if (!e) return Promise.reject(new ChunkUnavailable(key, `sim tile ${key}: not in the chunk directory`));
     const f = this.failed.get(key);
     if (f && this.now() < f.retryAt) {
-      return Promise.reject(new TileBackoff(`sim tile ${key}: failed ${f.count}×, next try in ${Math.ceil((f.retryAt - this.now()) / 1000)} s`));
+      return Promise.reject(new TileBackoff(key, `sim tile ${key}: failed ${f.count}×, next try in ${Math.ceil((f.retryAt - this.now()) / 1000)} s`));
     }
     const p = this.fetchTile(key, e.sim.file, e.ix, e.iz, f?.count ?? 0).finally(() => this.loading.delete(key));
     this.loading.set(key, p);
@@ -133,12 +136,19 @@ export class ClientTileSource implements TileSource {
     } catch (err) {
       const count = failures + 1;
       this.failed.set(key, { count, retryAt: this.now() + retryDelayMs(count) });
-      throw new Error(`sim tile ${key}: ${err instanceof Error ? err.message : String(err)}`, { cause: err });
+      throw chunkUnavailable(key, err);
     } finally {
       clearTimeout(timer);
     }
     this.failed.delete(key);
     return t;
+  }
+
+  /** The tile of `key` arrived but its chunk could not be built: a failure as a download's, with the backoff. */
+  unusable(key: string): void {
+    const count = (this.unbuilt.get(key) ?? 0) + 1;
+    this.unbuilt.set(key, count);
+    this.failed.set(key, { count, retryAt: this.now() + retryDelayMs(count) });
   }
 
   /** Tiles whose last download failed: how often in a row, and when (now() clock) they are tried again. */
@@ -270,10 +280,14 @@ export class TileStreamer {
   }
 }
 
-/** The chunk keys an ensure error names ("sim tile <ix>_<iz>: …", through its causes); exact keys, 1_1 is not 1_10. */
+/**
+ * The chunk keys an ensure error names, through its causes: the key of a ChunkUnavailable, or "sim tile <ix>_<iz>: …"
+ * in a message (exact keys, 1_1 is not 1_10).
+ */
 export function failedKeys(err: unknown): Set<string> {
   const out = new Set<string>();
   for (let e = err, depth = 0; e && depth < 5; e = e instanceof Error ? e.cause : null, depth++) {
+    if (e instanceof ChunkUnavailable) out.add(e.key);
     const msg = e instanceof Error ? e.message : String(e);
     for (const m of msg.matchAll(/sim tile (-?\d+_-?\d+)(?![\d_])/g)) out.add(m[1]!);
   }
@@ -362,7 +376,10 @@ export function groundNotice(heldS: number, failing: ReadonlyMap<string, { retry
  * simulation), so that tile is downloaded and decoded once.
  */
 export function takingFirst(take: (key: string) => SimTile | undefined, source: TileSource): TileSource {
-  return { load: (key) => { const t = take(key); return t ? Promise.resolve(t) : source.load(key); } };
+  return {
+    load: (key) => { const t = take(key); return t ? Promise.resolve(t) : source.load(key); },
+    unusable: (key, err) => source.unusable?.(key, err),
+  };
 }
 
 /**

@@ -7,7 +7,7 @@ import type { ChunkEntry } from './directory';
 import { chunkPieces, prepareCollision } from './prepare';
 import { syntheticMesh } from './prepare.test-util';
 import { simTileFile, type SimTile, type TileObjects } from './simtile';
-import { memorySource, type TileSource } from './source';
+import { ChunkUnavailable, memorySource, type TileSource } from './source';
 import { TiledWorld } from './tiled-world';
 
 const NONE: TileObjects = { lamps: [], trees: [], parked: [], bikes: [], racks: [], shops: [], tramStops: [] };
@@ -236,6 +236,43 @@ describe('TiledWorld', () => {
     expect(() => tw.addChunk(tiles.find((x) => x.ix === 1 && x.iz === 0)!)).toThrow(/1_0.*already loaded/);
     expect(tw.fields.has(1, 0)).toBe(true);
     pw.world.free();
+  });
+
+  test('a listener that throws while taking a chunk (onChunk: a pool) is rolled back with it: nothing of the chunk stays; the error carries its key', async () => {
+    const { pw, tw, tiles } = await world();
+    const start = colliders(pw), calls: string[] = [];
+    tw.onChunk = (key, added) => {
+      calls.push(`${added ? 'add' : 'del'} ${key}`);
+      if (added && key === '0_0') throw new Error('pool on fire');
+    };
+    const tile = tiles.find((x) => x.ix === 0 && x.iz === 0)!;
+    let err: unknown = null;
+    try {
+      tw.addChunk(tile);
+    } catch (e) {
+      err = e;
+    }
+    expect(err).toBeInstanceOf(ChunkUnavailable);
+    expect((err as ChunkUnavailable).key).toBe('0_0');
+    expect(String(err)).toMatch(/0_0.*pool on fire/);
+    expect(calls).toEqual(['add 0_0', 'del 0_0']); // (the listener takes back what it took)
+    expect([tw.loaded('0_0'), tw.fields.has(0, 0), colliders(pw)]).toEqual([false, false, start]);
+    // through ensure: rejected with the key, and the source hears the tile was unusable
+    pw.world.free();
+    const unusable: string[] = [];
+    const two = await world((ts) => {
+      const ok = memorySource(ts);
+      return { load: (k) => ok.load(k), unusable: (k) => { unusable.push(k); } };
+    });
+    two.tw.onChunk = (key, added) => {
+      if (added && key === '0_0') throw new Error('pool on fire');
+    };
+    const e2 = await two.tw.ensure([{ x: 100, z: 100 }], 0).catch((e: unknown) => e);
+    expect(e2).toBeInstanceOf(ChunkUnavailable);
+    expect((e2 as ChunkUnavailable).key).toBe('0_0');
+    expect(unusable).toEqual(['0_0']);
+    expect([two.tw.loaded('0_0'), two.tw.loaded('0_1')]).toEqual([false, true]);
+    two.pw.world.free();
   });
 
   test('ensure rejects with the need chunk\'s error, not with that of a want chunk that failed too', async () => {

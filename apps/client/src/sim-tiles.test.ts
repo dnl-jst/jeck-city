@@ -248,6 +248,45 @@ describe('TileStreamer', () => {
     expect(st.waitingAt(here.x, here.z)).toEqual([]);
   });
 
+  test('a need tile that downloads but cannot be built: settleAt rejects naming it, the notice says so, and it is not downloaded again before its backoff', async () => {
+    const w = tileFiles(), dir = new ChunkDirectory(w.manifest.chunks), reads: string[] = [];
+    let now = 0;
+    const read = async (file: string): Promise<ArrayBuffer> => {
+      reads.push(file);
+      return copy(w.files.get(file)!);
+    };
+    // chunk 1_0's tile holds a lamp the directory does not count (as after a pipeline rerun behind an old manifest)
+    const decode = async (buf: ArrayBuffer, file: string): Promise<SimTile> => {
+      const t = decodeSimTile(buf, file);
+      return file === 'sim_1_0.bin' ? { ...t, objects: { ...t.objects, lamps: [...t.objects.lamps, { x: 210, y: 0, z: 10 }] } } : t;
+    };
+    const src = new ClientTileSource(read, dir, decode, () => now);
+    const sim = await WorldSim.create({ manifest: w.manifest, source: src }, { active: 'players' });
+    sim.addPlayer(1);
+    const st = new TileStreamer(sim);
+    const here = { x: 200 - HOLD_MARGIN / 2, z: 0 };
+    st.focus(here);
+    const settled = st.settleAt(here).then(() => 'resolved', (err: unknown) => err);
+    const frames = async (n: number) => {
+      for (let i = 0; i < n; i++) {
+        st.update();
+        await new Promise((r) => setTimeout(r, 1));
+      }
+    };
+    await frames(30);
+    const err = await settled;
+    expect(String(err)).toMatch(/1_0/);
+    expect([...failedKeys(err)]).toEqual(['1_0']);
+    expect(src.failing().get('1_0')).toEqual({ count: 1, retryAt: 5_000 });
+    expect(groundNotice(1, src.failing(), now, st.waitingAt(here.x, here.z))).toMatch(/konnte nicht geladen werden – neuer Versuch in 5 s/);
+    expect(reads.filter((f) => f === 'sim_1_0.bin')).toHaveLength(1);
+    now = 5_000; // tried again after the backoff, and failing again: a longer one
+    await frames(10);
+    expect(reads.filter((f) => f === 'sim_1_0.bin')).toHaveLength(2);
+    expect(src.failing().get('1_0')).toEqual({ count: 2, retryAt: 20_000 });
+    expect(sim.tiled!.loaded('1_0')).toBe(false);
+  });
+
   test('groundAt: the chunks within the hold margin of a point are loaded', async () => {
     const { sim } = await clientSim();
     const st = new TileStreamer(sim);

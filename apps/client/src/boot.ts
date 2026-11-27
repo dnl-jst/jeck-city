@@ -22,7 +22,7 @@ import { RestartBanner, restartSecondsLeft } from './restart-banner';
 import { reloadWhenRestarted, RESTART_TEXT, restartPending } from './restart-reload';
 import { Props } from './props';
 import { DrawTiles } from './draw-tiles';
-import { Adopter, browserDecoder, groundNotice, groundOf, loadTiledSim, TileStreamer, undergroundAt, type ClientTileSource, type DecodeTile } from './sim-tiles';
+import { Adopter, browserDecoder, failedKeys, groundNotice, groundOf, loadTiledSim, TileStreamer, undergroundAt, type ClientTileSource, type DecodeTile } from './sim-tiles';
 import { BoundaryGlow } from './boundary-glow';
 import { loadTreeVariants } from './trees';
 import { CAMERA_FOV } from './camera';
@@ -601,7 +601,7 @@ Promise.all([worldInit, loadSim(), loadMap(), connect(), drawTilesLoad]).then(as
       const release = tiles.focus({ x, z });
       offlineSession!.moveTo({ x, z }, tiles.settleAt({ x, z })).catch((err: unknown) => {
         console.error(err);
-        hud.flash(/sim tile/.test(String(err)) ? 'Die Umgebung dort konnte nicht geladen werden' : 'Dort gibt es keinen Boden');
+        hud.flash(failedKeys(err).size > 0 ? 'Die Umgebung dort konnte nicht geladen werden' : 'Dort gibt es keinen Boden');
       }).finally(release);
     };
   game = new Game(session, m, { scene, camera, input, hud, flyAllowed: allowed.fly, devCam, teleport, audio: gameAudio, bikeModels, carModels, characters, character, tiles: tilesDrawn });
