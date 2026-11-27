@@ -1,7 +1,7 @@
 // Usage: node scripts/ride-check.mjs [baseUrl] [shotsDir]
 // Runs offline (?offline=1: local simulation, no server); further query parameters in baseUrl are kept.
 // Scripted bike ride in headless Chromium (host GPU; NN_SOFTWARE_GL=1: SwiftShader): spawn, turn towards the Long John
-// that always stands next to the spawn (bikes[0], type 3), press E and check that a Long John is ridden, pedal 6 s
+// that always stands next to the spawn (the manifest's spawnBike, type 3), press E and check that a Long John is ridden, pedal 6 s
 // (> 25 m, not inside a building), steer left towards the road, slow down and get off (on foot again, beside the
 // bike). Day and night run; saves ride-day.png / ride-night.png into shotsDir when given.
 import { chromium } from 'playwright';

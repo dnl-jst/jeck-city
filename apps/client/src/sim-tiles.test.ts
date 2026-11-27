@@ -383,7 +383,7 @@ test('loadTiledSim fetches the version 3 manifest and the tiles around the spawn
     return new Response(b.slice(0));
   };
   const start = { x: 1300, z: 0 };
-  const { sim, dir } = await loadTiledSim(fetchFile, start, decodeHere, 12);
+  const { sim, dir } = await loadTiledSim(fetchFile, start, decodeHere);
   await sim.tiled!.settled();
   expect(fetched[0]).toBe('manifest.json');
   const tiles = fetched.slice(1);
@@ -393,6 +393,23 @@ test('loadTiledSim fetches the version 3 manifest and the tiles around the spawn
   expect(tiles).not.toContain('sim_3_0.bin'); // (between the two, 500 m from both)
   expect(fetched.filter((f) => f === 'manifest.json')).toHaveLength(1);
   expect(sim.tiled!.ready([start])).toBe(true);
+});
+
+test('loadTiledSim: a spawn tile that fails is retried after its backoff (the notice says when), not fatal', async () => {
+  const w = tileFiles();
+  let now = 0, fails = 2;
+  const fetchFile = async (name: string) => {
+    if (name === 'sim_0_0.bin' && fails-- > 0) return new Response(null, { status: 503 });
+    return new Response(w.files.get(name)!.slice(0));
+  };
+  const notices: string[] = [], waits: number[] = [];
+  const sleep = async (ms: number) => { waits.push(ms); now += ms; };
+  const { sim } = await loadTiledSim(fetchFile, undefined, decodeHere, { onRetry: (t) => notices.push(t), now: () => now, sleep });
+  expect(sim.tiled!.loaded('0_0')).toBe(true);
+  expect(waits).toEqual([5_000, 15_000]);
+  expect(notices).toEqual(['Umgebung konnte nicht geladen werden – neuer Versuch in 5 s', 'Umgebung konnte nicht geladen werden – neuer Versuch in 15 s', '']); // ('' once it is built)
+  // an error that names no chunk stays fatal
+  await expect(loadTiledSim(async () => new Response('{}'), undefined, decodeHere)).rejects.toThrow();
 });
 
 test('failedKeys: the chunks an ensure error names, exactly (1_1 is not 1_10), through its causes', () => {

@@ -185,6 +185,7 @@ try {
   await walkTo(t, 0.15, 'walking to the door', { seconds: 10 }); // (from wherever in the section: first abeam the door)
   const onPlatform = await walkTo(out, 0.8, 'walking out of the train', { seconds: 15 });
   const there = transit.stations[t.station], thereY = platformY(transit, t.station, t.x, t.z, false);
+  if (thereY === null) throw new Error(`no platform of station ${t.station} (${there?.name ?? '?'}) in the manifest's tracks: cannot check where the figure got out`);
   if (Math.abs(onPlatform.y - thereY) > 0.3) throw new Error(`not on the platform after getting out (y ${onPlatform.y.toFixed(2)}, platform ${thereY.toFixed(2)})`);
   await shot('transit-7-arrived');
   console.log(`out at ${there.name}: (${onPlatform.x.toFixed(1)}, ${onPlatform.y.toFixed(2)}, ${onPlatform.z.toFixed(1)})`);

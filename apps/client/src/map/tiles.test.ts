@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { MapData, MapRoad } from '@nn/shared';
-import { MAP_DETAIL_SCALE, MAP_DROP_M, MAP_ROAD_MARGIN_M, MAP_WANT_M, MapTiles, mapRequest } from './tiles';
+import { mapTiles } from '../../../../packages/pipeline/src/tiles/maptiles';
+import { itemTiles, MAP_DETAIL_SCALE, MAP_DROP_M, MAP_ROAD_MARGIN_M, MAP_WANT_M, MapTiles, mapRequest } from './tiles';
 import { StreetTracker } from './street';
 import type { MapView } from './view';
 
@@ -189,5 +190,49 @@ describe('MapTiles', () => {
     store.follow(150, 100);
     expect(store.keys()).toEqual(['0_0']);
     expect(store.revision).toBeGreaterThan(rev);
+  });
+});
+
+describe('tiles an item lies in: the client\'s rule is the pipeline\'s (mapTiles)', () => {
+  it('for items on tile lines (x = ±1000, z = 0), across them and at negative coordinates', () => {
+    const world = data({
+      roads: [
+        road('on x = 1000', [1000, 100, 1000, 400]),
+        road('on x = −1000', [-1000, -400, -1000, -100]),
+        road('on z = 0', [-300, 0, 300, 0]),
+        road('ends on x = 1000', [600, 50, 1000, 50]),
+        road('starts on x = −1000', [-1000, 50, -1400, 50]),
+        road('across the corner', [-50, -50, 50, 50]),
+        road('negative', [-2500, -2500, -2100, -1900]),
+        road('a point on the corner', [1000, 0, 1000, 0]),
+      ],
+      buildings: [[-1000, -1000, -990, -1000, -990, -990], [999.5, 0, 1000.5, 0, 1000, 1]],
+      greens: [[-0.001, -0.001, 0, 0, 0.001, -0.001]],
+      squares: [{ name: 'Platz', pts: [-1, 999, 1, 999, 1, 1001] }],
+    });
+    const piped = mapTiles(world);
+    const holders = <T>(pick: (d: MapData) => readonly T[], same: (a: T) => boolean) =>
+      [...piped].filter(([, d]) => pick(d).some(same)).map(([k]) => k).sort();
+    const keysOf = (r: readonly number[]) => {
+      const out: string[] = [];
+      for (let kz = r[1]!; kz <= r[3]!; kz++) for (let kx = r[0]!; kx <= r[2]!; kx++) out.push(`${kx}_${kz}`);
+      return out.sort();
+    };
+    for (const r of world.roads) expect(keysOf(itemTiles(r.pts, SIZE)), r.name).toEqual(holders((d) => d.roads, (x) => x.name === r.name));
+    world.buildings.forEach((b, i) => expect(keysOf(itemTiles(b, SIZE)), `building ${i}`).toEqual(holders((d) => d.buildings, (x) => x[0] === b[0] && x[1] === b[1])));
+    expect(keysOf(itemTiles(world.greens[0]!, SIZE))).toEqual(holders((d) => d.greens, () => true));
+    expect(keysOf(itemTiles(world.squares[0]!.pts, SIZE))).toEqual(holders((d) => d.squares, () => true));
+  });
+
+  it('every item once when all its tiles are loaded (no duplicates, none missing)', async () => {
+    const world = data({
+      roads: [road('on x = 1000', [1000, 100, 1000, 400]), road('on z = 0', [-300, 0, 300, 0]), road('negative', [-1500, -10, -500, -10])],
+    });
+    const { store, reads, answer } = setup(world);
+    store.request(-2000, -2000, 2000, 2000);
+    expect(reads.length).toBe(mapTiles(world).size);
+    await answer(...reads.map((f) => f.slice('map_'.length, -'.json'.length)));
+    const names = store.query(-2000, -2000, 2000, 2000, true).roads.map((r) => r.name).sort();
+    expect(names).toEqual(['negative', 'on x = 1000', 'on z = 0']);
   });
 });

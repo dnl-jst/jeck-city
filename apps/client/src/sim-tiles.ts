@@ -267,7 +267,9 @@ export class TileStreamer {
 
   /**
    * Whether every chunk within HOLD_MARGIN of (x, z) is loaded: where it is, a correction
-   * replays its inputs (WorldSim.replay) and the prediction may step.
+   * replays its inputs (WorldSim.replay) and the prediction may step. (The first step after a chunk arrived does not
+   * see its colliders in scene queries yet, the character controller and the wheel rays: Rapier updates its query
+   * pipeline in the step. After a hold that can cost one tick of mismatch and a correction, as for addPlayer.)
    */
   groundAt(x: number, z: number): boolean {
     return this.sim.tiled?.ready([{ x, z }], HOLD_MARGIN) ?? true;
@@ -385,17 +387,39 @@ export function takingFirst(take: (key: string) => SimTile | undefined, source: 
 /**
  * The simulation the client starts with: the version 3 manifest, then (WorldSim.create, active 'players') the sim tiles
  * needed around the manifest's spawn and `start` (a ?cam link), the ones wanted around them fetched ahead; nothing of
- * the whole world. fetchFile: WorldFiles.fetch. take: tiles fetched for drawing, taken before `source` downloads
- * (takingFirst); `source` is the raw download (the draw side fetches through it).
+ * the whole world. The needed chunks are built in one go. A needed tile that fails is tried again after its backoff
+ * (ClientTileSource), onRetry(text) saying when (the hold's notice); an error that names no chunk rejects.
+ * fetchFile: WorldFiles.fetch. take: tiles fetched for drawing, taken before `source` downloads (takingFirst); `source`
+ * is the raw download (the draw side fetches through it). now, sleep: the clock and the wait (tests).
  */
 export async function loadTiledSim(
-  fetchFile: (name: string, init?: { signal?: AbortSignal }) => Promise<Response>, start: XZ | undefined, decode: DecodeTile, sliceMs?: number,
-  take?: (key: string) => SimTile | undefined,
+  fetchFile: (name: string, init?: { signal?: AbortSignal }) => Promise<Response>, start: XZ | undefined, decode: DecodeTile,
+  opts: {
+    take?: (key: string) => SimTile | undefined; onRetry?: (text: string) => void;
+    now?: () => number; sleep?: (ms: number) => Promise<void>;
+  } = {},
 ): Promise<{ sim: WorldSim; manifest: WorldManifestV3; dir: ChunkDirectory; source: ClientTileSource }> {
+  const now = opts.now ?? (() => performance.now());
+  const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const manifest = parseManifestV3(await (await fetchFile(MANIFEST_FILE)).json());
   const dir = new ChunkDirectory(manifest.chunks);
-  const source = new ClientTileSource(async (f, signal) => (await fetchFile(f, { signal })).arrayBuffer(), dir, decode);
-  // in slices: the page (name field, loading screen) stays responsive while the colliders are built
-  const sim = await WorldSim.create({ manifest, source: take ? takingFirst(take, source) : source }, { active: 'players', sliceMs, streamCity: start ? [start] : [] });
+  const source = new ClientTileSource(async (f, signal) => {
+    const r = await fetchFile(f, { signal });
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    return r.arrayBuffer();
+  }, dir, decode, now);
+  const retry = async (err: unknown): Promise<void> => {
+    const keys = failedKeys(err);
+    if (keys.size === 0) throw err;
+    console.error(err);
+    let next = Infinity;
+    for (const k of keys) next = Math.min(next, source.failing().get(k)?.retryAt ?? Infinity);
+    const wait = Number.isFinite(next) ? Math.max(0, next - now()) : retryDelayMs(1);
+    opts.onRetry?.(groundNotice(Infinity, new Map([...keys].map((k) => [k, { retryAt: now() + wait }])), now(), [...keys]));
+    await sleep(wait);
+  };
+  const take = opts.take;
+  const sim = await WorldSim.create({ manifest, source: take ? takingFirst(take, source) : source }, { active: 'players', streamCity: start ? [start] : [], retry });
+  opts.onRetry?.('');
   return { sim, manifest, dir, source };
 }

@@ -24,8 +24,28 @@ export function mapRequest(v: MapView): { box: [number, number, number, number];
   return { box: viewBox(v), detail: v.scale >= MAP_DETAIL_SCALE };
 }
 
-type Kind = 'roads' | 'buildings' | 'greens' | 'squares';
+export type MapKind = 'roads' | 'buildings' | 'greens' | 'squares';
+type Kind = MapKind;
 const KINDS: readonly Kind[] = ['roads', 'buildings', 'greens', 'squares'];
+/** Numeric tile key (|kx|, |kz| < 32768 tiles): no string per lookup in the per-frame queries. */
+const num = (kx: number, kz: number): number => (kx + 32768) * 65536 + (kz + 32768);
+
+/**
+ * The tiles (kx0, kz0, kx1, kz1; side `size`) a flat [x0, z0, x1, z1, …] item lies in, by the pipeline's rule (mapTiles:
+ * its bounding box against half-open squares, kx = floor(x / size)); an item without points: an empty range.
+ */
+export function itemTiles(pts: readonly number[], size: number): [number, number, number, number] {
+  let x0 = Infinity, z0 = Infinity, x1 = -Infinity, z1 = -Infinity;
+  for (let k = 0; k + 1 < pts.length; k += 2) {
+    const x = pts[k]!, z = pts[k + 1]!;
+    if (x < x0) x0 = x;
+    if (x > x1) x1 = x;
+    if (z < z0) z0 = z;
+    if (z > z1) z1 = z;
+  }
+  if (x0 > x1) return [1, 1, 0, 0];
+  return [Math.floor(x0 / size), Math.floor(z0 / size), Math.floor(x1 / size), Math.floor(z1 / size)];
+}
 /** Per item the tiles its bounding box overlaps (as the pipeline cut them): kx0, kz0, kx1, kz1. */
 type Ranges = Int32Array;
 type Tile = { data: MapData; grid: MapGrid; ranges: Record<Kind, Ranges> };
@@ -46,6 +66,8 @@ export class MapTiles {
   revision = 0;
   private readonly files = new Map<string, string>();
   private readonly loaded = new Map<string, Tile>();
+  /** The loaded tiles by numeric key (num), for the queries. */
+  private readonly byNum = new Map<number, Tile>();
   private readonly loading = new Set<string>();
   private readonly failed = new Map<string, { count: number; retryAt: number }>();
   private readonly overviewGrid: MapGrid;
@@ -100,6 +122,7 @@ export class MapTiles {
       const b = t.data.bounds;
       if (Math.hypot(Math.max(b.minX - x, 0, x - b.maxX), Math.max(b.minZ - z, 0, z - b.maxZ)) <= MAP_DROP_M) continue;
       this.loaded.delete(key);
+      this.byNum.delete(this.numOf(key));
       this.revision++;
     }
   }
@@ -121,26 +144,26 @@ export class MapTiles {
   /**
    * What is drawn in the rectangle: with `detail`, the loaded tiles it touches (widened by MAP_ROAD_MARGIN_M) and the
    * overview's items where none of their tiles is loaded; without, the overview alone. Water, tram stops and the
-   * boundary whole.
+   * boundary whole. kinds: the item lists to fill (default all; the street name asks for the roads only).
    */
-  query(minX: number, minZ: number, maxX: number, maxZ: number, detail: boolean): MapLayers {
+  query(minX: number, minZ: number, maxX: number, maxZ: number, detail: boolean, kinds: readonly MapKind[] = KINDS): MapLayers {
     const m = MAP_ROAD_MARGIN_M;
     const [x0, z0, x1, z1] = [minX - m, minZ - m, maxX + m, maxZ + m];
     const ov = this.overview;
     const items = this.overviewGrid.query(x0, z0, x1, z1);
     const out: MapLayers = { boundary: ov.boundary, water: ov.water, tramStops: ov.tramStops, tram: items.tram.map((i) => ov.tram[i]!), roads: [], buildings: [], greens: [], squares: [] };
     const q = this.range(minX, minZ, maxX, maxZ);
-    for (const kind of KINDS) {
+    for (const kind of kinds) {
       const list = ov[kind] as unknown[], to = out[kind] as unknown[], r = this.overviewRanges[kind];
       for (const i of items[kind]) if (!detail || this.first(r, i, q) === null) to.push(list[i]);
     }
     if (!detail) return out;
     for (let kz = q[1]; kz <= q[3]; kz++) {
       for (let kx = q[0]; kx <= q[2]; kx++) {
-        const t = this.loaded.get(`${kx}_${kz}`);
+        const t = this.byNum.get(num(kx, kz));
         if (!t) continue;
         const found = t.grid.query(x0, z0, x1, z1);
-        for (const kind of KINDS) {
+        for (const kind of kinds) {
           const list = t.data[kind] as unknown[], to = out[kind] as unknown[], r = t.ranges[kind];
           for (const i of found[kind]) if (this.first(r, i, q) === t) to.push(list[i]);
         }
@@ -155,7 +178,7 @@ export class MapTiles {
     const kx0 = Math.max(r[o]!, q[0]), kz0 = Math.max(r[o + 1]!, q[1]), kx1 = Math.min(r[o + 2]!, q[2]), kz1 = Math.min(r[o + 3]!, q[3]);
     for (let kz = kz0; kz <= kz1; kz++) {
       for (let kx = kx0; kx <= kx1; kx++) {
-        const t = this.loaded.get(`${kx}_${kz}`);
+        const t = this.byNum.get(num(kx, kz));
         if (t) return t;
       }
     }
@@ -172,24 +195,16 @@ export class MapTiles {
     return { roads: this.ranges(d.roads.map((r) => r.pts)), buildings: this.ranges(d.buildings), greens: this.ranges(d.greens), squares: this.ranges(d.squares.map((sq) => sq.pts)) };
   }
 
-  /** Per item the tiles its points' bounding box overlaps (the pipeline's rule: kx = floor(x / size)). */
+  /** Per item the tiles it lies in (itemTiles). */
   private ranges(lists: readonly (readonly number[])[]): Ranges {
     const out = new Int32Array(lists.length * 4);
-    const s = this.size;
-    lists.forEach((pts, i) => {
-      let x0 = Infinity, z0 = Infinity, x1 = -Infinity, z1 = -Infinity;
-      for (let k = 0; k + 1 < pts.length; k += 2) {
-        const x = pts[k]!, z = pts[k + 1]!;
-        if (x < x0) x0 = x;
-        if (x > x1) x1 = x;
-        if (z < z0) z0 = z;
-        if (z > z1) z1 = z;
-      }
-      // (an item without points is in no tile: an empty range)
-      if (x0 > x1) out.set([1, 1, 0, 0], i * 4);
-      else out.set([Math.floor(x0 / s), Math.floor(z0 / s), Math.floor(x1 / s), Math.floor(z1 / s)], i * 4);
-    });
+    lists.forEach((pts, i) => out.set(itemTiles(pts, this.size), i * 4));
     return out;
+  }
+
+  private numOf(key: string): number {
+    const [kx, kz] = key.split('_').map(Number);
+    return num(kx!, kz!);
   }
 
   private async load(key: string, file: string): Promise<void> {
@@ -198,7 +213,9 @@ export class MapTiles {
     const timer = setTimeout(() => abort.abort(), this.timeoutMs);
     try {
       const data = parseMapData(await this.read(file, abort.signal));
-      this.loaded.set(key, { data, grid: new MapGrid(data), ranges: this.rangesOf(data) });
+      const t: Tile = { data, grid: new MapGrid(data), ranges: this.rangesOf(data) };
+      this.loaded.set(key, t);
+      this.byNum.set(this.numOf(key), t);
       this.failed.delete(key);
       this.revision++;
     } catch (err) {

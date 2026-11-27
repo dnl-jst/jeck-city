@@ -86,8 +86,12 @@ export async function openWorld(base) {
    * the tiles: 2–45 m ahead, |side| < 1.5 m (half a car and a margin), 0.3–2 m above the terrain (above kerbs and
    * pavement, below decks). Triangles are sampled at their corners, along their edges and inside every ≤ 0.5 m; only
    * the pieces whose square comes near the corridor are looked at. `tiles`: the decoded tiles by chunk key (all within
-   * 50 m of the car must be there).
+   * CLEAR_SCAN m of the car must be there).
    */
+  /** m: a collision triangle reaches at most this far beyond its piece's square (its edges are ≤ 32 m; 2/3 of that suffices, see TRIANGLE_REACH). */
+  const REACH = 32;
+  /** m: the chunks clearOfCollision reads around a car: the corridor (45 m ahead, 2 m of slack) and REACH beyond it. */
+  const CLEAR_SCAN = 45 + 2 + REACH;
   const clearOfCollision = (c, tiles) => {
     const sx = Math.sin(c.heading), cz = Math.cos(c.heading);
     const ex = c.x + 45 * sx, ez = c.z + 45 * cz;
@@ -102,13 +106,12 @@ export async function openWorld(base) {
       const g = ground(x, z);
       return g !== null && y > g + 0.3 && y < g + 2;
     };
-    for (const e of dir.near(c.x, c.z, 50)) {
+    for (const e of dir.near(c.x, c.z, CLEAR_SCAN)) {
       const t = tiles.get(e.key);
       if (!t) throw new Error(`clearCar: tile ${e.key} near (${c.x}, ${c.z}) not read`);
       const v = t.vertices;
       for (const p of t.pieces) {
-        // (a triangle reaches at most 32 m beyond its piece's square)
-        if (p.x0 + p.size + 32 < lo.x || p.x0 - 32 > hi.x || p.z0 + p.size + 32 < lo.z || p.z0 - 32 > hi.z) continue;
+        if (p.x0 + p.size + REACH < lo.x || p.x0 - REACH > hi.x || p.z0 + p.size + REACH < lo.z || p.z0 - REACH > hi.z) continue;
         for (let k = 0; k < p.idx.length; k += 3) {
           const a = 3 * p.idx[k], b = 3 * p.idx[k + 1], d = 3 * p.idx[k + 2];
           const xs = [v[a], v[b], v[d]], zs = [v[a + 2], v[b + 2], v[d + 2]];
@@ -164,7 +167,7 @@ export async function openWorld(base) {
         return !(along > -3 && along < 45 && Math.abs(side) < 3);
       });
       return this.find('car', (c, near) => near.bikes.every((k) => Math.hypot(k.x - c.x, k.z - c.z) > 8) && clearAhead(c, near.parked)
-        && clearOfCollision(c, near.tiles));
+        && clearOfCollision(c, near.tiles), { margin: CLEAR_SCAN }); // (every tile clearOfCollision reads is there)
     },
     /** Bike `id` (sim id) as its tile has it. */
     async bike(id) {

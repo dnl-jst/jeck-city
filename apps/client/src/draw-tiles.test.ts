@@ -109,7 +109,7 @@ test('a strip world booted around the spawn: the drawn objects come from the dec
   const w = tileFiles();
   const fetchFile = async (name: string) => new Response(w.files.get(name)!.slice(0));
   const tiles = new DrawTiles(new ChunkDirectory(w.manifest.chunks));
-  const { sim, source } = await loadTiledSim(fetchFile, undefined, tiles.tap(decodeHere), 12);
+  const { sim, source } = await loadTiledSim(fetchFile, undefined, tiles.tap(decodeHere));
   await sim.tiled!.settled();
   tiles.attach((key) => source.load(key));
   // lamp 0 (60, 30) of chunk 0_0: from the sim's own download, no second request
@@ -156,7 +156,7 @@ test('booted as boot.ts wires it: a tile fetched for drawing is handed to the si
   const asked: string[] = [];
   const fetchFile = async (name: string) => { asked.push(name); return new Response(w.files.get(name)!.slice(0)); };
   const tiles = new DrawTiles(new ChunkDirectory(w.manifest.chunks));
-  const { sim, source } = await loadTiledSim(fetchFile, undefined, tiles.tap(decodeHere), 12, (key) => tiles.take(key));
+  const { sim, source } = await loadTiledSim(fetchFile, undefined, tiles.tap(decodeHere), { take: (key) => tiles.take(key) });
   await sim.tiled!.settled();
   tiles.attach((key) => source.load(key));
   expect((await tiles.load('7_0')).lamps.map((l) => l.x)).toEqual([1400]); // drawn ahead of the simulation

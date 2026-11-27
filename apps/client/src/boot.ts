@@ -430,10 +430,12 @@ const drawTilesLoad: Promise<DrawTiles> = manifestLoad.then((m) => (drawTiles = 
 /** The version 3 manifest and the sim tiles around the start → the simulated world (built while the spawn chunks stream in). */
 let physicsLoading = true;
 let worldStatus = '';
-const showStatus = (): void => hud.setStatus(physicsLoading ? `${worldStatus} · Physik …` : worldStatus);
+/** Why the physics waits (a spawn tile that failed: when it is tried again); empty while it just loads. */
+let physicsNotice = '';
+const showStatus = (): void => hud.setStatus(physicsLoading ? `${worldStatus} · ${physicsNotice || 'Physik …'}` : worldStatus);
 async function loadSim(): Promise<Awaited<ReturnType<typeof loadTiledSim>>> {
-  // tiles decode in a worker; only their colliders are built here, in slices of 12 ms; every decoded tile's objects
-  // are kept for drawing (DrawTiles)
+  // tiles decode in a worker; only their colliders are built here (the chunks needed at the start in one go, as after
+  // a teleport); every decoded tile's objects are kept for drawing (DrawTiles)
   const worker = browserDecoder();
   const decode: DecodeTile = async (buf, file) => {
     const tile = await worker(buf, file);
@@ -445,7 +447,8 @@ async function loadSim(): Promise<Awaited<ReturnType<typeof loadTiledSim>>> {
   // a tile fetched for drawing ahead of the simulation is handed to it when it gets there (no second download), and
   // chunks drawn beyond the simulated ones are fetched through the simulation's source (a request in flight is shared)
   const tiles = await drawTilesLoad;
-  const t = await loadTiledSim(fetchFile, start, decode, 12, (key) => tiles.take(key));
+  // a spawn tile that fails is tried again after its backoff; the loading screen says when
+  const t = await loadTiledSim(fetchFile, start, decode, { take: (key) => tiles.take(key), onRetry: (text) => { physicsNotice = text; showStatus(); } });
   tiles.attach((key) => t.source.load(key));
   physicsLoading = false; // only once the world is built
   showStatus();

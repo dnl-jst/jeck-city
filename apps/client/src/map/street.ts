@@ -1,6 +1,8 @@
-import type { MapLayers } from './tiles';
+import type { MapKind, MapLayers } from './tiles';
 
 const MAX_DIST = 25;
+/** The street name needs the roads only. */
+const ROADS: readonly MapKind[] = ['roads'];
 /** A different name only replaces the current one if it is at least this much closer (m). */
 const SWITCH_MARGIN = 4;
 
@@ -21,12 +23,12 @@ export class StreetTracker {
   private current = '';
 
   /** `map`: the map around the player (MapTiles: the loaded tiles, else the overview's main roads). */
-  constructor(private readonly map: { query(minX: number, minZ: number, maxX: number, maxZ: number, detail: boolean): Pick<MapLayers, 'roads'> }) {}
+  constructor(private readonly map: { query(minX: number, minZ: number, maxX: number, maxZ: number, detail: boolean, kinds?: readonly MapKind[]): Pick<MapLayers, 'roads'> }) {}
 
   /** Returns the current street name, '' if no named road is within MAX_DIST. */
   update(x: number, z: number): string {
     const near = new Map<string, number>();
-    for (const r of this.map.query(x - MAX_DIST, z - MAX_DIST, x + MAX_DIST, z + MAX_DIST, true).roads) {
+    for (const r of this.map.query(x - MAX_DIST, z - MAX_DIST, x + MAX_DIST, z + MAX_DIST, true, ROADS).roads) {
       if (!r.name) continue;
       const d = distToPolyline(r.pts, x, z);
       if (d <= MAX_DIST && d < (near.get(r.name) ?? Infinity)) near.set(r.name, d);

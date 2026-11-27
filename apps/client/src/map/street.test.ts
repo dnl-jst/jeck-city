@@ -16,6 +16,16 @@ const data: MapData = {
 const make = () => new StreetTracker(new MapTiles(data, { size: 1000, tiles: [] }, () => Promise.reject(new Error('no tiles'))));
 
 describe('StreetTracker', () => {
+  it('asks the map for its roads only (no buildings, greens or squares per frame)', () => {
+    const tiles = new MapTiles({ ...data, buildings: [[1, 1, 2, 1, 2, 2]] }, { size: 1000, tiles: [] }, () => Promise.reject(new Error('no tiles')));
+    const asked: unknown[] = [];
+    const t = new StreetTracker({ query: (a, b, c, d, detail, kinds) => { asked.push(kinds); return tiles.query(a, b, c, d, detail, kinds); } });
+    expect(t.update(50, 3)).toBe('A');
+    expect(asked).toEqual([['roads']]);
+    expect(tiles.query(-10, -10, 10, 10, true, ['roads']).buildings).toEqual([]);
+    expect(tiles.query(-10, -10, 10, 10, true).buildings).toHaveLength(1);
+  });
+
   it('names the nearest named road', () => {
     expect(make().update(50, 3)).toBe('A');
   });
