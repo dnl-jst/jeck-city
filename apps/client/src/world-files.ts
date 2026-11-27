@@ -34,9 +34,10 @@ export class WorldFiles {
     return worldFileUrl(this.index, this.worldUrl, name);
   }
 
-  /** Downloads a world file; rejects with FetchError when the download fails. */
-  async fetch(name: string): Promise<Response> {
-    return fetchOk(this.url(name), this.worldUrl === null ? { cache: 'no-cache' } : undefined, this.fetchFn);
+  /** Downloads a world file; rejects with FetchError when the download fails (init.signal: aborts it). */
+  async fetch(name: string, init?: { signal?: AbortSignal }): Promise<Response> {
+    const opts: RequestInit = { ...(this.worldUrl === null ? { cache: 'no-cache' as const } : {}), ...(init?.signal ? { signal: init.signal } : {}) };
+    return fetchOk(this.url(name), Object.keys(opts).length > 0 ? opts : undefined, this.fetchFn);
   }
 
   /** The logical name of an address url() returned; null for any other URL. */

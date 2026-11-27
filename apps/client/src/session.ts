@@ -74,14 +74,15 @@ export class OfflineSession implements Session {
   constructor(readonly sim: WorldSim, readonly me: PlayerId, private readonly gate: StepGate = () => true) {}
 
   /**
-   * Puts the own figure at (x, z) once `ground` (the chunks there loaded) has resolved and one step has run since:
-   * scene queries (the spawn ray onto a kerb or deck) see new colliders only after a step. Until then the figure plays
-   * on where it is. Resolves when it stands there; rejects (the figure stays) if it cannot stand there (no terrain); a
-   * later moveTo replaces an earlier one that has not happened yet.
+   * Puts the own figure at (x, z) in the first frame after `ground` (the chunks there loaded) has resolved, also out of
+   * a held spot (see land). Until then the figure plays on where it is. Resolves when it stands there; rejects (the
+   * figure stays) if it cannot stand there (no terrain) or the ground fails; a later moveTo replaces (rejects) an earlier
+   * one that has not happened yet.
    */
   moveTo(at: { x: number; z: number }, ground: Promise<void>): Promise<void> {
     return new Promise((resolve, reject) => {
       const m = { at: { x: at.x, z: at.z }, ready: false, done: resolve, fail: reject };
+      this.move?.fail(new Error('teleport: replaced by a later one'));
       this.move = m;
       ground.then(() => { m.ready = true; }, (err: unknown) => {
         if (this.move === m) this.move = null;
@@ -98,33 +99,44 @@ export class OfflineSession implements Session {
     return NO_OFFSET;
   }
 
+  /**
+   * A move whose ground is in: the figure leaves, one step runs without it (scene queries see the new colliders only
+   * after a step), and it is added there; also out of a held spot. No ground there: back where it was.
+   */
+  private land(m: NonNullable<OfflineSession['move']>, ev: SimEvent[]): void {
+    this.move = null;
+    const was = this.sim.player(this.me).pos;
+    this.sim.removePlayer(this.me);
+    for (const e of this.sim.step(new Map())) ev.push(e);
+    try {
+      this.sim.addPlayer(this.me, m.at);
+      m.done();
+    } catch (err) {
+      this.sim.addPlayer(this.me, { x: was.x, z: was.z });
+      m.fail(err);
+    }
+    this.steps++;
+    this.onStep?.();
+  }
+
   frame(dt: number, input: PlayerInput, radioCmd?: StationId | null): SimEvent[] {
     if (radioCmd !== undefined) this.sim.setRadio(this.me, radioCmd);
     this.use ||= input.use;
     this.jump ||= input.jump;
     this.bell ||= input.bell === true;
     const ev: SimEvent[] = [];
+    if (this.move?.ready) this.land(this.move, ev);
     this.held = !this.gate();
-    if (this.held) return ev;
+    if (this.held) {
+      // (a tap during a hold must not act when it ends)
+      this.use = this.jump = this.bell = false;
+      return ev;
+    }
     this.stepper.advance(dt, () => {
       const i: PlayerInput = { ...input, use: this.use, jump: this.jump, bell: this.bell };
       this.use = this.jump = this.bell = false;
       for (const e of this.sim.step(new Map([[this.me, i]]))) ev.push(e);
       this.steps++;
-      const m = this.move;
-      if (m?.ready) {
-        this.move = null;
-        const was = this.sim.player(this.me).pos;
-        this.sim.removePlayer(this.me);
-        try {
-          this.sim.addPlayer(this.me, m.at);
-          m.done();
-        } catch (err) {
-          // (no ground there, e.g. beyond the terrain): back where it was
-          this.sim.addPlayer(this.me, { x: was.x, z: was.z });
-          m.fail(err);
-        }
-      }
       this.onStep?.();
     });
     return ev;

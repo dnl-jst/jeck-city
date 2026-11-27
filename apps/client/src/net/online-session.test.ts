@@ -655,7 +655,8 @@ describe('OnlineSession on tiles (a players client of an all server)', () => {
     let open = true;
     const waiting: (() => void)[] = [];
     const read = async (f: string) => {
-      if (!open) await new Promise<void>((r) => waiting.push(r));
+      // (stalled: every tile but 7_0, where the car comes from: it is adopted, while 6_0 around it stays out)
+      if (!open && f !== 'sim_7_0.bin') await new Promise<void>((r) => waiting.push(r));
       return w.files.get(f)!.slice(0);
     };
     const server = await WorldSim.create(fixtureWorld(stripAssets()), { active: 'all' });
@@ -664,8 +665,7 @@ describe('OnlineSession on tiles (a players client of an all server)', () => {
     client.addPlayer(ME, at);
     const net = new FakeNet(server, 40);
     const streamer = new TileStreamer(client);
-    // (the adopter has a source of its own that always answers)
-    const adopter = new Adopter(client, new ClientTileSource(async (f) => w.files.get(f)!.slice(0), dir, decodeHere), dir);
+    const adopter = new Adopter(client);
     const wanted: string[] = [];
     const session = new OnlineSession(client, net.link, {
       now: () => net.t,
@@ -705,7 +705,8 @@ describe('OnlineSession on tiles (a players client of an all server)', () => {
     t.server.step(new Map([[ME, { ...N, use: true }]]));
     for (let k = 0; k < 400; k++) t.server.step(new Map());
     expect(t.server.player(ME).carId).toBe(car);
-    const held = await frames(t, 1500, rnd);
+    // (E pressed throughout the hold: it must not get the player out once the hold ends)
+    const held = await frames(t, 1500, rnd, () => ({ ...N, use: t.session.held }));
     expect(t.wanted).toContain(`car:${car}`);
     expect(t.client.cars.has(car)).toBe(true);
     // the correction applied once the car was there; the ground is not: no steps, the car where the server has it

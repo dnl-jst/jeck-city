@@ -1,7 +1,7 @@
-import { describe, expect, test } from 'vitest';
+import { describe, expect, test, vi } from 'vitest';
 import { ACTIVE_DISTANCES, chunkDistance, ChunkDirectory, decodeSimTile, WorldSim, type SimTile } from '@nn/shared';
 import {
-  Adopter, answerDecode, ClientTileSource, decodeHere, groundNotice, groundOf, HOLD_MARGIN, loadTiledSim, undergroundAt, retryDelayMs, tileTransfers, TileStreamer, workerDecoder,
+  Adopter, answerDecode, ClientTileSource, TileBackoff, decodeHere, groundNotice, groundOf, HOLD_MARGIN, loadTiledSim, undergroundAt, retryDelayMs, tileTransfers, TileStreamer, workerDecoder,
   type DecodeReply, type DecodeRequest, type WorkerLike,
 } from './sim-tiles';
 import { tileFiles } from './tile-world.test-util';
@@ -52,6 +52,40 @@ describe('ClientTileSource', () => {
     expect(src.failing().size).toBe(0);
   });
 
+  test('a download that does not answer within the timeout fails (aborted): backoff, then the next try loads it', async () => {
+    const w = tileFiles(), dir = new ChunkDirectory(w.manifest.chunks), reads: string[] = [], signals: AbortSignal[] = [];
+    let now = 0;
+    const read = (file: string, signal: AbortSignal): Promise<ArrayBuffer> => {
+      reads.push(file);
+      signals.push(signal);
+      return reads.length === 1 ? new Promise(() => {}) : Promise.resolve(copy(w.files.get(file)!)); // the first never answers
+    };
+    const src = new ClientTileSource(read, dir, decodeHere, () => now, 30);
+    await expect(src.load('1_0')).rejects.toThrow(/sim tile 1_0: no answer within 0.03 s/);
+    expect(signals[0]!.aborted).toBe(true);
+    expect(src.failing().get('1_0')).toEqual({ count: 1, retryAt: 5_000 });
+    await expect(src.load('1_0')).rejects.toBeInstanceOf(TileBackoff);
+    expect(reads).toHaveLength(1);
+    now = 5_000;
+    expect((await src.load('1_0')).ix).toBe(1);
+    expect(src.failing().size).toBe(0);
+  });
+
+  test('a decode that hangs counts against the same timeout', async () => {
+    const w = tileFiles(), dir = new ChunkDirectory(w.manifest.chunks);
+    const src = new ClientTileSource(async (f) => copy(w.files.get(f)!), dir, () => new Promise(() => {}), () => 0, 30);
+    await expect(src.load('1_0')).rejects.toThrow(/no answer within/);
+    expect(src.failing().has('1_0')).toBe(true);
+  });
+
+  test('loads of one key at the same time share one download (a failure counts once)', async () => {
+    const { src, reads } = source(new Set(['sim_1_0.bin']));
+    const r = await Promise.allSettled([src.load('1_0'), src.load('1_0')]);
+    expect(r.map((x) => x.status)).toEqual(['rejected', 'rejected']);
+    expect(reads).toEqual(['sim_1_0.bin']);
+    expect(src.failing().get('1_0')!.count).toBe(1);
+  });
+
   test('a tile holding another chunk is rejected', async () => {
     const w = tileFiles(), dir = new ChunkDirectory(w.manifest.chunks);
     const src = new ClientTileSource(async () => copy(w.files.get('sim_2_0.bin')!), dir, decodeHere);
@@ -73,30 +107,70 @@ describe('the decode worker', () => {
     expect(bad).toEqual({ reply: { id: 8, error: expect.stringMatching(/sim_9_9.bin: truncated/) }, transfer: [] });
   });
 
-  test('workerDecoder posts the download (transferred) and resolves with the answer; a failing worker rejects what is open', async () => {
+  /** A fake worker answering with answerDecode (asynchronously, as a real one); 'never' files get no answer. */
+  function fakeWorker() {
     const posted: { m: DecodeRequest; transfer: Transferable[] }[] = [];
     const worker: WorkerLike = {
       onmessage: null,
       postMessage(m, transfer) {
         posted.push({ m, transfer });
-        // (as structured clone with transfer: the worker gets the buffer; it answers asynchronously)
+        const clone = { ...m, buf: m.buf.slice(0) }; // (structured clone without transfer: a copy)
         queueMicrotask(() => {
-          if (m.file === 'never') return;
-          const { reply } = answerDecode(m);
-          worker.onmessage!({ data: reply as DecodeReply });
+          if (m.file.startsWith('never')) return;
+          const { reply } = answerDecode(clone);
+          worker.onmessage?.({ data: reply as DecodeReply });
         });
       },
     };
+    return { worker, posted };
+  }
+  const tile = (f: string) => copy(tileFiles().files.get(f)!);
+
+  test('workerDecoder posts a copy of the download and resolves with the answer; decode errors come back', async () => {
+    const { worker, posted } = fakeWorker();
     const decode = workerDecoder(worker);
-    const w = tileFiles(), buf = copy(w.files.get('sim_1_0.bin')!);
+    const buf = tile('sim_1_0.bin');
     const t = await decode(buf, 'sim_1_0.bin');
     expect([t.ix, t.iz]).toEqual([1, 0]);
-    expect(posted[0]!.transfer).toEqual([buf]);
-    expect(t).toEqual(decodeSimTile(copy(w.files.get('sim_1_0.bin')!), 'sim_1_0.bin'));
+    expect(posted[0]!.transfer).toEqual([]);
+    expect(buf.byteLength).toBeGreaterThan(0); // (kept here: the fallback if the worker dies)
+    expect(t).toEqual(decodeSimTile(tile('sim_1_0.bin'), 'sim_1_0.bin'));
     await expect(decode(new ArrayBuffer(2), 'sim_5_5.bin')).rejects.toThrow(/sim_5_5.bin: truncated/);
-    const open = decode(new ArrayBuffer(2), 'never');
-    worker.onerror!(new Error('boom'));
-    await expect(open).rejects.toThrow(/sim tile worker/);
+  });
+
+  test('a worker that fails to load (error before any answer): the open requests and all later ones decode here, logged once', async () => {
+    const { worker, posted } = fakeWorker();
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const decode = workerDecoder(worker);
+      const open = decode(tile('sim_0_0.bin'), 'never_sim_0_0.bin');
+      worker.onerror!({ message: 'script failed to load' });
+      expect((await open).ix).toBe(0);
+      const later = await decode(tile('sim_2_0.bin'), 'sim_2_0.bin');
+      expect(later.ix).toBe(2);
+      expect(posted).toHaveLength(1); // nothing posted to the dead worker
+      worker.onerror?.({ message: 'again' });
+      expect(errors).toHaveBeenCalledTimes(1);
+    } finally {
+      errors.mockRestore();
+    }
+  });
+
+  test('a worker that dies later (messageerror): later requests decode here', async () => {
+    const { worker, posted } = fakeWorker();
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const decode = workerDecoder(worker);
+      expect((await decode(tile('sim_1_0.bin'), 'sim_1_0.bin')).ix).toBe(1);
+      const open = decode(tile('sim_0_0.bin'), 'never_sim_0_0.bin');
+      worker.onmessageerror!({});
+      expect((await open).ix).toBe(0);
+      expect((await decode(tile('sim_2_0.bin'), 'sim_2_0.bin')).ix).toBe(2);
+      expect(posted).toHaveLength(2);
+      expect(errors).toHaveBeenCalledTimes(1);
+    } finally {
+      errors.mockRestore();
+    }
   });
 });
 
@@ -138,6 +212,42 @@ describe('TileStreamer', () => {
     expect(sim.tiled!.loaded('5_0')).toBe(false);
   });
 
+  test('a need tile whose first download never answers: other tiles keep loading; after the timeout it is in backoff and the notice says so; once it answers the hold ends', async () => {
+    const w = tileFiles(), dir = new ChunkDirectory(w.manifest.chunks), reads: string[] = [];
+    let now = 0;
+    const read = (file: string): Promise<ArrayBuffer> => {
+      reads.push(file);
+      const first = file === 'sim_1_0.bin' && reads.filter((f) => f === file).length === 1;
+      return first ? new Promise(() => {}) : Promise.resolve(copy(w.files.get(file)!));
+    };
+    const src = new ClientTileSource(read, dir, decodeHere, () => now, 30);
+    const sim = await WorldSim.create({ manifest: w.manifest, source: src }, { active: 'players' });
+    sim.addPlayer(1);
+    const st = new TileStreamer(sim);
+    const here = { x: 200 - HOLD_MARGIN / 2, z: 0 }; // (as if the figure stood here: 1_0 is within the hold margin)
+    st.focus(here);
+    st.focus({ x: 1000, z: 0 }); // and something far, needed later
+    const frames = async (n: number) => {
+      for (let i = 0; i < n; i++) {
+        st.update();
+        await new Promise((r) => setTimeout(r, 1));
+      }
+    };
+    await frames(5);
+    expect(reads).toContain('sim_1_0.bin');
+    expect(sim.tiled!.loaded('5_0')).toBe(true); // nothing waited on 1_0
+    expect(sim.tiled!.loaded('1_0')).toBe(false);
+    expect(st.groundAt(here.x, here.z)).toBe(false);
+    await frames(40); // (past the 30 ms timeout)
+    expect(src.failing().has('1_0')).toBe(true);
+    expect(groundNotice(1, src.failing(), now, st.waitingAt(here.x, here.z))).toMatch(/konnte nicht geladen werden – neuer Versuch in 5 s/);
+    now = 5_000; // the backoff is over: the next try answers
+    await frames(5);
+    expect(sim.tiled!.loaded('1_0')).toBe(true);
+    expect(st.groundAt(here.x, here.z)).toBe(true);
+    expect(st.waitingAt(here.x, here.z)).toEqual([]);
+  });
+
   test('groundAt: the chunks within the hold margin of a point are loaded', async () => {
     const { sim } = await clientSim();
     const st = new TileStreamer(sim);
@@ -170,21 +280,38 @@ describe('TileStreamer', () => {
 });
 
 describe('Adopter', () => {
-  test('loads the home tile of a car or bike the sim lacks and adopts it, once', async () => {
-    const { sim, dir, w } = await clientSim();
+  test('loads the home tile of a car or bike the sim lacks (one request, shared with the chunk loading) and adopts it, once', async () => {
+    const { sim, w, reads } = await clientSim();
     const car = w.ids.car(2); // at x = 1400, chunk 7_0 (not loaded)
     expect(sim.cars.has(car)).toBe(false);
-    const own = source();
-    const adopter = new Adopter(sim, own.src, dir);
-    await Promise.all([adopter.want('car', car), adopter.want('car', car)]);
-    expect(own.reads).toEqual(['sim_7_0.bin']);
+    const adopter = new Adopter(sim);
+    const before = reads.length;
+    await Promise.all([adopter.want('car', car), adopter.want('car', car), sim.tiled!.tile('7_0')]);
+    expect(reads.slice(before)).toEqual(['sim_7_0.bin']);
     expect(sim.cars.has(car)).toBe(true);
     expect(sim.cars.pose(car)!.x).toBeCloseTo(1400, 2);
     expect(sim.tiled!.loaded('7_0')).toBe(false);
     const bike = w.ids.bike(0);
     await adopter.want('bike', bike); // loaded already: nothing to do
     expect(sim.bikes.has(bike)).toBe(true);
-    expect(own.reads).toEqual(['sim_7_0.bin']);
+    expect(reads.slice(before)).toEqual(['sim_7_0.bin']);
+  });
+
+  test('logs a failed tile once per failure (not while it waits for its retry), an id it cannot locate once', async () => {
+    const { sim, w, at } = await clientSim(new Set(['sim_7_0.bin']));
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const adopter = new Adopter(sim);
+      for (let i = 0; i < 5; i++) await adopter.want('car', w.ids.car(2));
+      expect(errors).toHaveBeenCalledTimes(1); // the download; then 4 × in its backoff
+      at(6_000);
+      await adopter.want('car', w.ids.car(2));
+      expect(errors).toHaveBeenCalledTimes(2); // tried again after 5 s
+      for (let i = 0; i < 3; i++) await adopter.want('car', 99_999);
+      expect(errors).toHaveBeenCalledTimes(3);
+    } finally {
+      errors.mockRestore();
+    }
   });
 });
 
@@ -198,11 +325,14 @@ describe('ground for cosmetic callers', () => {
   });
 });
 
-test('groundNotice: nothing for a short hold, then loading, or when a failed tile is tried again', () => {
+test('groundNotice: nothing for a short hold, then loading, or when a tile the hold waits for failed, when it is tried again', () => {
   const none = new Map<string, { retryAt: number }>();
-  expect(groundNotice(0.2, none, 0)).toBe('');
-  expect(groundNotice(1, none, 0)).toBe('Umgebung lädt …');
-  expect(groundNotice(1, new Map([['1_0', { retryAt: 14_200 }], ['2_0', { retryAt: 40_000 }]]), 2_000)).toBe('Umgebung konnte nicht geladen werden – neuer Versuch in 13 s');
+  const failing = new Map([['1_0', { retryAt: 14_200 }], ['2_0', { retryAt: 40_000 }], ['9_9', { retryAt: 3_000 }]]);
+  expect(groundNotice(0.2, none, 0, ['1_0'])).toBe('');
+  expect(groundNotice(1, none, 0, ['1_0'])).toBe('Umgebung lädt …');
+  expect(groundNotice(1, failing, 2_000, ['1_0', '2_0'])).toBe('Umgebung konnte nicht geladen werden – neuer Versuch in 13 s');
+  // (an old failure somewhere else is not what this hold waits for)
+  expect(groundNotice(1, failing, 2_000, ['3_0'])).toBe('Umgebung lädt …');
 });
 
 test('loadTiledSim fetches the version 3 manifest and the tiles around the spawn and the start, nothing of the whole world', async () => {

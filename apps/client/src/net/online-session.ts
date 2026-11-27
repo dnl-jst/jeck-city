@@ -294,7 +294,8 @@ export class OnlineSession implements Session {
     const sent: Pending[] = [];
     // (held: nothing is predicted or sent; the server keeps the figure where it is, as without input)
     this.held = !this.gate();
-    if (!this.held) this.stepper.advance(dt, () => {
+    if (this.held) this.use = this.jump = this.bell = false; // (a tap during a hold must not act when it ends)
+    else this.stepper.advance(dt, () => {
       const i: PlayerInput = { ...input, use: this.use, jump: this.jump, bell: this.bell };
       this.use = this.jump = this.bell = false;
       const seq = ++this.seq;

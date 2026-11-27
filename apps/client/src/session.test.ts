@@ -91,7 +91,7 @@ describe('offline session on tiles', () => {
     const steps = s.steps;
     s.frame(1 / 60, NEUTRAL_INPUT(0)); // the first step after the ground came: then the figure goes there
     await moved;
-    expect(s.steps).toBe(steps + 1);
+    expect(s.steps).toBe(steps + 2); // (one step without the figure, then the frame's own)
     expect(sim.player(7).pos.x).toBeCloseTo(1300, 0);
     for (let i = 0; i < 60; i++) {
       s.frame(1 / 60, NEUTRAL_INPUT(0));
@@ -122,6 +122,42 @@ describe('offline session on tiles', () => {
     expect(s.steps).toBe(steps);
     expect(sim.player(7).pos).toEqual(at);
   }, 60_000);
+
+  test('held at the edge of loaded ground: taps then do nothing afterwards, and a teleport onto loaded ground lands', async () => {
+    const { sim, s, streamer, stall } = await tiled({ x: 0, z: -60 });
+    stall();
+    const run: PlayerInput = { ...NEUTRAL_INPUT(Math.PI / 2), forward: 1, run: true };
+    for (let i = 0; i < 2000 && !s.held; i++) {
+      s.frame(1 / 12, run);
+      streamer.update();
+      await tick();
+    }
+    expect(s.held).toBe(true);
+    // E pressed while held (beside nothing); then a teleport beside car 0 (loaded ground): the press must not get it in
+    for (let i = 0; i < 10; i++) s.frame(1 / 60, { ...NEUTRAL_INPUT(0), use: true });
+    const target = { x: 190, z: -2.5 };
+    const release = streamer.focus(target);
+    const moved = s.moveTo(target, streamer.settleAt(target)).then(() => 'moved', (e: unknown) => String(e));
+    const events: string[] = [];
+    for (let i = 0; i < 120; i++) {
+      for (const e of s.frame(1 / 60, NEUTRAL_INPUT(0))) events.push(e.t);
+      streamer.update();
+      await tick();
+    }
+    release();
+    expect(await moved).toBe('moved');
+    const p = sim.player(7);
+    expect([Math.round(p.pos.x), Math.round(p.pos.z + 0.5), p.mode, s.held]).toEqual([190, -2, 'walk', false]);
+    expect(events).not.toContain('enter');
+  }, 60_000);
+
+  test('a teleport replaced by a later one is rejected (its focus can be released)', async () => {
+    const { s, streamer, stall } = await tiled();
+    stall();
+    const first = s.moveTo({ x: 1300, z: 0 }, streamer.settleAt({ x: 1300, z: 0 })).then(() => 'moved', (e: unknown) => String(e));
+    void s.moveTo({ x: 1000, z: 0 }, new Promise(() => {}));
+    expect(await first).toMatch(/replaced/);
+  });
 
   test('a teleport beyond the terrain fails and leaves the figure where it was', async () => {
     const { sim, s, streamer } = await tiled();

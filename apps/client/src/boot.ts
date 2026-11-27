@@ -333,7 +333,8 @@ renderer.setAnimationLoop((t: number) => {
     {
       const s = game.session as { held?: boolean };
       heldFor = s.held ? heldFor + dt : 0;
-      hud.setGroundNotice(tileSource ? groundNotice(heldFor, tileSource.failing(), performance.now()) : '');
+      const f = heldFor > 0 && streamer ? game.session.sim.player(game.session.me).pos : null;
+      hud.setGroundNotice(tileSource && f ? groundNotice(heldFor, tileSource.failing(), performance.now(), streamer!.waitingAt(f.x, f.z)) : '');
     }
     for (const i of game.takeFallenLamps()) {
       props.knockDown(i);
@@ -416,7 +417,7 @@ let worldStatus = '';
 const showStatus = (): void => hud.setStatus(physicsLoading ? `${worldStatus} · Physik …` : worldStatus);
 async function loadSim(): Promise<Awaited<ReturnType<typeof loadTiledSim>>> {
   // tiles decode in a worker; only their colliders are built here, in slices of 12 ms
-  const t = await loadTiledSim((name) => files.fetch(name), start, browserDecoder(), 12);
+  const t = await loadTiledSim((name, init) => files.fetch(name, init), start, browserDecoder(), 12);
   physicsLoading = false; // only once the world is built
   showStatus();
   return t;
@@ -497,7 +498,7 @@ Promise.all([world.init((p) => hud.setProgress(p), start, (s) => { worldStatus =
   const m = inTileOrder(m2, dir);
   const ground = groundOf(sim);
   const tiles = new TileStreamer(sim);
-  const adopter = new Adopter(sim, source, dir);
+  const adopter = new Adopter(sim);
   // bikes still ride without their models (unseen), so a failed model download is not fatal
   const characters = world.characterModels(m);
   const [bikeModels, character] = await Promise.all([
@@ -557,11 +558,11 @@ Promise.all([world.init((p) => hud.setProgress(p), start, (s) => { worldStatus =
     ? (x: number, z: number) => {
       const release = tiles.focus({ x, z });
       conn.sendTeleport(x, z);
-      void tiles.settle().catch(console.error).finally(() => setTimeout(release, 10_000));
+      void tiles.settleAt({ x, z }).catch(console.error).finally(() => setTimeout(release, 10_000));
     }
     : (x: number, z: number) => {
       const release = tiles.focus({ x, z });
-      offlineSession!.moveTo({ x, z }, tiles.settle()).catch((err: unknown) => {
+      offlineSession!.moveTo({ x, z }, tiles.settleAt({ x, z })).catch((err: unknown) => {
         console.error(err);
         hud.flash(/sim tile/.test(String(err)) ? 'Die Umgebung dort konnte nicht geladen werden' : 'Dort gibt es keinen Boden');
       }).finally(release);
