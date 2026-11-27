@@ -1,6 +1,6 @@
 import { expect, test } from 'vitest';
 import { NEUTRAL_INPUT } from './net/codec';
-import { fixtureAssets } from './sim/fixture.test-util';
+import { fixturePlan, fixtureWorld } from './sim/fixture.test-util';
 import { WorldSim } from './sim/world-sim';
 import { nextArrivals, SECTION_STRIDE, sectionOffset, sectionStates, TRAIN_LENGTH, TRAIN_SECTIONS, transitModel, type Transit } from './transit';
 
@@ -47,9 +47,9 @@ test('the sections of a train follow each other along the track', () => {
 });
 
 test('someone standing in a train is carried along when it leaves', async () => {
-  const a = fixtureAssets();
-  a.manifest.transit = transit;
-  const sim = await WorldSim.create(a);
+  const a = fixturePlan();
+  a.transit = transit;
+  const sim = await WorldSim.create(fixtureWorld(a), { active: 'all' });
   sim.setTransitTick(34 * 60); // standing at the stop, about to leave
   const z0 = sectionOffset(3);
   sim.addPlayer(1, { x: 60.3, z: z0 });
@@ -62,9 +62,9 @@ test('someone standing in a train is carried along when it leaves', async () => 
 });
 
 test('inside an opening in the ground the terrain does not hold a person', async () => {
-  const a = fixtureAssets();
-  a.manifest.transit = transit;
-  const sim = await WorldSim.create(a);
+  const a = fixturePlan();
+  a.transit = transit;
+  const sim = await WorldSim.create(fixtureWorld(a), { active: 'all' });
   sim.addPlayer(1, { x: -58, z: -58 });
   sim.addPlayer(2, { x: -50, z: -58 });
   const N = NEUTRAL_INPUT(0);
@@ -89,10 +89,10 @@ test('nextArrivals counts down to the moment the train stands at the stop', () =
 });
 
 test('a car over an opening in the ground is not held by the terrain either', async () => {
-  const a = fixtureAssets();
+  const a = fixturePlan();
   // car 0 of the fixture stands at (5, 0): the opening around it
-  a.manifest.transit = { ...transit, openings: [[3, -3, 7, -3, 7, 3, 3, 3]] };
-  const sim = await WorldSim.create(a);
+  a.transit = { ...transit, openings: [[3, -3, 7, -3, 7, 3, 3, 3]] };
+  const sim = await WorldSim.create(fixtureWorld(a), { active: 'all' });
   sim.addPlayer(1, { x: 7.5, z: 0 });
   const N = NEUTRAL_INPUT(0);
   sim.step(new Map([[1, { ...N, use: true }]]));
@@ -102,15 +102,14 @@ test('a car over an opening in the ground is not held by the terrain either', as
 });
 
 test('someone in a standing train walks out through the open door onto the platform, and back in', async () => {
-  const a = fixtureAssets();
+  const a = fixturePlan();
   // the train's floor 1 m above the ground, and a platform slab level with it from 1.45 m beside the track
-  a.manifest.transit = { ...transit, tracks: [{ ...transit.tracks[0]!, pts: [60, 0.65, -120, 60, 0.65, 120] }] };
-  a.collision = {
-    ...a.collision,
+  a.transit = { ...transit, tracks: [{ ...transit.tracks[0]!, pts: [60, 0.65, -120, 60, 0.65, 120] }] };
+  a.mesh = {
     vertices: new Float32Array([61.45, 1, -20, 80, 1, -20, 80, 1, 30, 61.45, 1, 30, 61.45, 0, -20, 61.45, 0, 30]),
     indices: new Uint32Array([0, 2, 1, 0, 3, 2, 4, 5, 3, 4, 3, 0]),
   };
-  const sim = await WorldSim.create(a);
+  const sim = await WorldSim.create(fixtureWorld(a), { active: 'all' });
   sim.setTransitTick(25 * 60); // standing at the stop, doors open on the left (+x)
   sim.addPlayer(1, { x: 70, z: sectionOffset(3) }); // on the platform
   const walk = (yaw: number) => ({ ...NEUTRAL_INPUT(yaw), forward: 1 });
@@ -123,9 +122,9 @@ test('someone in a standing train walks out through the open door onto the platf
 });
 
 test('E in a train sits down on the nearest bench and stands up again; the benches are solid', async () => {
-  const a = fixtureAssets();
-  a.manifest.transit = { ...transit, tracks: [{ ...transit.tracks[0]!, pts: [60, 0.65, -120, 60, 0.65, 120] }] };
-  const sim = await WorldSim.create(a);
+  const a = fixturePlan();
+  a.transit = { ...transit, tracks: [{ ...transit.tracks[0]!, pts: [60, 0.65, -120, 60, 0.65, 120] }] };
+  const sim = await WorldSim.create(fixtureWorld(a), { active: 'all' });
   sim.setTransitTick(25 * 60);
   const z0 = sectionOffset(4); // a middle section: benches both sides of its door
   sim.addPlayer(1, { x: 20, z: 20 });
@@ -152,9 +151,9 @@ test('E in a train sits down on the nearest bench and stands up again; the bench
 });
 
 test('walking along a train at full speed crosses the joint between two sections', async () => {
-  const a = fixtureAssets();
-  a.manifest.transit = { ...transit, tracks: [{ pts: [60, 0.65, -140, 60, 0.65, 140], stops: [] }] };
-  const sim = await WorldSim.create(a);
+  const a = fixturePlan();
+  a.transit = { ...transit, tracks: [{ pts: [60, 0.65, -140, 60, 0.65, 140], stops: [] }] };
+  const sim = await WorldSim.create(fixtureWorld(a), { active: 'all' });
   const S = SECTION_STRIDE;
   // under way, fast
   let tick = 0;
@@ -172,9 +171,9 @@ test('walking along a train at full speed crosses the joint between two sections
 });
 
 test('someone sitting on a bench stays there while the train leaves and runs', async () => {
-  const a = fixtureAssets();
-  a.manifest.transit = { ...transit, tracks: [{ ...transit.tracks[0]!, pts: [60, 0.65, -120, 60, 0.65, 120] }] };
-  const sim = await WorldSim.create(a);
+  const a = fixturePlan();
+  a.transit = { ...transit, tracks: [{ ...transit.tracks[0]!, pts: [60, 0.65, -120, 60, 0.65, 120] }] };
+  const sim = await WorldSim.create(fixtureWorld(a), { active: 'all' });
   sim.setTransitTick(34 * 60); // about to leave
   const S = SECTION_STRIDE, z0 = sectionOffset(4);
   sim.addPlayer(1, { x: 20, z: 20 });

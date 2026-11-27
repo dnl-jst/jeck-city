@@ -1,8 +1,7 @@
 import { describe, expect, test } from 'vitest';
 import { decodeSnapshot, encodeSnapshot, NEUTRAL_INPUT, type PlayerInput, type Snapshot } from '../net/codec';
 import { Interest } from '../net/interest';
-import type { WorldAssets } from './assets';
-import { FIXTURE_WORLDS, fixtureAssets, fixtureWorld, haveRealAssets, haveRealWorld, idsOf, realAssets, realWorld, WHOLE_CITY_TIMEOUT } from './fixture.test-util';
+import { FIXTURE_WORLDS, fixturePlan, fixtureWorld, haveRealWorld, idsOf, realWorld, WHOLE_CITY_TIMEOUT, type FixturePlan } from './fixture.test-util';
 import { ownStateOf, predictionMatches } from './replay';
 import { headingOf, type CarPose } from './rules';
 import { buildSnapshot } from './snapshot';
@@ -18,9 +17,9 @@ function leftOf(c: CarPose, d: number): { x: number; z: number } {
 }
 
 /** The fixture with car 0 moved to (−60, −120) facing +z: 10 s of full throttle along x = −60 hit nothing. */
-function openRoadAssets(): WorldAssets {
-  const a = fixtureAssets();
-  a.manifest.parked[0] = { x: -60, z: -120, heading: 0, color: 0xff0000 };
+function openRoadPlan(): FixturePlan {
+  const a = fixturePlan();
+  a.parked[0] = { x: -60, z: -120, heading: 0, color: 0xff0000 };
   return a;
 }
 
@@ -62,8 +61,8 @@ for (const form of FIXTURE_WORLDS) describe(`WorldSim.replay (${form.name})`, ()
     expect(pushed.isSleeping()).toBe(false);
   }, 30_000);
 
-  test.skipIf(form.tiled ? !haveRealWorld : !haveRealAssets)(`replay leaves sleeping bodies asleep, also through the next step (real ${form.tiled ? 'tiles' : 'assets'})`, async () => {
-    const sim = form.tiled ? await WorldSim.create(realWorld(), { active: 'all' }) : await WorldSim.create(await realAssets());
+  test.skipIf(!haveRealWorld)('replay leaves sleeping bodies asleep, also through the next step (real tiles)', async () => {
+    const sim = await WorldSim.create(realWorld(), { active: 'all' });
     sim.addPlayer(1);
     for (let t = 0; t < 240; t++) sim.step(new Map());
     const asleep = () => {
@@ -155,17 +154,12 @@ type PredictionWorld = {
   name: string; skip: boolean; server(): Promise<WorldSim>; client(at: { x: number; z: number }): Promise<WorldSim>; car(server: WorldSim): number; bike(server: WorldSim): number;
 };
 
-const openRoadTiles = () => fixtureWorld(openRoadAssets());
+const openRoadTiles = () => fixtureWorld(openRoadPlan());
 const worlds: PredictionWorld[] = [
-  { name: 'fixture', skip: false, server: () => WorldSim.create(openRoadAssets()), client: (at) => WorldSim.create(openRoadAssets(), { streamCity: [at] }), car: () => 0, bike: () => 0 },
   {
     name: 'fixture tiles', skip: false,
     server: () => WorldSim.create(openRoadTiles(), { active: 'all' }), client: (at) => WorldSim.create(openRoadTiles(), { active: 'players', streamCity: [at] }),
     car: () => openRoadTiles().ids.car(0), bike: () => openRoadTiles().ids.bike(0),
-  },
-  {
-    name: haveRealAssets ? 'real assets' : 'real assets [SKIPPED: apps/client/public/world not found — run the pipeline]', skip: !haveRealAssets,
-    server: async () => WorldSim.create(await realAssets()), client: async (at) => WorldSim.create(await realAssets(), { streamCity: [at] }), car: lonelyCar, bike: () => 0,
   },
   {
     name: haveRealWorld ? 'real tiles' : 'real tiles [SKIPPED: data/reference/world-s2/manifest.json not found — set NN_TILE_WORLD]', skip: !haveRealWorld,

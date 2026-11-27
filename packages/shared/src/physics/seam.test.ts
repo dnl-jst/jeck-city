@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'vitest';
 import { heightAt, type TerrainGrid } from '../assets/terrain';
 import {
-  ANG_TOL, BANK_Z, compare, haveTerrainBin, inWorld, POS_TOL, realCutout, runScript, scenarios, subGrid, synthTerrain, windowRuns,
+  ANG_TOL, BANK_Z, compare, haveRealTerrain, inWorld, POS_TOL, realCutout, runScript, scenarios, subGrid, synthTerrain, windowRuns,
   type Deviation, type Layout, type Run, type Sample,
 } from './seam.test-util';
 import { TERRAIN_RING } from '../world/simtile';
@@ -92,7 +92,7 @@ describe('chunk seams: one heightfield per chunk drives like one heightfield', (
     expect(failures(await measure(synthTerrain(), 0, 0, LAYOUT, BANK_Z))).toEqual([]);
   }, 300_000);
 
-  test.skipIf(!haveTerrainBin)('real terrain.bin cut-out around the hilliest chunk corner (-800, 1000)', async () => {
+  test.skipIf(!haveRealTerrain)('real terrain (from the sim tiles) cut out around the hilliest chunk corner (-800, 1000)', async () => {
     const t = realCutout(-800, 1000, 400);
     expect(t).not.toBeNull();
     expect(failures(await measure(t!, -800, 1000, LAYOUT))).toEqual([]);

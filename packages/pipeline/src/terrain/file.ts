@@ -5,8 +5,7 @@ import type { TerrainGrid } from '@nn/shared';
 import type { SparseRaster } from './sparse.js';
 import { PAGE } from './sparse.js';
 
-// The layout of a terrain file (see encodeTerrain/decodeTerrain in @nn/shared; the worlds before the sim tiles shipped
-// T3 as terrain.bin): 'NNT1', uint32 cols, rows, float64 x0,
+// The layout of a terrain file (see encodeTerrain/decodeTerrain in @nn/shared): 'NNT1', uint32 cols, rows, float64 x0,
 // z0, datum, base (little-endian), then cols·rows uint16 = centimetres above `base`, row-major.
 const MAGIC = 'NNT1';
 const HEADER = 44;

@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from 'vitest';
 import { NEUTRAL_INPUT, type PlayerInput } from '../net/codec';
-import { FIXTURE_WORLDS, haveRealAssets, haveRealWorld, realAssets, realWorld, WHOLE_CITY_TIMEOUT } from './fixture.test-util';
+import { FIXTURE_WORLDS, haveRealWorld, realWorld, WHOLE_CITY_TIMEOUT } from './fixture.test-util';
 import { CAR_SEATS } from '../physics/carseats';
 import { fromCarPoint, standPoint, toCarPoint } from './boarding';
 import { headingOf, type CarPose } from './rules';
@@ -44,7 +44,6 @@ const dist = (a: { x: number; z: number }, b: { x: number; z: number }) => Math.
 
 const worlds: [string, () => Promise<WorldSim>, boolean][] = [
   ...FIXTURE_WORLDS.map((w): [string, () => Promise<WorldSim>, boolean] => [w.name, () => w.sim(), false]),
-  [haveRealAssets ? 'real assets' : 'real assets [SKIPPED: apps/client/public/world not found — run the pipeline]', async () => WorldSim.create(await realAssets()), !haveRealAssets],
   [haveRealWorld ? 'real tiles' : 'real tiles [SKIPPED: data/reference/world-s2/manifest.json not found — set NN_TILE_WORLD]', () => WorldSim.create(realWorld(), { active: 'all' }), !haveRealWorld],
 ];
 

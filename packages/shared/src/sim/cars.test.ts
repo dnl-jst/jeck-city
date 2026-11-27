@@ -3,23 +3,19 @@ import { VEHICLE_REST_Y } from '../physics/vehicle';
 import { createPhysicsWorld } from '../physics/world';
 import type { TileObjects } from '../world/simtile';
 import { CAR_PHYSICS_FAR, CAR_PHYSICS_NEAR, CarPool } from './cars';
-import { NO_CITY } from '../physics/seam.test-util';
 import { TiledWorld } from '../world/tiled-world';
-import { fixtureAssets, fixtureWorld } from './fixture.test-util';
+import { fixturePlan, fixtureWorld } from './fixture.test-util';
+import { testWorld } from '../physics/world.test-util';
 
-/** The fixture with one more car far away, as one grid or as tiles (a TiledWorld filling the pool); id: manifest index → id. */
-async function pool(tiled: boolean) {
-  const a = fixtureAssets();
+/** The fixture with one more car far away, as tiles (a TiledWorld filling the pool); id: index in the plan → id. */
+async function pool() {
+  const a = fixturePlan();
   // car 0 at (5, 0), car 1 at (5, 20), car 2 at (−20, 0), car 3 at (0, 40); plus one far away
-  a.manifest.parked.push({ x: 130, z: 130, heading: 0, color: 0 });
-  if (!tiled) {
-    const pw = await createPhysicsWorld(a.collision, a.terrain);
-    return { pw, cars: new CarPool(pw, a.manifest.parked, a.terrain), id: (i: number) => i };
-  }
+  a.parked.push({ x: 130, z: 130, heading: 0, color: 0 });
   const w = fixtureWorld(a);
-  const pw = await createPhysicsWorld(NO_CITY);
+  const pw = await createPhysicsWorld();
   const tw = TiledWorld.create(pw, w.manifest, w.source);
-  const cars = new CarPool(pw, [], undefined, tw.dir.total('car'));
+  const cars = new CarPool(pw, tw.dir.total('car'));
   tw.onChunk = (key, added, tile) => { if (added) cars.addChunk(tw.dir.firstId('car', key), tile!.objects.parked); };
   await tw.loadAll();
   pw.step();
@@ -30,9 +26,9 @@ const step = (pw: { step(): void }, cars: CarPool, n: number) => {
   for (let i = 0; i < n; i++) { pw.step(); cars.sync(); }
 };
 
-for (const tiled of [false, true]) describe(tiled ? 'car pool (fixture tiles)' : 'car pool (fixture)', () => {
+describe('car pool (fixture tiles)', () => {
   test('proximity: physics cars within 150 m of any focus, released beyond 200 m of all', async () => {
-    const { cars, id } = await pool(tiled);
+    const { cars, id } = await pool();
     expect([CAR_PHYSICS_NEAR, CAR_PHYSICS_FAR]).toEqual([150, 200]);
     expect(cars.physicsCount()).toBe(0);
     cars.updateProximity([{ x: -100, z: -100 }]);
@@ -52,7 +48,7 @@ for (const tiled of [false, true]) describe(tiled ? 'car pool (fixture tiles)' :
   });
 
   test('enter/exit: driver, radio cleared, driven car kept with no focus; pose remembered after release', async () => {
-    const { pw, cars, id } = await pool(tiled);
+    const { pw, cars, id } = await pool();
     const v = cars.enter(id(0), 7);
     expect(cars.driverOf(id(0))).toBe(7);
     expect(cars.candidates().find((c) => c.id === id(0))!.full).toBe(false); // only the driver's seat is taken
@@ -81,7 +77,7 @@ for (const tiled of [false, true]) describe(tiled ? 'car pool (fixture tiles)' :
   });
 
   test('isMoved / reset', async () => {
-    const { pw, cars, id } = await pool(tiled);
+    const { pw, cars, id } = await pool();
     cars.updateProximity([{ x: 0, z: 0 }]);
     step(pw, cars, 30);
     expect(cars.isMoved(id(0))).toBe(false); // settling on its springs stays within 5 cm
@@ -104,7 +100,7 @@ for (const tiled of [false, true]) describe(tiled ? 'car pool (fixture tiles)' :
   });
 
   test('place: a car at rest on a given pose (body, no body, followed); homePose', async () => {
-    const { pw, cars, id } = await pool(tiled);
+    const { pw, cars, id } = await pool();
     const home = cars.homePose(id(0))!;
     expect(home).toEqual(cars.pose(id(0)));
     const at = { ...home, x: 12, z: -7 };
@@ -143,9 +139,9 @@ describe('tiled: cars come and go with their chunk', () => {
     { x: 5, y: VEHICLE_REST_Y, z: 20, qx: 0, qy: 0, qz: 0, qw: 1, heading: 0, color: 0x00ff00, type: 0 },
   ];
   async function tiled() {
-    const a = fixtureAssets();
-    const pw = await createPhysicsWorld(a.collision, a.terrain);
-    return { pw, cars: new CarPool(pw, [], undefined, 10) };
+    const a = fixturePlan();
+    const pw = await testWorld(undefined, a.terrain);
+    return { pw, cars: new CarPool(pw, 10) };
   }
 
   test('a chunk’s cars by id from its first id, with the tile’s poses; removed and added again they are the same', async () => {

@@ -1,11 +1,11 @@
 import { describe, expect, test, vi } from 'vitest';
 import {
   buildSnapshot, ChunkDirectory, decodeInputs, decodeSnapshot, encodeInputs, encodeSnapshot, headingOf, Interest, NEUTRAL_INPUT,
-  WorldSim, type BikePose, type CarPose, type InputPacket, type PlayerInput, type SimEvent, type WorldAssets,
+  WorldSim, type BikePose, type CarPose, type InputPacket, type PlayerInput, type SimEvent,
 } from '@nn/shared';
-import { fixtureAssets, fixtureWorld } from '../../../../packages/shared/src/sim/fixture.test-util';
+import { fixturePlan, fixtureWorld, type FixturePlan } from '../../../../packages/shared/src/sim/fixture.test-util';
 import { Adopter, ClientTileSource, decodeHere, TileStreamer } from '../sim-tiles';
-import { stripAssets, tileFiles } from '../tile-world.test-util';
+import { stripPlan, tileFiles } from '../tile-world.test-util';
 import { ServerClock } from './clock';
 import type { NetState } from './connection';
 import { OnlineSession, remoteList, type NetLink } from './online-session';
@@ -183,15 +183,19 @@ function leftOf(c: CarPose, d: number): { x: number; z: number } {
   return { x: c.x + Math.cos(h) * d, z: c.z - Math.sin(h) * d };
 }
 
-/** Server and client sims of the same world with ME at `at` in both; the session follows the server with 2 × oneWayMs RTT. */
-async function setup(a: WorldAssets, at: { x: number; z: number }, oneWayMs: number, serverAssets = a) {
-  const server = await WorldSim.create(serverAssets);
-  const client = await WorldSim.create(a);
+/**
+ * Server and client sims of the same world (every chunk of the plan's tiles in both) with ME at `at` in both; the
+ * session follows the server with 2 × oneWayMs RTT. ids: index in the client's plan → id.
+ */
+async function setup(a: FixturePlan, at: { x: number; z: number }, oneWayMs: number, serverPlan = a) {
+  const w = fixtureWorld(a);
+  const server = await WorldSim.create(fixtureWorld(serverPlan), { active: 'all' });
+  const client = await WorldSim.create(w, { active: 'all' });
   server.addPlayer(ME, at);
   client.addPlayer(ME, at);
   const net = new FakeNet(server, oneWayMs);
   const session = new OnlineSession(client, net.link, { now: () => net.t });
-  return { server, client, net, session };
+  return { server, client, net, session, ids: w.ids };
 }
 
 type Frame = { t: number; events: SimEvent[]; correction: number; predErrorM: number; probe: boolean; steps: number };
@@ -221,15 +225,15 @@ function play(
 const p95 = (v: number[]): number => [...v].sort((a, b) => a - b)[Math.floor(v.length * 0.95)]!;
 
 /** The fixture with car 0 out on the open south-west lawn (−60, −80), facing +z. */
-function openRoad(): WorldAssets {
-  const a = fixtureAssets();
-  a.manifest.parked[0] = { x: -60, z: -80, heading: 0, color: 0xff0000 };
+function openRoad(): FixturePlan {
+  const a = fixturePlan();
+  a.parked[0] = { x: -60, z: -80, heading: 0, color: 0xff0000 };
   return a;
 }
 
 describe('OnlineSession', () => {
   test('150 ms RTT: no correction jump > 0.2 m (p95), walking', async () => {
-    const { net, session, client, server } = await setup(fixtureAssets(), { x: -70, z: -70 }, 75);
+    const { net, session, client, server } = await setup(fixturePlan(), { x: -70, z: -70 }, 75);
     const rnd = prng(1);
     play(net, session, 1000, () => N, rnd);
     // running in a wide circle (yaw turns 0.25 rad/s: radius ~22 m)
@@ -246,11 +250,11 @@ describe('OnlineSession', () => {
 
   test('150 ms RTT: no correction jump > 0.2 m (p95), driving', async () => {
     const a = openRoad();
-    const { net, session, client } = await setup(a, { x: -57.5, z: -80 }, 75);
+    const { net, session, client, ids } = await setup(a, { x: -57.5, z: -80 }, 75);
     const rnd = prng(2);
     play(net, session, 500, () => N, rnd);
     const ev = play(net, session, 100, () => ({ ...N, use: true }), rnd).flatMap((f) => f.events);
-    expect(ev).toContainEqual({ t: 'enter', id: ME, car: 0, seat: 0 });
+    expect(ev).toContainEqual({ t: 'enter', id: ME, car: ids.car(0), seat: 0 });
     play(net, session, 7000, () => N, rnd); // walks to the door, gets in, the engine starts
     // a left-hand circle of ~30 m radius at full speed, inside the lawn
     const frames = play(net, session, 20_000, () => {
@@ -267,14 +271,14 @@ describe('OnlineSession', () => {
   }, 60_000);
 
   test('slow renderer (9–11 fps, steps sent bunched, snapshots seen a frame late) at 150 ms RTT: correction per step p95 ≤ 0.2 m, driving', async () => {
-    const { net, session, client } = await setup(openRoad(), { x: -57.5, z: -80 }, 75);
+    const { net, session, client, ids } = await setup(openRoad(), { x: -57.5, z: -80 }, 75);
     const rnd = prng(9);
     const slow: [number, number] = [90, 133];
     net.starved = true;
 
     play(net, session, 500, () => N, rnd, undefined, slow);
     const ev = play(net, session, 1, () => ({ ...N, use: true }), rnd, undefined, slow).flatMap((f) => f.events); // one frame
-    expect(ev).toContainEqual({ t: 'enter', id: ME, car: 0, seat: 0 });
+    expect(ev).toContainEqual({ t: 'enter', id: ME, car: ids.car(0), seat: 0 });
     play(net, session, 1500, () => N, rnd, undefined, slow);
     const replay = vi.spyOn(client, 'replay');
     const frames = play(net, session, 20_000, () => {
@@ -290,7 +294,7 @@ describe('OnlineSession', () => {
   }, 60_000);
 
   test('slow renderer at 150 ms RTT: a stalled input packet does not throw the prediction away', async () => {
-    const { net, session, client } = await setup(fixtureAssets(), { x: -70, z: -70 }, 75);
+    const { net, session, client } = await setup(fixturePlan(), { x: -70, z: -70 }, 75);
     const rnd = prng(11);
     const slow: [number, number] = [90, 110];
     net.starved = true;
@@ -311,7 +315,7 @@ describe('OnlineSession', () => {
   }, 60_000);
 
   test('more than MAX_REPLAY_STEPS pending → hard set', async () => {
-    const { net, session, client, server } = await setup(fixtureAssets(), { x: -70, z: -70 }, 75);
+    const { net, session, client, server } = await setup(fixturePlan(), { x: -70, z: -70 }, 75);
     const rnd = prng(3);
     const walk = () => ({ ...N, forward: 1 });
     play(net, session, 1000, walk, rnd);
@@ -333,7 +337,7 @@ describe('OnlineSession', () => {
   }, 60_000);
 
   test('large error hard-sets but keeps pending inputs', async () => {
-    const { net, session, client, server } = await setup(fixtureAssets(), { x: -70, z: -70 }, 75);
+    const { net, session, client, server } = await setup(fixturePlan(), { x: -70, z: -70 }, 75);
     const rnd = prng(5);
     const run = () => ({ ...N, forward: 1, run: true });
     play(net, session, 1500, run, rnd);
@@ -357,10 +361,10 @@ describe('OnlineSession', () => {
   }, 60_000);
 
   test('losing the driver\'s seat to somebody quicker: the prediction is corrected to the seat the server gave', async () => {
-    const a = fixtureAssets();
-    const car = 0;
-    const { net, session, client, server } = await setup(a, leftOf({ ...fixtureCarPose(a, car) }, 2.5), 75);
-    const beside = leftOf(fixtureCarPose(a, car), 2.2);
+    const a = fixturePlan();
+    const { net, session, client, server, ids } = await setup(a, leftOf({ ...fixtureCarPose(a, 0) }, 2.5), 75);
+    const car = ids.car(0);
+    const beside = leftOf(fixtureCarPose(a, 0), 2.2);
     server.addPlayer(OTHER, { x: beside.x + 0.3, z: beside.z + 0.3 }); // at the driver's door too
     const rnd = prng(4);
     play(net, session, 1000, () => N, rnd);
@@ -392,18 +396,18 @@ describe('OnlineSession', () => {
 
 describe('OnlineSession bikes', () => {
   /** The fixture with bike 0 out on the open south-west lawn (−60, −80), facing +z. */
-  function openLawnBike(): WorldAssets {
-    const a = fixtureAssets();
-    a.manifest.bikes = [{ x: -60, z: -80, heading: 0, type: 0, color: 0 }];
+  function openLawnBike(): FixturePlan {
+    const a = fixturePlan();
+    a.bikes = [{ x: -60, z: -80, heading: 0, type: 0, color: 0 }];
     return a;
   }
 
   test('150 ms RTT: no correction jump > 0.2 m (p95), riding', async () => {
-    const { net, session, client } = await setup(openLawnBike(), { x: -59, z: -80 }, 75);
+    const { net, session, client, ids } = await setup(openLawnBike(), { x: -59, z: -80 }, 75);
     const rnd = prng(6);
     play(net, session, 500, () => N, rnd);
     const ev = play(net, session, 100, () => ({ ...N, use: true }), rnd).flatMap((f) => f.events);
-    expect(ev).toContainEqual({ t: 'mount', id: ME, bike: 0 });
+    expect(ev).toContainEqual({ t: 'mount', id: ME, bike: ids.bike(0) });
     // a wide left-hand circle at cruising speed, with a hop now and then
     const frames = play(net, session, 15_000, (t) => {
       const p = client.player(ME);
@@ -418,7 +422,7 @@ describe('OnlineSession bikes', () => {
   }, 60_000);
 
   test('getting off a moved bike: it stays where it was left (the stale slow-state pose is not placed)', async () => {
-    const { net, session, client, server } = await setup(openLawnBike(), { x: -59, z: -80 }, 75);
+    const { net, session, client, server, ids } = await setup(openLawnBike(), { x: -59, z: -80 }, 75);
     const rnd = prng(14);
     play(net, session, 500, () => N, rnd);
     play(net, session, 100, () => ({ ...N, use: true }), rnd);
@@ -432,19 +436,19 @@ describe('OnlineSession bikes', () => {
     play(net, session, 1, () => ({ ...N, use: true }), rnd); // one frame: a second pulse would get back on
     let worst = 0;
     play(net, session, 3000, () => N, rnd, () => {
-      const b = client.bikes.pose(0)!;
+      const b = client.bikes.pose(ids.bike(0))!;
       worst = Math.max(worst, Math.hypot(b.x - left.x, b.z - left.z));
       return false;
     });
     expect(client.player(ME).mode).toBe('walk');
     expect(server.player(ME).mode).toBe('walk');
     expect(worst).toBeLessThan(1);
-    const c = client.bikes.pose(0)!, sv = server.bikes.pose(0)!;
+    const c = client.bikes.pose(ids.bike(0))!, sv = server.bikes.pose(ids.bike(0))!;
     expect(Math.hypot(c.x - sv.x, c.z - sv.z)).toBeLessThan(0.05);
   }, 60_000);
 
   test('jumping off a moving bike: it rolls on and never snaps back to where it was mounted', async () => {
-    const { net, session, client, server } = await setup(openLawnBike(), { x: -59, z: -80 }, 75);
+    const { net, session, client, server, ids } = await setup(openLawnBike(), { x: -59, z: -80 }, 75);
     const rnd = prng(15);
     play(net, session, 500, () => N, rnd);
     play(net, session, 100, () => ({ ...N, use: true }), rnd);
@@ -453,42 +457,42 @@ describe('OnlineSession bikes', () => {
     play(net, session, 1, () => ({ ...N, use: true }), rnd);
     let nearest = Infinity;
     play(net, session, 4000, () => N, rnd, () => {
-      const b = client.bikes.pose(0)!;
+      const b = client.bikes.pose(ids.bike(0))!;
       nearest = Math.min(nearest, Math.hypot(b.x + 60, b.z + 80));
       return false;
     });
     expect(server.player(ME).mode).toBe('walk');
     expect(server.bikes.awake()).toEqual([]);
     expect(nearest).toBeGreaterThan(5);
-    const c = client.bikes.pose(0)!, sv = server.bikes.pose(0)!;
+    const c = client.bikes.pose(ids.bike(0))!, sv = server.bikes.pose(ids.bike(0))!;
     expect(Math.hypot(c.x - sv.x, c.z - sv.z)).toBeLessThan(0.05);
   }, 60_000);
 
   test('denied mount is rolled back', async () => {
-    const a = fixtureAssets(); // bike 0 at (−6, −30) facing +z
-    const { net, session, client, server } = await setup(a, { x: -5, z: -30 }, 75);
+    const a = fixturePlan(); // bike 0 at (−6, −30) facing +z
+    const { net, session, client, server, ids } = await setup(a, { x: -5, z: -30 }, 75);
     server.addPlayer(OTHER, { x: -7, z: -30 });
     const rnd = prng(7);
     play(net, session, 1000, () => N, rnd);
-    expect(client.bikes.riderOf(0)).toBe(null);
+    expect(client.bikes.riderOf(ids.bike(0))).toBe(null);
 
     // OTHER presses E at the server two ticks from now; our E reaches the server ~75 ms later
     const otherUse = server.tick + 2;
     net.others = (tick) => new Map([[OTHER, tick === otherUse ? { ...N, use: true } : N]]);
     const first = session.frame(0.017, { ...N, use: true });
     net.advanceTo(net.t + 17);
-    expect([...first, ...play(net, session, 50, () => N, rnd).flatMap((f) => f.events)]).toContainEqual({ t: 'mount', id: ME, bike: 0 });
+    expect([...first, ...play(net, session, 50, () => N, rnd).flatMap((f) => f.events)]).toContainEqual({ t: 'mount', id: ME, bike: ids.bike(0) });
     expect(client.player(ME).mode).toBe('ride'); // predicted
 
     const ev = play(net, session, 1000, () => N, rnd).flatMap((f) => f.events);
-    expect(server.player(OTHER).bikeId).toBe(0);
+    expect(server.player(OTHER).bikeId).toBe(ids.bike(0));
     expect(server.player(ME).mode).toBe('walk');
     expect(ev.filter((e) => e.t === 'mountDenied')).toEqual([{ t: 'mountDenied', id: ME }]);
-    expect(ev.filter((e) => e.t === 'dismount')).toMatchObject([{ t: 'dismount', id: ME, bike: 0, crash: false }]);
+    expect(ev.filter((e) => e.t === 'dismount')).toMatchObject([{ t: 'dismount', id: ME, bike: ids.bike(0), crash: false }]);
     expect(client.player(ME).mode).toBe('walk');
     // the bike is OTHER's now: taken in the prediction world and following the server's pose
-    expect(client.bikes.riderOf(0)).toBe(OTHER);
-    expect(client.bikes.following().has(0)).toBe(true);
+    expect(client.bikes.riderOf(ids.bike(0))).toBe(OTHER);
+    expect(client.bikes.following().has(ids.bike(0))).toBe(true);
     const c = client.player(ME).pos, s = server.player(ME).pos;
     expect(Math.hypot(c.x - s.x, c.z - s.z)).toBeLessThan(0.2);
     // E again at the taken bike: refused at once by the prediction
@@ -499,7 +503,7 @@ describe('OnlineSession bikes', () => {
 });
 
 test('a bike moved before we joined is where the server has it', async () => {
-  const { net, session, client, server } = await setup(fixtureAssets(), { x: -40, z: -70 }, 75);
+  const { net, session, client, server, ids } = await setup(fixturePlan(), { x: -40, z: -70 }, 75);
   // before our first snapshot: OTHER rides bike 0 (−6, −30) 3 s north, stops and gets off; it rests there
   server.addPlayer(OTHER, { x: -5, z: -30 });
   const step = (i: PlayerInput, n = 1) => { for (let k = 0; k < n; k++) server.step(new Map([[OTHER, i]])); };
@@ -509,39 +513,39 @@ test('a bike moved before we joined is where the server has it', async () => {
   step({ ...N, forward: -1 }, 120);
   step({ ...N, use: true });
   step(N, 240);
-  expect(server.bikes.isMoved(0)).toBe(true);
+  expect(server.bikes.isMoved(ids.bike(0))).toBe(true);
   play(net, session, 1000, () => N, prng(8));
-  const c = client.bikes.pose(0)!, sv = server.bikes.pose(0)!;
+  const c = client.bikes.pose(ids.bike(0))!, sv = server.bikes.pose(ids.bike(0))!;
   expect(Math.hypot(c.x - sv.x, c.z - sv.z)).toBeLessThan(0.05);
 }, 60_000);
 
 describe('OnlineSession resting cars', () => {
-  /** Shoves driverless car 0 on the server (it rolls a few metres and stops). */
-  const shove = (server: WorldSim) => server.cars.vehicle(0)!.chassis.setLinvel({ x: 0, y: 0, z: 8 }, true);
-  const gap = (client: WorldSim, server: WorldSim) => {
-    const c = client.cars.vehicle(0)?.pose() ?? client.cars.pose(0)!, s = server.cars.vehicle(0)!.pose();
+  /** Shoves driverless car `car` on the server (it rolls a few metres and stops). */
+  const shove = (server: WorldSim, car: number) => server.cars.vehicle(car)!.chassis.setLinvel({ x: 0, y: 0, z: 8 }, true);
+  const gap = (client: WorldSim, server: WorldSim, car: number) => {
+    const c = client.cars.vehicle(car)?.pose() ?? client.cars.pose(car)!, s = server.cars.vehicle(car)!.pose();
     return Math.hypot(c.x - s.x, c.y - s.y, c.z - s.z);
   };
 
   test('a car moved before we joined is where the server has it; back home after the idle reset', async () => {
-    const { net, session, client, server } = await setup(fixtureAssets(), { x: -20, z: -20 }, 75);
+    const { net, session, client, server, ids } = await setup(fixturePlan(), { x: -20, z: -20 }, 75);
     server.step(new Map());
-    shove(server);
+    shove(server, ids.car(0));
     for (let k = 0; k < 600 && server.cars.awake().length; k++) server.step(new Map());
     expect(server.cars.awake()).toEqual([]);
-    expect(server.cars.isMoved(0)).toBe(true);
+    expect(server.cars.isMoved(ids.car(0))).toBe(true);
     play(net, session, 1000, () => N, prng(10));
-    expect(client.cars.vehicle(0)).not.toBeNull();
-    expect(gap(client, server)).toBeLessThan(0.05);
+    expect(client.cars.vehicle(ids.car(0))).not.toBeNull();
+    expect(gap(client, server, ids.car(0))).toBeLessThan(0.05);
     // the server puts it back (idle reset): the slow state drops it
-    server.cars.reset(0);
+    server.cars.reset(ids.car(0));
     play(net, session, 1000, () => N, prng(11));
-    const c = client.cars.vehicle(0)!.pose(), h = client.cars.homePose(0)!;
+    const c = client.cars.vehicle(ids.car(0))!.pose(), h = client.cars.homePose(ids.car(0))!;
     expect(Math.hypot(c.x - h.x, c.z - h.z)).toBeLessThan(0.05);
   }, 60_000);
 
   test('getting out of a car that was moved: it stays where it was left (the stale slow-state pose is not placed)', async () => {
-    const { net, session, client, server } = await setup(openRoad(), { x: -57.5, z: -80 }, 75);
+    const { net, session, client, server, ids } = await setup(openRoad(), { x: -57.5, z: -80 }, 75);
     const rnd = prng(13);
     play(net, session, 500, () => N, rnd);
     play(net, session, 100, () => ({ ...N, use: true }), rnd);
@@ -549,12 +553,12 @@ describe('OnlineSession resting cars', () => {
     play(net, session, 2000, () => ({ ...N, forward: 1, yaw: headingOf(client.player(ME).car!) }), rnd);
     play(net, session, 6000, () => ({ ...N, brake: true, yaw: headingOf(client.player(ME).car!) }), rnd);
     expect(client.player(ME).mode).toBe('drive');
-    const left = client.cars.vehicle(0)!.pose(), home = client.cars.homePose(0)!;
+    const left = client.cars.vehicle(ids.car(0))!.pose(), home = client.cars.homePose(ids.car(0))!;
     expect(Math.hypot(left.x - home.x, left.z - home.z)).toBeGreaterThan(5);
     play(net, session, 100, () => ({ ...N, use: true }), rnd);
     let worst = 0;
     play(net, session, 3000, () => N, rnd, () => {
-      const c = client.cars.vehicle(0)!.pose();
+      const c = client.cars.vehicle(ids.car(0))!.pose();
       worst = Math.max(worst, Math.hypot(c.x - left.x, c.z - left.z));
       return false;
     });
@@ -564,67 +568,67 @@ describe('OnlineSession resting cars', () => {
   }, 60_000);
 
   test('a car that leaves the interest set while rolling ends where the server lets it rest', async () => {
-    const { net, session, client, server } = await setup(fixtureAssets(), { x: -20, z: -20 }, 75);
+    const { net, session, client, server, ids } = await setup(fixturePlan(), { x: -20, z: -20 }, 75);
     const rnd = prng(12);
     play(net, session, 1000, () => N, rnd);
-    shove(server);
+    shove(server, ids.car(0));
     play(net, session, 300, () => N, rnd);
-    expect(server.cars.awake()).toEqual([0]);
-    expect(client.cars.following().has(0)).toBe(true);
-    net.hiddenCars.add(0);
+    expect(server.cars.awake()).toEqual([ids.car(0)]);
+    expect(client.cars.following().has(ids.car(0))).toBe(true);
+    net.hiddenCars.add(ids.car(0));
     play(net, session, 6000, () => N, rnd);
     expect(server.cars.awake()).toEqual([]);
-    expect(client.cars.following().has(0)).toBe(false);
-    expect(gap(client, server)).toBeLessThan(0.05);
+    expect(client.cars.following().has(ids.car(0))).toBe(false);
+    expect(gap(client, server, ids.car(0))).toBeLessThan(0.05);
   }, 60_000);
 });
 
 describe('OnlineSession lamps', () => {
   /** Car 0 at (30, −40) facing +z, straight at lamp 0 (30, 0); drives into it at full throttle. Returns the frames. */
   async function ram(serverLamps: boolean) {
-    const a = fixtureAssets();
-    a.manifest.parked[0] = { x: 30, z: -40, heading: 0, color: 0xff0000 };
-    const sa = fixtureAssets();
-    sa.manifest.parked[0] = a.manifest.parked[0];
-    if (!serverLamps) sa.manifest.lamps = [];
-    const { net, session, client, server } = await setup(a, { x: 32.5, z: -40 }, 75, sa);
+    const a = fixturePlan();
+    a.parked[0] = { x: 30, z: -40, heading: 0, color: 0xff0000 };
+    const sa = fixturePlan();
+    sa.parked[0] = a.parked[0];
+    if (!serverLamps) sa.lamps = [];
+    const { net, session, client, server, ids } = await setup(a, { x: 32.5, z: -40 }, 75, sa);
     const rnd = prng(5);
     play(net, session, 300, () => N, rnd);
     play(net, session, 50, () => ({ ...N, use: true }), rnd);
     play(net, session, 7000, () => N, rnd); // walks to the door, gets in, the engine starts
-    const frames = play(net, session, 6000, () => ({ ...N, forward: 1 }), rnd, () => client.props.isStanding(0));
-    return { frames, client, server, net, session, rnd };
+    const frames = play(net, session, 6000, () => ({ ...N, forward: 1 }), rnd, () => client.props.isStanding(ids.lamp(0)));
+    return { frames, client, server, net, session, rnd, ids };
   }
 
   test('a lamp knocked over in the prediction stays down once the server reports it', async () => {
-    const { frames, client, server, net, session, rnd } = await ram(true);
-    expect(frames.flatMap((f) => f.events)).toContainEqual({ t: 'lamp', i: 0 });
-    expect(server.props.isStanding(0)).toBe(false);
+    const { frames, client, server, net, session, rnd, ids } = await ram(true);
+    expect(frames.flatMap((f) => f.events)).toContainEqual({ t: 'lamp', i: ids.lamp(0) });
+    expect(server.props.isStanding(ids.lamp(0))).toBe(false);
     play(net, session, 2000, () => N, rnd);
-    expect(client.props.isStanding(0)).toBe(false);
+    expect(client.props.isStanding(ids.lamp(0))).toBe(false);
   }, 60_000);
 
   test('a lamp the server does not report as fallen stands up again', async () => {
-    const { frames, client } = await ram(false);
-    const fell = frames.findIndex((f) => f.events.some((e) => e.t === 'lamp' && e.i === 0));
+    const { frames, client, ids } = await ram(false);
+    const fell = frames.findIndex((f) => f.events.some((e) => e.t === 'lamp' && e.i === ids.lamp(0)));
     expect(fell).toBeGreaterThanOrEqual(0);
     // 1 s (60 steps) after it fell, not before
     const up = frames.findIndex((f, k) => k > fell && f.probe);
     expect(up).toBeGreaterThan(fell);
     expect(frames[up]!.t - frames[fell]!.t).toBeGreaterThan(950);
     expect(frames[up]!.t - frames[fell]!.t).toBeLessThan(1100);
-    expect(client.props.isStanding(0)).toBe(true);
+    expect(client.props.isStanding(ids.lamp(0))).toBe(true);
   }, 60_000);
 });
 
-function fixtureCarPose(a: WorldAssets, i: number): CarPose {
-  const c = a.manifest.parked[i]!;
+function fixtureCarPose(a: FixturePlan, i: number): CarPose {
+  const c = a.parked[i]!;
   return { x: c.x, y: 0, z: c.z, qx: 0, qy: Math.sin(c.heading / 2), qz: 0, qw: Math.cos(c.heading / 2) };
 }
 
 describe('OnlineSession weather', () => {
   test('a state without the weather field (older server) means unknown weather, no throw', async () => {
-    const { session } = await setup(fixtureAssets(), { x: -70, z: -70 }, 75);
+    const { session } = await setup(fixturePlan(), { x: -70, z: -70 }, 75);
     expect(session.weather()).toBeNull();
   });
 });
@@ -659,7 +663,7 @@ describe('OnlineSession on tiles (a players client of an all server)', () => {
       if (!open && f !== 'sim_7_0.bin') await new Promise<void>((r) => waiting.push(r));
       return w.files.get(f)!.slice(0);
     };
-    const server = await WorldSim.create(fixtureWorld(stripAssets()), { active: 'all' });
+    const server = await WorldSim.create(fixtureWorld(stripPlan()), { active: 'all' });
     const client = await WorldSim.create({ manifest: w.manifest, source: new ClientTileSource(read, dir, decodeHere) }, { active: 'players', streamCity: [at] });
     server.addPlayer(ME, at);
     client.addPlayer(ME, at);

@@ -1,4 +1,4 @@
-import type { WorldManifest } from '../assets/manifest';
+import type { WorldManifestV3 } from '../assets/manifest';
 import type { TerrainGrid } from '../assets/terrain';
 import { surfaceY } from '../physics/surface';
 import { TUNING } from '../physics/tuning';
@@ -35,7 +35,7 @@ export function standY(pw: PhysicsWorld, terrain: TerrainGrid | HeightFn, x: num
  * heading (forward = (sin h, cos h); +k is to the left), up to SPAWN_MAX_DIST: on the Domplatte everyone stands in a
  * row facing the cathedral.
  */
-export function spawnCandidates(spawn: WorldManifest['spawn']): { x: number; z: number }[] {
+export function spawnCandidates(spawn: WorldManifestV3['spawn']): { x: number; z: number }[] {
   // the axis across the heading: forward turned 90°
   const s = Math.cos(spawn.heading), c = -Math.sin(spawn.heading);
   const out = [{ x: spawn.x, z: spawn.z }];
@@ -52,7 +52,7 @@ export function spawnCandidates(spawn: WorldManifest['spawn']): { x: number; z: 
  * stand on.
  */
 export function findSpawn(
-  pw: PhysicsWorld, manifest: { spawn: WorldManifest['spawn'] }, terrain: TerrainGrid | HeightFn, occupied: (x: number, z: number) => boolean,
+  pw: PhysicsWorld, manifest: { spawn: WorldManifestV3['spawn'] }, terrain: TerrainGrid | HeightFn, occupied: (x: number, z: number) => boolean,
 ): Vec3 {
   const { rapier: R, world } = pw;
   const T = TUNING.character;

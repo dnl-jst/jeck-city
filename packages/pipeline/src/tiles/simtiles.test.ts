@@ -3,9 +3,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
-  BikeRacks, chunkKey, chunkPieces, ChunkDirectory, CHUNK_SIZE, createPhysicsWorld, decodeSimTile, heightAt as sharedHeightAt, MAX_PIECE_TRIANGLES, ParkedBikes,
-  parkedPose, parseManifestV3, prepareCollision, simTileFile, TERRAIN_RING, type ChunkEntry, type SimTile,
+  chunkKey, chunkPieces, ChunkDirectory, CHUNK_SIZE, decodeSimTile, heightAt as sharedHeightAt, MAX_PIECE_TRIANGLES, parkedPose,
+  parseManifestV3, prepareCollision, simTileFile, surfaceBelow, TERRAIN_RING, type ChunkEntry, type SimTile,
 } from '@nn/shared';
+import { testWorld } from '../../../shared/src/physics/world.test-util';
 import { assignObjects } from './objects.js';
 import { buildSimTiles, chunkCollision, tileCollision, tileTerrain, worldManifest } from './simtiles.js';
 import { synthWorld, type SynthWorld } from './world.test-util.js';
@@ -139,8 +140,8 @@ describe('sim tiles: objects', () => {
     expect(built.get('1_1')!.tile.objects.parked).toEqual([]);
   });
 
-  it('heights and poses equal what the server computes today (heightAt, parkedPose, surfaceBelow on kerb, deck and terrain)', async () => {
-    const pw = await createPhysicsWorld(small.collision, small.grid);
+  it('heights and poses equal heightAt, parkedPose and surfaceBelow on the whole grid and city (kerb, deck and terrain)', async () => {
+    const pw = await testWorld(small.collision, small.grid);
     const tiles = [...built.values()].map((b) => b.tile.objects);
     const mm = (v: number) => Math.round(v * 1000) / 1000 + 0;
     const g = small.grid;
@@ -151,14 +152,12 @@ describe('sim tiles: objects', () => {
         expect([c.y, c.qx, c.qy, c.qz, c.qw]).toEqual([mm(p.y), Math.fround(p.qx), Math.fround(p.qy), Math.fround(p.qz), Math.fround(p.qw)]);
       }
     }
-    // the server: BikeRacks and ParkedBikes on the whole city and terrain
+    // bikes and racks: the first surface below 1.5 m above the terrain of the whole city and grid, else the terrain
     const racks = tiles.flatMap((o) => o.racks), bikes = tiles.flatMap((o) => o.bikes);
-    const serverRacks = new BikeRacks(pw, racks.map((r) => ({ x: r.x, z: r.z, heading: r.heading, kind: r.kind as 0 | 1 })), g).ys;
-    const serverBikes = new ParkedBikes(pw, bikes.map((b) => ({ x: b.x, z: b.z, heading: b.heading, type: b.type, color: b.color, down: b.down })), g);
-    const serverBikeY = (i: number) => serverBikes.pose(i)!.y;
+    const onSurface = (x: number, z: number) => { const h = sharedHeightAt(g, x, z); return surfaceBelow(pw, x, z, h + 1.5) ?? h; };
     // (the same triangles and heights; Rapier's ray against another split of them may differ in the last bits)
-    racks.forEach((r, i) => expect(Math.abs(r.y - serverRacks[i]!)).toBeLessThanOrEqual(0.0005 + 1e-6));
-    bikes.forEach((b, i) => expect(Math.abs(b.y - serverBikeY(i))).toBeLessThanOrEqual(0.0005 + 1e-6));
+    for (const r of racks) expect(Math.abs(r.y - onSurface(r.x, r.z))).toBeLessThanOrEqual(0.0005 + 1e-6);
+    for (const b of bikes) expect(Math.abs(b.y - onSurface(b.x, b.z))).toBeLessThanOrEqual(0.0005 + 1e-6);
     // and they stand where the fixture put them: on the sidewalk, the low deck, the terrain under the high deck
     const ground = (x: number, z: number) => sharedHeightAt(g, x, z);
     const at = (x: number, z: number) => bikes.find((b) => b.x === x && b.z === z)!;

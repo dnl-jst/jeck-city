@@ -1,32 +1,22 @@
 import { describe, expect, test } from 'vitest';
-import type { WorldManifest } from '../assets/manifest';
-import { heightAt } from '../assets/terrain';
+import type { WorldManifestV3 } from '../assets/manifest';
 import { StreetProps } from '../physics/props';
-import { NO_CITY } from '../physics/seam.test-util';
 import { createPhysicsWorld, type PhysicsWorld } from '../physics/world';
 import { SPAWN_MAX_DIST, SPAWN_STEP } from '../net/constants';
 import { TiledWorld } from '../world/tiled-world';
-import type { WorldAssets } from './assets';
-import { fixtureAssets, fixtureWorld, haveRealAssets, haveRealWorld, realAssets, realWorld, WHOLE_CITY_TIMEOUT } from './fixture.test-util';
+import { fixturePlan, fixtureWorld, haveRealWorld, realWorld, WHOLE_CITY_TIMEOUT } from './fixture.test-util';
 import type { HeightFn } from './rules';
 import { findSpawn, spawnCandidates, standY } from './spawn';
 import type { TiledWorldSource } from './world-sim';
 
-/** A physics world for spawn tests: the world as one grid, or as tiles; with its lamps and trees if `props`. */
-type SpawnWorld = { pw: PhysicsWorld; manifest: { spawn: WorldManifest['spawn'] }; ground: HeightFn };
+/** A physics world for spawn tests, as tiles; with its lamps and trees if `props`. */
+type SpawnWorld = { pw: PhysicsWorld; manifest: { spawn: WorldManifestV3['spawn'] }; ground: HeightFn };
 
-async function whole(a: WorldAssets, props: boolean): Promise<SpawnWorld> {
-  const pw = await createPhysicsWorld(a.collision, a.terrain);
-  if (props) new StreetProps(pw, a.manifest.lamps, a.manifest.trees, a.terrain);
-  pw.step();
-  return { pw, manifest: a.manifest, ground: (x, z) => heightAt(a.terrain, x, z) };
-}
-
-/** Tiles: every chunk (the fixture) or those around the spawn (the real world). */
+/** Every chunk (the fixture) or those around the spawn (the real world). */
 async function tiled(w: TiledWorldSource, props: boolean, all: boolean): Promise<SpawnWorld> {
-  const pw = await createPhysicsWorld(NO_CITY);
+  const pw = await createPhysicsWorld();
   const tw = TiledWorld.create(pw, w.manifest, w.source);
-  const sp = new StreetProps(pw, [], [], undefined, tw.dir.total('lamp'));
+  const sp = new StreetProps(pw, tw.dir.total('lamp'));
   if (props) tw.onChunk = (key, added, tile) => { if (added) sp.addChunk(key, tw.dir.firstId('lamp', key), tile!.objects.lamps, tile!.objects.trees); };
   if (all) await tw.loadAll();
   else await tw.ensure([w.manifest.spawn], 0);
@@ -45,12 +35,12 @@ test('candidates: the spawn, then alternately ±k·1.5 m across the spawn headin
   expect(Math.abs(c.at(-1)!.z - 20)).toBeCloseTo(SPAWN_MAX_DIST);
 });
 
-for (const tiles of [false, true]) describe(tiles ? 'spawn (tiles)' : 'spawn', () => {
+describe('spawn (tiles)', () => {
   test('findSpawn skips occupied spots and spots inside obstacles', async () => {
-    const a = fixtureAssets();
+    const a = fixturePlan();
     // a tree right on the second candidate (1.5, 0): facing +z, the row runs along x
-    a.manifest.trees = [[1.5, 0]];
-    const { pw, manifest, ground } = tiles ? await tiled(fixtureWorld(a), true, true) : await whole(a, true);
+    a.trees = [[1.5, 0]];
+    const { pw, manifest, ground } = await tiled(fixtureWorld(a), true, true);
     expect(findSpawn(pw, manifest, ground, () => false)).toEqual({ x: 0, y: 0, z: 0 });
     const p = findSpawn(pw, manifest, ground, (x, z) => x === 0 && z === 0);
     expect(p.x).toBeCloseTo(-1.5); // (1.5, 0) holds the tree
@@ -58,13 +48,12 @@ for (const tiles of [false, true]) describe(tiles ? 'spawn (tiles)' : 'spawn', (
     expect(findSpawn(pw, manifest, ground, () => true)).toEqual({ x: 0, y: 0, z: 0 });
   });
 
-  const have = tiles ? haveRealWorld : haveRealAssets;
-  test.skipIf(!have)(
-    have
-      ? `real ${tiles ? 'tiles' : 'manifest'}: candidates run along the sidewalk; 30 spawns in a row all land on it, apart and within 60 m`
-      : `real spawn candidates [SKIPPED: ${tiles ? 'data/reference/world-s2/manifest.json' : 'apps/client/public/world'} not found]`,
+  test.skipIf(!haveRealWorld)(
+    haveRealWorld
+      ? 'real tiles: candidates run along the sidewalk; 30 spawns in a row all land on it, apart and within 60 m'
+      : 'real spawn candidates [SKIPPED: data/reference/world-s2/manifest.json not found — set NN_TILE_WORLD]',
     async () => {
-      const { pw, manifest, ground } = tiles ? await tiled(realWorld(), false, false) : await whole(await realAssets(), false);
+      const { pw, manifest, ground } = await tiled(realWorld(), false, false);
       const sp = manifest.spawn;
       const kerb = sp.y - ground(sp.x, sp.z);
       const onSidewalk = (p: { x: number; z: number }) => Math.abs(standY(pw, ground, p.x, p.z) - ground(p.x, p.z) - kerb) <= 0.06;

@@ -22,7 +22,7 @@ const LOAD_ALL_PARALLEL = 8;
 /**
  * The world as sim tiles, one per CHUNK_SIZE chunk of the version 3 manifest's directory, added and removed while the
  * simulation runs. A loaded chunk has its terrain field (TerrainFields), its collision pieces as trimesh colliders (as
- * CityTiles builds them) and the boundary walls along its part of the ring; its objects belong to whoever listens to
+ * the server built them before the tiles) and the boundary walls along its part of the ring; its objects belong to whoever listens to
  * onChunk (the pools). Nothing here is sized by the world: only loaded chunks hold anything.
  */
 export class TiledWorld {
@@ -87,7 +87,7 @@ export class TiledWorld {
         const scratch = new Int32Array(tile.vertices.length / 3).fill(-1);
         for (const p of tile.pieces) {
           const mesh = compactMesh(tile.vertices, p.idx, scratch);
-          // (as CityTiles.build: the same collider for the same triangles)
+          // (the same collider for the same triangles on client and server)
           colliders.push(world.createCollider(R.ColliderDesc.trimesh(mesh.vertices, mesh.indices, R.TriMeshFlags.DELETE_DEGENERATE_TRIANGLES), this.body));
         }
       }

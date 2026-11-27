@@ -6,22 +6,23 @@
  */
 import type RAPIER from '@dimforge/rapier3d-compat';
 import { existsSync, readFileSync } from 'node:fs';
-import type { CollisionAsset } from '../assets/collision';
-import { CHUNK_SIZE } from '../assets/manifest';
-import { decodeTerrain, heightAt, type TerrainGrid } from '../assets/terrain';
+import { CHUNK_SIZE, chunkKey, parseManifestV3 } from '../assets/manifest';
+import { MANIFEST_FILE } from '../assets/world-index';
+import { heightAt, type TerrainGrid } from '../assets/terrain';
+import { ChunkDirectory } from '../world/directory';
 import { TerrainFields } from '../world/fields';
-import { TERRAIN_RING } from '../world/simtile';
+import { decodeSimTile, TERRAIN_RING, type SimTile } from '../world/simtile';
 import { RiddenBike, type BikeInput, type BikeState } from './bike';
 import { Character, type CharacterInput, type CharacterState } from './character';
 import { Vehicle, type VehicleInput, type VehicleState } from './vehicle';
 import { createPhysicsWorld, onBeforeStep, terrainCollider, type PhysicsWorld } from './world';
+import { NO_CITY, testWorld } from './world.test-util';
+
+export { NO_CITY };
 
 const KMH = 1 / 3.6;
 
-/** No city mesh, no boundary walls: the terrain is the only collider. */
-export const NO_CITY: CollisionAsset = { vertices: new Float32Array(0), indices: new Uint32Array(0), boundary: new Float32Array(0) };
-
-/** Heights quantised to 1 cm like terrain.bin (decodeTerrain: base + cm / 100, stored as float32). */
+/** Heights quantised to 1 cm as the sim tiles store them (base + cm / 100, as float32). */
 export function grid(x0: number, z0: number, cols: number, rows: number, h: (x: number, z: number) => number): TerrainGrid {
   const heights = new Float32Array(cols * rows);
   for (let r = 0; r < rows; r++) for (let c = 0; c < cols; c++) heights[r * cols + c] = Math.round(h(x0 + c, z0 + r) * 100) / 100;
@@ -50,17 +51,49 @@ export function synthTerrain(): TerrainGrid {
   });
 }
 
-export const TERRAIN_BIN = new URL('../../../../apps/client/public/world/terrain.bin', import.meta.url);
-export const haveTerrainBin = existsSync(TERRAIN_BIN);
+/** The pipeline's world in apps/client/public/world (not versioned): its manifest and sim tiles. */
+const WORLD = new URL('../../../../apps/client/public/world/', import.meta.url);
+const readWorld = (file: string) => readFileSync(new URL(file, WORLD));
+/** Whether that world is a tiled one (a version 3 manifest). */
+export const haveRealTerrain = existsSync(new URL(MANIFEST_FILE, WORLD)) && (() => {
+  try {
+    parseManifestV3(JSON.parse(readWorld(MANIFEST_FILE).toString('utf8')));
+    return true;
+  } catch {
+    return false;
+  }
+})();
 
-/** The real terrain's samples in x cx ± half, z cz ± half (null if terrain.bin is missing or does not cover that). */
+/**
+ * The real terrain's samples in x cx ± half, z cz ± half, read from the sim tiles (each sample from the tile of the
+ * chunk it lies in; decoded bit-identically to the pipeline's terrain), or null if the world is missing or does not
+ * cover that.
+ */
 export function realCutout(cx: number, cz: number, half: number): TerrainGrid | null {
-  if (!haveTerrainBin) return null;
-  const b = readFileSync(TERRAIN_BIN);
-  const t = decodeTerrain(b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength));
-  const c0 = cx - half - t.x0, r0 = cz - half - t.z0, n = 2 * half + 1;
-  if (c0 < 0 || r0 < 0 || c0 + n > t.cols || r0 + n > t.rows || !Number.isInteger(c0) || !Number.isInteger(r0)) return null;
-  return subGrid(t, c0, r0, n, n);
+  if (!haveRealTerrain) return null;
+  const dir = new ChunkDirectory(parseManifestV3(JSON.parse(readWorld(MANIFEST_FILE).toString('utf8'))).chunks);
+  const tiles = new Map<string, SimTile | null>();
+  const tileAt = (x: number, z: number): SimTile | null => {
+    const key = chunkKey(x, z);
+    if (!tiles.has(key)) {
+      const e = dir.entry(key);
+      const b = e ? readWorld(e.sim.file) : null;
+      tiles.set(key, b ? decodeSimTile(b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength) as ArrayBuffer, e!.sim.file) : null);
+    }
+    return tiles.get(key)!;
+  };
+  const n = 2 * half + 1, x0 = cx - half, z0 = cz - half, heights = new Float32Array(n * n);
+  let datum = 0;
+  for (let r = 0; r < n; r++) {
+    for (let c = 0; c < n; c++) {
+      const x = x0 + c, z = z0 + r, g = tileAt(x, z)?.terrain;
+      const gc = g ? x - g.x0 : -1, gr = g ? z - g.z0 : -1;
+      if (!g || gc < 0 || gr < 0 || gc >= g.cols || gr >= g.rows) return null;
+      heights[r * n + c] = g.heights[gr * g.cols + gc]!;
+      datum = g.datum;
+    }
+  }
+  return { x0, z0, cols: n, rows: n, datum, heights };
 }
 
 /** Samples [c0, c0 + cols) × [r0, r0 + rows) of t as a grid of its own. */
@@ -158,11 +191,10 @@ export function windowField(pw: PhysicsWorld, t: TerrainGrid, r: number, size = 
 export async function terrainWorld(t: TerrainGrid, layout: Layout): Promise<PhysicsWorld> {
   if (layout.kind === 'single') {
     const k = layout.crop ?? 0;
-    const pw = await createPhysicsWorld(NO_CITY, k ? subGrid(t, 0, 0, t.cols - k, t.rows - k) : t);
-    pw.world.step(); // (the same number of empty steps as the chunked world)
-    return pw;
+    // (one heightfield of the whole grid; testWorld steps once after it, as the chunked world below)
+    return testWorld(NO_CITY, k ? subGrid(t, 0, 0, t.cols - k, t.rows - k) : t);
   }
-  const pw = await createPhysicsWorld(NO_CITY);
+  const pw = await createPhysicsWorld();
   if (layout.kind === 'window') windowField(pw, t, layout.r);
   else if (layout.kind === 'chunks') addChunkFields(pw, t, layout.overlap);
   else {

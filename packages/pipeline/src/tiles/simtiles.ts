@@ -188,12 +188,12 @@ function parkedOnFile(file: TerrainFile, x: number, z: number, heading: number, 
 
 /**
  * A Rapier world with the static colliders below `points` (bikes and racks of chunk (ix, iz)): every collision piece of
- * the chunk and its eight neighbours whose triangles can reach a point (a trimesh as CityTiles.build makes it), and every
+ * the chunk and its eight neighbours whose triangles can reach a point (a trimesh as TiledWorld.addChunk makes it), and every
  * terrain field of those chunks (terrainCollider) that covers a point. The caller frees it.
  */
 async function chunkWorld(ix: number, iz: number, points: readonly { x: number; z: number }[], collision: ReadonlyMap<string, Prepared>,
   terrainOf: (key: string) => TerrainGrid | null): Promise<PhysicsWorld> {
-  const pw = await createPhysicsWorld({ vertices: new Float32Array(0), indices: new Uint32Array(0), boundary: new Float32Array(0) });
+  const pw = await createPhysicsWorld();
   const R = pw.rapier;
   const body = pw.world.createRigidBody(R.RigidBodyDesc.fixed());
   const near = (x0: number, z0: number, x1: number, z1: number, margin: number) =>

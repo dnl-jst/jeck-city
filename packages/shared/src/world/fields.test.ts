@@ -6,10 +6,11 @@ import { grid, NO_CITY, synthTerrain, tilesOf } from '../physics/seam.test-util'
 import { Vehicle } from '../physics/vehicle';
 import { createPhysicsWorld, type PhysicsWorld } from '../physics/world';
 import { TerrainFields } from './fields';
+import { testWorld } from '../physics/world.test-util';
 
 /** A world with no city and the terrain t as one field per chunk (tiles cut from t with their ring). */
 async function fieldsWorld(t: TerrainGrid, openings?: number[][]): Promise<{ pw: PhysicsWorld; fields: TerrainFields }> {
-  const pw = await createPhysicsWorld(NO_CITY);
+  const pw = await createPhysicsWorld();
   const fields = new TerrainFields(pw, { openings });
   for (const tile of tilesOf(t)) fields.add(tile.ix, tile.iz, tile.terrain);
   pw.step(); // broad phase: queries see the fields
@@ -67,7 +68,7 @@ describe('TerrainFields', () => {
   });
 
   test('after remove no collider of the chunk remains; adding it again works', async () => {
-    const pw = await createPhysicsWorld(NO_CITY);
+    const pw = await createPhysicsWorld();
     const fields = new TerrainFields(pw);
     const start = colliders(pw);
     const tiles = tilesOf(synthTerrain());
@@ -100,7 +101,7 @@ describe('TerrainFields', () => {
   });
 
   test('a chunk without terrain (0 × 0 grid) is loaded but has no field', async () => {
-    const pw = await createPhysicsWorld(NO_CITY);
+    const pw = await createPhysicsWorld();
     const fields = new TerrainFields(pw);
     const start = colliders(pw);
     fields.add(5, 5, { x0: 1000, z0: 1000, cols: 0, rows: 0, datum: 0, heights: new Float32Array(0) });
@@ -234,7 +235,7 @@ describe('TerrainFields', () => {
 
   test('a single heightfield (createPhysicsWorld with one grid) still marks its one handle as the terrain', async () => {
     const t = grid(-50, -50, 101, 101, () => 0);
-    const pw = await createPhysicsWorld(NO_CITY, t, { openings: [[-2, -2, 2, -2, 2, 2, -2, 2]] });
+    const pw = await testWorld(NO_CITY, t, { openings: [[-2, -2, 2, -2, 2, 2, -2, 2]] });
     let n = 0;
     pw.world.forEachCollider((c) => { if (pw.terrain!.isField(c.handle)) n++; });
     expect(n).toBe(1);

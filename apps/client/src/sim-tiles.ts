@@ -256,7 +256,7 @@ export class TileStreamer {
   }
 
   /**
-   * Whether every chunk within HOLD_MARGIN of (x, z) is loaded (always in the whole world): where it is, a correction
+   * Whether every chunk within HOLD_MARGIN of (x, z) is loaded: where it is, a correction
    * replays its inputs (WorldSim.replay) and the prediction may step.
    */
   groundAt(x: number, z: number): boolean {

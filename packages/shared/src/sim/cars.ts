@@ -1,12 +1,10 @@
-import type { WorldManifest } from '../assets/manifest';
-import type { TerrainGrid } from '../assets/terrain';
 import { carTypeOf, type CarType } from '../physics/cartypes';
 import { CAR_SEATS } from '../physics/carseats';
 import { Vehicle, VEHICLE_REST_Y } from '../physics/vehicle';
 import type { PhysicsWorld } from '../physics/world';
 import type { StationId } from '../net/constants';
 import type { TileObjects } from '../world/simtile';
-import { headingOf, parkedPose, type CarPose } from './rules';
+import { headingOf, type CarPose } from './rules';
 
 /** A parked car gets a physics body within this distance (m) of any focus. */
 export const CAR_PHYSICS_NEAR = 150;
@@ -21,9 +19,9 @@ const MOVED_ANGLE = (2 * Math.PI) / 180;
 export type PlayerId = number;
 
 /**
- * One car: its last known pose (replaced by a new object whenever it moves), its home (the manifest's or tile's
- * pose), model, colour, driver, passengers (index = seat; seat 0 is the driver's and stays null) and radio (null while
- * off or without a driver). loaded: its chunk is loaded (always in the whole world).
+ * One car: its last known pose (replaced by a new object whenever it moves), its home (its tile's pose), model,
+ * colour, driver, passengers (index = seat; seat 0 is the driver's and stays null) and radio (null while off or
+ * without a driver). loaded: its chunk is loaded.
  */
 type Car = {
   pose: CarPose; readonly home: CarPose; readonly type: CarType; readonly color: number;
@@ -31,8 +29,7 @@ type Car = {
 };
 
 /**
- * The cars without rendering, by id. In the whole world (the constructor with the manifest's list) every car is here,
- * id = manifest index. In a tiled world cars come and go with their chunk (addChunk, removeChunk; id = the chunk's
+ * The cars without rendering, by id. Cars come and go with their chunk (addChunk, removeChunk; id = the chunk's
  * first id + index in its tile), except displaced ones (occupied, followed, or moved from home): those keep their state
  * while their chunk is not loaded. Only cars near a focus (a player) with ground under them have a physics Vehicle;
  * the others are just a stored pose.
@@ -40,10 +37,7 @@ type Car = {
 export class CarPool {
   /** Cars in the world (ids 0 … count − 1); not all of them need be here (see ids). */
   readonly count: number;
-  /**
-   * Whether a car at (x, z) may get a body: the ground there is loaded (a tiled world sets this; the whole world has
-   * ground everywhere).
-   */
+  /** Whether a car at (x, z) may get a body: the ground there is loaded (WorldSim sets it from the terrain fields). */
   hasGround: (x: number, z: number) => boolean = () => true;
   private readonly cars = new Map<number, Car>();
   /** ids() cache, null when cars changed. */
@@ -52,14 +46,9 @@ export class CarPool {
   /** Cars placed kinematically on a streamed pose (client prediction, see follow). */
   private readonly followed = new Set<number>();
 
-  /**
-   * The manifest's cars (posed on `terrain` with parkedPose) as ids 0 … n − 1; or, with none, an empty pool for a tiled
-   * world of `count` cars (filled by addChunk).
-   */
-  constructor(private readonly pw: PhysicsWorld, parked: WorldManifest['parked'] = [], terrain?: TerrainGrid, count = parked.length) {
-    if (parked.length > 0 && !terrain) throw new Error('car pool: parked cars need the terrain');
+  /** An empty pool for a world of `count` cars (ids 0 … count − 1), filled per chunk by addChunk. */
+  constructor(private readonly pw: PhysicsWorld, count = 0) {
     this.count = count;
-    parked.forEach((c, i) => this.put(i, parkedPose(c.x, c.z, c.heading, terrain!), c.type, c.color));
   }
 
   /** The cars of a chunk's tile (final poses), as ids firstId …; a car still here (displaced) keeps its state. */

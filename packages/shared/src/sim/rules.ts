@@ -6,7 +6,7 @@ import { staticWorldFilter, type PhysicsWorld } from '../physics/world';
 import { ENTER_MAX_DIST } from '../net/constants';
 
 type XZ = { x: number; z: number };
-/** The terrain height at (x, z): of one grid (the whole world), or of the loaded tiles (TerrainFields.heightAt). */
+/** The terrain height at (x, z): of the loaded tiles (TerrainFields.heightAt), or of one grid (tests, the pipeline). */
 export type HeightFn = (x: number, z: number) => number;
 /** `g` as a height function. */
 export const heightFn = (g: TerrainGrid | HeightFn): HeightFn => (typeof g === 'function' ? g : (x, z) => heightAt(g, x, z));

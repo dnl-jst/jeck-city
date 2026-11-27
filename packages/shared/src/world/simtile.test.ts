@@ -14,7 +14,7 @@ function rng(seed: number): () => number {
   };
 }
 
-/** Terrain as terrain.bin would decode it: Float32(base + cm/100). */
+/** Terrain as a terrain file decodes it (decodeTerrain): Float32(base + cm/100). */
 function terrainFromCm(cols: number, rows: number, base: number, cm: (i: number) => number, x0: number, z0: number): TerrainGrid {
   const heights = new Float32Array(cols * rows);
   for (let i = 0; i < heights.length; i++) heights[i] = base + cm(i) / 100;
@@ -85,7 +85,7 @@ test('clipped terrain at the world edge keeps x0, z0, cols, rows and datum', () 
 test('decoded terrain is bit-identical to decodeTerrain of the same cells', () => {
   const r = rng(7);
   for (const base of [0, 31.42, 37.01, 41.37, -12.5, 123.45, 300.99]) {
-    // the whole world's terrain.bin, written with exactly this base
+    // the pipeline's terrain file of the whole world, written with exactly this base
     const cols = 240, rows = 230, n = cols * rows;
     const raw = new ArrayBuffer(44 + 2 * n);
     const v = new DataView(raw);
@@ -103,7 +103,7 @@ test('decoded terrain is bit-identical to decodeTerrain of the same cells', () =
   }
 });
 
-test('terrain.bin of the same grid decodes like the tile', () => {
+test('a terrain file (encodeTerrain) of the same grid decodes like the tile', () => {
   const base = 37.01;
   const g = terrainFromCm(17, 9, base, (i) => (i * 7919) % 65536, -8, -8);
   const tb = encodeTerrain(g); // floors its own base to the minimum: same base when the minimum cell is 0 cm

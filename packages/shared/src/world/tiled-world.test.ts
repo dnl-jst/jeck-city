@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'vitest';
 import type { WorldManifestV3 } from '../assets/manifest';
 import { heightAt, type TerrainGrid } from '../assets/terrain';
-import { NO_CITY, synthTerrain, tilesOf } from '../physics/seam.test-util';
+import { synthTerrain, tilesOf } from '../physics/seam.test-util';
 import { createPhysicsWorld, type PhysicsWorld } from '../physics/world';
 import type { ChunkEntry } from './directory';
 import { chunkPieces, prepareCollision } from './prepare';
@@ -45,7 +45,7 @@ const colliders = (pw: PhysicsWorld): number => {
 
 async function world(source?: (tiles: SimTile[]) => TileSource): Promise<{ pw: PhysicsWorld; tw: TiledWorld; tiles: SimTile[]; t: TerrainGrid; events: string[] }> {
   const { manifest, tiles, t } = synthWorld();
-  const pw = await createPhysicsWorld(NO_CITY);
+  const pw = await createPhysicsWorld();
   const tw = TiledWorld.create(pw, manifest, source ? source(tiles) : memorySource(tiles));
   const events: string[] = [];
   tw.onChunk = (key, added, tile) => {

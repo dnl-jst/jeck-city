@@ -5,7 +5,8 @@ import { Character } from './character';
 import { StreetProps, treeScale } from './props';
 import { TUNING } from './tuning';
 import { Vehicle } from './vehicle';
-import { createPhysicsWorld, staticWorldFilter, type PhysicsWorld } from './world';
+import { staticWorldFilter, type PhysicsWorld } from './world';
+import { testWorld } from './world.test-util';
 
 /** Flat ground ±300 m at y = 0, boundary square ±250. */
 function flat(): CollisionAsset {
@@ -31,9 +32,17 @@ function tilt(q: { qx: number; qy: number; qz: number; qw: number }): number {
   return Math.acos(Math.max(-1, Math.min(1, upY)));
 }
 
+/** Lamps (ids 0 … n − 1) and trees of one chunk's tile ('0_0'), standing on `terrain` (else at y = 0) as the pipeline puts them. */
+function propsOn(pw: PhysicsWorld, lamps: [number, number][], trees: [number, number][], terrain?: TerrainGrid): StreetProps {
+  const y = (x: number, z: number) => (terrain ? heightAt(terrain, x, z) : 0);
+  const props = new StreetProps(pw, lamps.length);
+  props.addChunk('0_0', 0, lamps.map(([x, z]) => ({ x, y: y(x, z), z })), trees.map(([x, z]) => ({ x, y: y(x, z), z })));
+  return props;
+}
+
 async function scene(lamps: [number, number][], trees: [number, number][]) {
-  const pw = await createPhysicsWorld(flat());
-  const props = new StreetProps(pw, lamps, trees);
+  const pw = await testWorld(flat());
+  const props = propsOn(pw, lamps, trees);
   const car = new Vehicle(pw, { x: 0, z: 0, heading: 0 });
   car.setOccupied(true);
   return { pw, props, car };
@@ -71,8 +80,8 @@ describe('street props', () => {
   });
 
   test('a walking character cannot pass through a tree or a lamp (it slides around them)', async () => {
-    const pw = await createPhysicsWorld(flat());
-    new StreetProps(pw, [[3, 5]], [[-3, 5]]);
+    const pw = await testWorld(flat());
+    propsOn(pw, [[3, 5]], [[-3, 5]]);
     pw.step(); // broad phase
     for (const [x, r] of [[3, TUNING.props.lampRadius], [-3, TUNING.props.trunkRadius * treeScale(-3, 5)]] as const) {
       const c = new Character(pw, { x, y: 0.02, z: 0 });
@@ -89,8 +98,8 @@ describe('street props', () => {
   });
 
   test('scene queries see props only when asked', async () => {
-    const pw = await createPhysicsWorld(flat());
-    new StreetProps(pw, [[0, 5]], []);
+    const pw = await testWorld(flat());
+    propsOn(pw, [[0, 5]], []);
     pw.step(); // broad phase
     const { rapier: R, world } = pw;
     const ray = () => new R.Ray({ x: 0, y: 1, z: 0 }, { x: 0, y: 0, z: 1 });
@@ -103,8 +112,8 @@ describe('street props', () => {
     const heights = new Float32Array(n * n);
     for (let r = 0; r < n; r++) for (let c = 0; c < n; c++) heights[r * n + c] = 3 + 0.1 * c + 0.05 * r;
     const terrain: TerrainGrid = { x0: -50, z0: -50, cols: n, rows: n, datum: 40, heights };
-    const pw = await createPhysicsWorld(flat(), terrain);
-    const props = new StreetProps(pw, [[10.5, 20.25]], [[-5, 7]], terrain);
+    const pw = await testWorld(flat(), terrain);
+    const props = propsOn(pw, [[10.5, 20.25]], [[-5, 7]], terrain);
     expect(props.lampPose(0)!.y).toBeCloseTo(heightAt(terrain, 10.5, 20.25), 5);
     pw.step();
     const { rapier: R, world } = pw;
@@ -199,8 +208,8 @@ describe('tiled: lamps and trees come and go with their chunk', () => {
   };
 
   test('trunks and standing posts go with the chunk; a knocked lamp keeps its pose without a body and lies again when the chunk is back', async () => {
-    const pw = await createPhysicsWorld(flat());
-    const props = new StreetProps(pw, [], [], undefined, 50);
+    const pw = await testWorld(flat());
+    const props = new StreetProps(pw, 50);
     const n0 = colliders(pw);
     props.addChunk('0_0', 20, [{ x: 0, y: 0, z: 40 }, { x: 5, y: 0, z: 80 }], [{ x: -5, y: 0, z: 7 }]);
     expect(() => props.addChunk('0_0', 20, [], [])).toThrow(/0_0/);

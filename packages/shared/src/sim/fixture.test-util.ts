@@ -2,14 +2,15 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
-import { CHUNK_SIZE, chunkKey, parseManifestV3, type WorldManifest, type WorldManifestV3 } from '../assets/manifest';
+import { CHUNK_SIZE, chunkKey, parseManifestV3, type Shop, type WorldManifestV3 } from '../assets/manifest';
+import { MANIFEST_FILE } from '../assets/world-index';
 import { heightAt, type TerrainGrid } from '../assets/terrain';
 import { tilesOf } from '../physics/seam.test-util';
+import type { Transit } from '../transit';
 import { ChunkDirectory, type ChunkEntry } from '../world/directory';
 import { chunkPieces, prepareCollision } from '../world/prepare';
 import { simTileFile, type SimTile, type TileObjects } from '../world/simtile';
 import { fileSource, memorySource } from '../world/source';
-import { loadWorldAssets, type WorldAssets } from './assets';
 import { parkedPose } from './rules';
 import { WorldSim, type TiledWorldSource } from './world-sim';
 
@@ -17,18 +18,38 @@ import { WorldSim, type TiledWorldSource } from './world-sim';
 const HALF = 150;
 
 /**
- * Small synthetic world: flat terrain at y = 0 (±150 m, no city mesh), boundary ±140 m, spawn at the origin facing
- * +z, 4 parked cars, 2 lamps, 1 tree. Car 0 stands at (5, 0) facing +z, its left side towards +x.
+ * A fixture world as the pipeline plans one, before it is cut into sim tiles (fixtureWorld): the terrain grid, the
+ * city's collision mesh, the world-wide fields and every object at its x, z (the tiles give them their heights).
+ * boundary: the play area's ring (x, z; the tiles' walls follow the terrain along it). Variants are made by changing
+ * the fields of fixturePlan().
  */
-export function fixtureAssets(): WorldAssets {
+export type FixturePlan = {
+  terrain: TerrainGrid;
+  mesh: { vertices: Float32Array; indices: Uint32Array };
+  spawn: WorldManifestV3['spawn'];
+  boundary: [number, number][];
+  lamps: [number, number][];
+  trees: [number, number][];
+  tramStops: { name: string; x: number; z: number; heading: number }[];
+  shops: Shop[];
+  /** type: index in CAR_TYPES (missing: 0). */
+  parked: { x: number; z: number; heading: number; color: number; type?: number }[];
+  /** type: index in BIKE_TYPES; bikes[0] is the manifest's spawnBike. */
+  bikes: { x: number; z: number; heading: number; type: number; color: number; down?: boolean }[];
+  bikeRacks: { x: number; z: number; heading: number; kind: 0 | 1 }[];
+  transit?: Transit;
+};
+
+/**
+ * Small synthetic world: flat terrain at y = 0 (±150 m, no city mesh), boundary ±140 m, spawn at the origin facing
+ * +z, 4 parked cars, 2 lamps, 1 tree, 1 bike. Car 0 stands at (5, 0) facing +z, its left side towards +x.
+ */
+export function fixturePlan(): FixturePlan {
   const cols = 2 * HALF + 1;
-  const terrain: TerrainGrid = { x0: -HALF, z0: -HALF, cols, rows: cols, datum: 0, heights: new Float32Array(cols * cols) };
   const b = HALF - 10;
-  const manifest: WorldManifest = {
-    version: 2,
-    origin: { e: 0, n: 0 },
-    chunkSize: 200,
-    chunks: [],
+  return {
+    terrain: { x0: -HALF, z0: -HALF, cols, rows: cols, datum: 0, heights: new Float32Array(cols * cols) },
+    mesh: { vertices: new Float32Array(0), indices: new Uint32Array(0) },
     spawn: { x: 0, y: 0, z: 0, heading: 0 },
     boundary: [[-b, -b], [b, -b], [b, b], [-b, b]],
     lamps: [[30, 0], [30, 10]],
@@ -41,63 +62,39 @@ export function fixtureAssets(): WorldAssets {
       { x: -20, z: 0, heading: Math.PI / 2, color: 0x0000ff },
       { x: 0, z: 40, heading: 0, color: 0xffffff },
     ],
-    carModels: [],
-    models: [],
-    bikeRacks: [],
     // a dutch bike off the spawn line, facing +z
     bikes: [{ x: -6, z: -30, heading: 0, type: 0, color: 0x3366cc }],
-    bikeModels: [],
-    rackModels: [],
-    characterModels: [],
-    terrain: { file: 'terrain.bin', bytes: 0 },
-    datum: 0,
-    farGroundY: -0.5,
-    attribution: '',
+    bikeRacks: [],
   };
-  const collision = {
-    vertices: new Float32Array(0),
-    indices: new Uint32Array(0),
-    boundary: new Float32Array(manifest.boundary.flat()),
-  };
-  return { manifest, collision, terrain };
 }
 
-const WORLD_DIR = fileURLToPath(new URL('../../../../apps/client/public/world/', import.meta.url));
-/** The pipeline's world files exist (apps/client/public/world, not versioned). */
-export const haveRealAssets = ['manifest.json', 'collision.bin', 'terrain.bin'].every((f) => existsSync(WORLD_DIR + f));
 /**
- * Timeout (ms) for a test that builds whole-city physics worlds: one takes ~9 s locally since Deutz (5 M collision
- * triangles), about three times that on a CI runner, and each further world in a process is slower (wasm memory
- * only grows).
+ * Timeout (ms) for a test that builds whole-city physics worlds (every real tile, active 'all'): one takes ~9 s locally
+ * since Deutz (5 M collision triangles), about three times that on a CI runner, and each further world in a process is
+ * slower (wasm memory only grows).
  */
 export const WHOLE_CITY_TIMEOUT = 300_000;
 
-/** Raw bytes of a file in apps/client/public/world. */
-export function readWorldFile(file: string): ArrayBuffer {
-  const b = readFileSync(WORLD_DIR + file);
-  return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength);
-}
-
-let real: Promise<WorldAssets> | null = null;
-/** The real world assets (memoised; decoded once per test file). */
-export function realAssets(): Promise<WorldAssets> {
-  real ??= loadWorldAssets(async (f) => readWorldFile(f));
-  return real;
-}
-
-/** Manifest index → id in a world (the whole world: the same; a tiled one: the chunk's first id + index in its tile). */
+/** Index in the plan's lists → id in the tiled world (the chunk's first id + index in its tile). */
 export type WorldIds = { car(i: number): number; bike(i: number): number; lamp(i: number): number };
-const SAME: WorldIds = { car: (i) => i, bike: (i) => i, lamp: (i) => i };
 
 /**
- * Whole-world assets cut into sim tiles as the pipeline cuts them: each chunk's terrain with its ring (clipped), its
- * collision pieces, and its objects in manifest order with the poses the whole world computes (lamps, trees, racks,
- * bikes and tram stops on the terrain, parked cars as parkedPose); no quantisation, so the content equals `a`.
- * Bikes and racks stand on the terrain: assets with a city mesh and bikes or racks are refused.
+ * The plan `a` (default: the fixture) cut into sim tiles as the pipeline cuts a world: each chunk's terrain with its
+ * ring (clipped), its collision pieces, and its objects in list order with the poses the pipeline gives them (lamps,
+ * trees, racks, bikes and tram stops on the terrain, parked cars as parkedPose); no quantisation. Bikes and racks stand
+ * on the terrain: one under or over a triangle of the mesh is refused. The fixture: four chunks around the origin
+ * (chunk lines at x = 0 and z = 0).
  */
-export function tilesFromAssets(a: WorldAssets): TiledWorldSource & { tiles: SimTile[]; ids: WorldIds } {
-  const { manifest: m, terrain: t } = a;
-  if (a.collision.indices.length > 0 && (m.bikes.length > 0 || m.bikeRacks.length > 0)) throw new Error('tilesFromAssets: bikes and racks with a city mesh');
+export function fixtureWorld(a: FixturePlan = fixturePlan()): TiledWorldSource & { tiles: SimTile[]; ids: WorldIds } {
+  const m = a, t = a.terrain;
+  // (bikes and racks are put on the terrain: none may stand under or on a triangle of the mesh)
+  const v = a.mesh.vertices, idx = a.mesh.indices;
+  for (const p of [...m.bikes, ...m.bikeRacks]) {
+    for (let k = 0; k < idx.length; k += 3) {
+      const xs = [v[3 * idx[k]!]!, v[3 * idx[k + 1]!]!, v[3 * idx[k + 2]!]!], zs = [v[3 * idx[k]! + 2]!, v[3 * idx[k + 1]! + 2]!, v[3 * idx[k + 2]! + 2]!];
+      if (p.x >= Math.min(...xs) && p.x <= Math.max(...xs) && p.z >= Math.min(...zs) && p.z <= Math.max(...zs)) throw new Error(`fixtureWorld: a bike or rack at (${p.x}, ${p.z}) under the city mesh`);
+    }
+  }
   const h = (x: number, z: number) => heightAt(t, x, z);
   type Acc = TileObjects & { idx: { car: number[]; bike: number[]; lamp: number[] } };
   const by = new Map<string, Acc>();
@@ -123,7 +120,7 @@ export function tilesFromAssets(a: WorldAssets): TiledWorldSource & { tiles: Sim
   for (const s of m.shops) at(s.x, s.z).shops.push(s);
   for (const s of m.tramStops) at(s.x, s.z).tramStops.push({ name: s.name, x: s.x, y: h(s.x, s.z), z: s.z, heading: s.heading });
   const terrain = new Map(tilesOf(t).map((x) => [`${x.ix}_${x.iz}`, x.terrain]));
-  const prep = prepareCollision(a.collision.vertices, a.collision.indices);
+  const prep = prepareCollision(a.mesh.vertices, a.mesh.indices);
   const keys = new Set([...terrain.keys(), ...by.keys(), ...prep.pieces.map((p) => chunkKey(p.x0, p.z0))]);
   const ks = [...keys].map((k) => k.split('_').map(Number) as [number, number]).sort((p, q) => p[1] - q[1] || p[0] - q[0]);
   const tiles: SimTile[] = [], chunks: ChunkEntry[] = [];
@@ -146,28 +143,22 @@ export function tilesFromAssets(a: WorldAssets): TiledWorldSource & { tiles: Sim
     }
   }
   const manifest: WorldManifestV3 = {
-    version: 3, origin: m.origin, chunkSize: CHUNK_SIZE, chunks, spawn: m.spawn, spawnBike: m.bikes.length > 0 ? ids.bike[0]! : null,
-    boundary: m.boundary.map(([x, z]) => [x, h(x, z), z]),
-    carModels: m.carModels, models: m.models, bikeModels: m.bikeModels, rackModels: m.rackModels, characterModels: m.characterModels,
-    datum: m.datum, farGroundY: m.farGroundY, ...(m.transit ? { transit: m.transit } : {}),
-    mapTiles: { size: 1000, tiles: [], overview: { file: 'map_overview.json', bytes: 0 } }, attribution: m.attribution,
+    version: 3, origin: { e: 0, n: 0 }, chunkSize: CHUNK_SIZE, chunks, spawn: m.spawn, spawnBike: m.bikes.length > 0 ? ids.bike[0]! : null,
+    boundary: m.boundary.map(([x, z]) => [x, h(x, z), z]), carModels: [], models: [], bikeModels: [], rackModels: [], characterModels: [],
+    datum: t.datum, farGroundY: -0.5, ...(m.transit ? { transit: m.transit } : {}),
+    mapTiles: { size: 1000, tiles: [], overview: { file: 'map_overview.json', bytes: 0 } }, attribution: '',
   };
   return { manifest, source: memorySource(tiles), tiles, ids: { car: (i) => ids.car[i]!, bike: (i) => ids.bike[i]!, lamp: (i) => ids.lamp[i]! } };
-}
-
-/** The fixture (or variant `a` of it) as sim tiles: four chunks around the origin (chunk lines at x = 0 and z = 0). */
-export function fixtureWorld(a: WorldAssets = fixtureAssets()): TiledWorldSource & { tiles: SimTile[]; ids: WorldIds } {
-  return tilesFromAssets(a);
 }
 
 const REPO = fileURLToPath(new URL('../../../../', import.meta.url));
 const TILE_DIR = (process.env.NN_TILE_WORLD ?? 'data/reference/world-s2').replace(/^(?!\/)/, REPO).replace(/\/?$/, '/');
 /** The pipeline's tile world exists (NN_TILE_WORLD, default data/reference/world-s2; not versioned). */
-export const haveRealWorld = existsSync(TILE_DIR + 'manifest.json');
+export const haveRealWorld = existsSync(TILE_DIR + MANIFEST_FILE);
 
 /** The real world as sim tiles, read from disk as they are needed (fileSource). */
 export function realWorld(): TiledWorldSource {
-  const manifest = parseManifestV3(JSON.parse(readFileSync(TILE_DIR + 'manifest.json', 'utf8')));
+  const manifest = parseManifestV3(JSON.parse(readFileSync(TILE_DIR + MANIFEST_FILE, 'utf8')));
   const read = async (f: string): Promise<ArrayBuffer> => {
     const b = await readFile(TILE_DIR + f);
     return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength) as ArrayBuffer;
@@ -175,25 +166,27 @@ export function realWorld(): TiledWorldSource {
   return { manifest, source: fileSource(read, new ChunkDirectory(manifest.chunks)) };
 }
 
-/** Ids of the sims made by SimWorld.sim (whole-world sims: the manifest index). */
+/** Ids of the sims made by SimWorld.sim. */
 const IDS = new WeakMap<WorldSim, WorldIds>();
-export const idsOf = (sim: WorldSim): WorldIds => IDS.get(sim) ?? SAME;
+export const idsOf = (sim: WorldSim): WorldIds => {
+  const ids = IDS.get(sim);
+  if (!ids) throw new Error('idsOf: a sim not made by FIXTURE_WORLDS');
+  return ids;
+};
 
-/** A form a sim suite runs in: the fixture's assets (or a variant) as one grid, or as tiles. */
+/** A form a sim suite runs in. */
 export type SimWorld = {
   name: string;
-  tiled: boolean;
-  /** A sim of `a` (default: the fixture) in this form; tiles with active 'all' unless opts say otherwise. */
-  sim(a?: WorldAssets, opts?: { foci?: 'players' | { x: number; z: number }[]; streamCity?: readonly { x: number; z: number }[]; active?: 'all' | 'players' }): Promise<WorldSim>;
+  /** A sim of `a` (default: the fixture) as sim tiles; active 'all' unless opts say otherwise. */
+  sim(a?: FixturePlan, opts?: { foci?: 'players' | { x: number; z: number }[]; streamCity?: readonly { x: number; z: number }[]; active?: 'all' | 'players' }): Promise<WorldSim>;
 };
 
 export const FIXTURE_WORLDS: readonly SimWorld[] = [
-  { name: 'fixture', tiled: false, sim: (a = fixtureAssets(), o = {}) => WorldSim.create(a, o) },
   {
-    name: 'fixture tiles', tiled: true,
-    sim: async (a = fixtureAssets(), o = {}) => {
+    name: 'fixture tiles',
+    sim: async (a = fixturePlan(), o = {}) => {
       const w = fixtureWorld(a);
-      const sim = await WorldSim.create(w, { active: 'all', ...o });
+      const sim = await WorldSim.create(w, { ...o, active: o.active ?? 'all' });
       IDS.set(sim, w.ids);
       if ((o.active ?? 'all') === 'players') await sim.ensureAround(o.streamCity ?? []);
       return sim;

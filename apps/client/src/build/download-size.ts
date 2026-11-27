@@ -24,13 +24,7 @@ const START_RADIUS = 600;
 const SIM_START_RADIUS = 260;
 /** Same as MAP_WANT_M (map/tiles.ts) and its road margin: the map tiles asked for around the spawn (a square, m). */
 const MAP_START_HALF = 400 + 12;
-/**
- * Whole-world files still in the world folder that the client no longer downloads (the simulation runs on sim tiles,
- * the views draw from the version 3 manifest and the tiles' objects, the maps from the map tiles and the overview).
- */
-const NOT_DOWNLOADED = new Set(['collision.bin', 'terrain.bin', 'transit-collision.bin', 'manifest.json', 'map.json']);
-
-/** What startWorldFiles reads of the version 3 manifest. */
+/** What startWorldFiles reads of the manifest. */
 interface ManifestLike {
   chunkSize: number;
   spawn: { x: number; z: number };
@@ -43,7 +37,7 @@ interface ManifestLike {
  * Which world files are downloaded at the start: everything that is not streamed by chunk (manifests, the map overview,
  * vehicles, figures), plus the drawn chunks within START_RADIUS of the spawn, their models and their sim tiles (the
  * objects drawn there), the sim tiles within SIM_START_RADIUS and the map tiles the square ±MAP_START_HALF around the
- * spawn touches. Streamed: chunk GLBs, building models, sim tiles, map tiles. Never: NOT_DOWNLOADED.
+ * spawn touches. Streamed: chunk GLBs, building models, sim tiles, map tiles.
  */
 export function startWorldFiles(manifest: ManifestLike, files: readonly string[]): Set<string> {
   const size = manifest.chunkSize, { x, z } = manifest.spawn;
@@ -66,7 +60,7 @@ export function startWorldFiles(manifest: ManifestLike, files: readonly string[]
       return kx >= Math.floor((x - h) / s) && kx <= Math.floor((x + h) / s) && kz >= Math.floor((z - h) / s) && kz <= Math.floor((z + h) / s);
     }).map((t) => t.file) ?? []),
   ]);
-  return new Set(files.filter((f) => !NOT_DOWNLOADED.has(f) && (!streamed.has(f) || wanted.has(f))));
+  return new Set(files.filter((f) => !streamed.has(f) || wanted.has(f)));
 }
 
 async function* walk(dir: string): AsyncGenerator<string> {
@@ -126,7 +120,6 @@ export async function measureDownload(publicDir: string, cacheFile: string): Pro
   const atStart = startWorldFiles(manifest, worldFiles);
   let start = 0, total = 0;
   for (const [rel, gz] of sizes) {
-    if (rel.startsWith('world/') && NOT_DOWNLOADED.has(rel.slice('world/'.length))) continue;
     total += gz;
     if (!rel.startsWith('world/') || atStart.has(rel.slice('world/'.length))) start += gz;
   }

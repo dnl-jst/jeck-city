@@ -2,8 +2,7 @@ import { describe, expect, test } from 'vitest';
 import { NEUTRAL_INPUT, type PlayerInput } from '../net/codec';
 import { TUNING } from '../physics/tuning';
 import { RESET_AFTER_S } from '../net/constants';
-import type { WorldAssets } from './assets';
-import { FIXTURE_WORLDS, fixtureAssets, idsOf } from './fixture.test-util';
+import { FIXTURE_WORLDS, fixturePlan, idsOf, type FixturePlan } from './fixture.test-util';
 import { snapshotRound } from './snapshot';
 import { WorldSim, type SimEvent } from './world-sim';
 
@@ -17,14 +16,14 @@ function run(sim: WorldSim, ticks: number, input: PlayerInput = N, id = 1): SimE
 }
 
 /** The fixture with its bikes replaced. */
-function withBikes(bikes: WorldAssets['manifest']['bikes']): WorldAssets {
-  const a = fixtureAssets();
-  return { ...a, manifest: { ...a.manifest, bikes } };
+function withBikes(bikes: FixturePlan['bikes']): FixturePlan {
+  const a = fixturePlan();
+  return { ...a, bikes };
 }
 
 for (const form of FIXTURE_WORLDS) describe(form.name, () => {
   test('E next to a bike: mount, pedal off along the heading, step off to the side', async () => {
-    const sim = await form.sim(fixtureAssets());
+    const sim = await form.sim(fixturePlan());
     sim.addPlayer(1, { x: -5, z: -30 }); // 1 m left of bike 0 (at (−6, −30), facing +z)
     run(sim, 10);
     let ev = sim.step(new Map([[1, USE]]));
@@ -54,7 +53,7 @@ for (const form of FIXTURE_WORLDS) describe(form.name, () => {
   }, 30_000);
 
   test('two players press E at one bike in the same tick: the first in the queue rides, the other is refused', async () => {
-    const sim = await form.sim(fixtureAssets());
+    const sim = await form.sim(fixturePlan());
     sim.addPlayer(1, { x: -5, z: -30 }); // 1 m left of bike 0
     sim.addPlayer(2, { x: -7, z: -30 }); // 1 m right of it
     for (let t = 0; t < 10; t++) sim.step(new Map([[1, N], [2, N]]));
@@ -120,7 +119,7 @@ for (const form of FIXTURE_WORLDS) describe(form.name, () => {
   test('head-on into the side of a car: thrown over the handlebar onto or over it, not stuck against its side', async () => {
     // the bike at (0, −60) facing +z, car 0 across its path 14 m ahead
     const a = withBikes([{ x: 0, z: -60, heading: 0, type: 1, color: 0 }]);
-    a.manifest.parked[0] = { x: 0, z: -46, heading: Math.PI / 2, color: 0xff0000 };
+    a.parked[0] = { x: 0, z: -46, heading: Math.PI / 2, color: 0xff0000 };
     const sim = await form.sim(a);
     sim.addPlayer(1, { x: 1, z: -60 });
     run(sim, 10);
@@ -141,9 +140,9 @@ for (const form of FIXTURE_WORLDS) describe(form.name, () => {
   }, 30_000);
 
   /** The fixture with one bike at (0, −60) facing +z and car 0 `gap` m behind it on the same line, facing it. */
-  function carBehindBike(gap: number): WorldAssets {
+  function carBehindBike(gap: number): FixturePlan {
     const a = withBikes([{ x: 0, z: -60, heading: 0, type: 0, color: 0 }]);
-    a.manifest.parked[0] = { x: 0, z: -60 - gap, heading: 0, color: 0xff0000 };
+    a.parked[0] = { x: 0, z: -60 - gap, heading: 0, color: 0xff0000 };
     return a;
   }
 
@@ -188,7 +187,7 @@ for (const form of FIXTURE_WORLDS) describe(form.name, () => {
   }, 30_000);
 
   test('a moved bike goes home after RESET_AFTER_S without riders, only with nobody near', async () => {
-    const sim = await form.sim(fixtureAssets());
+    const sim = await form.sim(fixturePlan());
     sim.addPlayer(1, { x: -5, z: -30 });
     run(sim, 10);
     sim.step(new Map([[1, USE]]));
@@ -229,7 +228,7 @@ for (const form of FIXTURE_WORLDS) describe(form.name, () => {
 
   test('standing on a car that drives off (and turns): rides along on the roof, not swept off', async () => {
     const a = withBikes([]);
-    a.manifest.parked[0] = { x: 0, z: -60, heading: 0, color: 0xff0000 };
+    a.parked[0] = { x: 0, z: -60, heading: 0, color: 0xff0000 };
     const sim = await form.sim(a);
     sim.addPlayer(1, { x: 4, z: -60 });
     sim.addPlayer(2, { x: 1.5, z: -60 });
@@ -276,7 +275,7 @@ for (const form of FIXTURE_WORLDS) describe(form.name, () => {
 
   test('a car driving into a parked bike knocks it over: the fall is in the snapshot and makes it a moved bike', async () => {
     const a = carBehindBike(20);
-    a.manifest.bikes[0]!.heading = Math.PI / 2; // across the car's path: pushed to its right
+    a.bikes[0]!.heading = Math.PI / 2; // across the car's path: pushed to its right
     const sim = await form.sim(a);
     sim.addPlayer(2, { x: 2.5, z: -80 });
     run(sim, 10, N, 2);

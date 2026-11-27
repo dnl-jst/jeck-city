@@ -5,7 +5,7 @@ type XZ = { x: number; z: number };
 
 /** Distances (m, from a point to a chunk's square) of the active set: loaded at once, loaded as time allows, dropped beyond. */
 export type ActiveDistances = { need: number; want: number; drop: number };
-/** As CityTiles (CITY_NEED, CITY_WANT, CITY_DROP). */
+/** need 160 m, want 260 m, drop 400 m (as the streamed city of the worlds before the tiles). */
 export const ACTIVE_DISTANCES: ActiveDistances = { need: 160, want: 260, drop: 400 };
 
 /** Distance (m, x/z) from (x, z) to chunk e's closed square (0 inside). */

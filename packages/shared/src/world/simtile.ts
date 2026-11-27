@@ -179,7 +179,7 @@ function readTerrain(r: Reader): TerrainGrid {
   const x0 = r.f64(), z0 = r.f64(), datum = r.f64(), base = r.f64(), cols = r.u32(), rows = r.u32();
   r.fits(cols * rows, 2);
   const heights = new Float32Array(cols * rows);
-  // the same expression as decodeTerrain: Float32(base + cm/100), so heights match terrain.bin bit for bit
+  // the same expression as decodeTerrain: Float32(base + cm/100), so heights match the pipeline's terrain file bit for bit
   for (let i = 0; i < heights.length; i++) heights[i] = base + r.u16() / 100;
   r.finish();
   return { x0, z0, cols, rows, datum, heights };
@@ -288,9 +288,10 @@ function readObjects(r: Reader): TileObjects {
  * Layout: 'NNS1', uint32 version, int32 ix, iz, uint32 section count n, then n × (uint32 id, offset, length) and the
  * sections (little-endian; offsets from the start of the file). A reader skips sections whose id it does not know.
  * 1 terrain: float64 x0, z0, datum, base, uint32 cols, rows, cols·rows uint16 = centimetres above `base` (pass the
- *   base of the world's terrain so heights decode bit-identically to terrain.bin; throws if a height is below it
+ *   base of the world's terrain so heights decode bit-identically to its terrain file; throws if a height is below it
  *   or more than 655.35 m above).
- * 2 collision: the vertices as a collision.bin (assets/collision.ts: int32 cm, delta-coded; no indices, no boundary).
+ * 2 collision: the vertices in the collision codec's layout (assets/collision.ts: int32 cm, delta-coded; no indices, no
+ *   boundary).
  * 3 pieces: uint32 count, per piece float64 x0, z0, size, uint32 index count, the indices as int32 differences.
  * 4 objects: lamps, trees, parked, bikes, racks, shops, tramStops, each a uint32 count and its records (see TileObjects;
  *   strings as uint16 byte length + UTF-8; a shop's flags byte: bit 0 buildingId, bit 1 sign follows).

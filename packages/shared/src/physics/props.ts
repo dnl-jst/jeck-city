@@ -1,5 +1,4 @@
 import type RAPIER from '@dimforge/rapier3d-compat';
-import { heightAt, type TerrainGrid } from '../assets/terrain';
 import type { TileObjects } from '../world/simtile';
 import { TUNING } from './tuning';
 import { LYING_PROP_GROUPS, onAfterStep, onBeforeStep, PROP_GROUPS, type PhysicsWorld } from './world';
@@ -31,7 +30,7 @@ export type PropPose = { x: number; y: number; z: number; qx: number; qy: number
 /**
  * One lamp: home = the foot of its post on the ground. Standing: `post` (its collider on the shared body). Not standing
  * (knocked over or followed): `body` while it has one, else it lies at `rest` (its chunk is not loaded). loaded: its
- * chunk is loaded (always in the whole world). calm: consecutive calm ticks (see settle); age: ticks since knocked over.
+ * chunk is loaded. calm: consecutive calm ticks (see settle); age: ticks since knocked over.
  */
 type Lamp = { readonly home: Vec3; post: RAPIER.Collider | null; body: RAPIER.RigidBody | null; rest: PropPose | null; loaded: boolean; calm: number; age: number };
 
@@ -41,16 +40,14 @@ type Lamp = { readonly home: Vec3; post: RAPIER.Collider | null; body: RAPIER.Ri
  * gets a forward kick and spin so it topples away from the car, and the car loses the momentum it handed over.
  * Slower cars stop at the post. A knocked-down lamp no longer collides with car bodies (a bumper pushing the foot
  * would hold the post upright and shove it down the road); the wheel rays roll over it. Lamp bodies have their origin
- * at the foot of the post. With `terrain`, trunks and posts stand on the terrain (heightAt), like the rendered props;
- * without it at y = 0.
+ * at the foot of the post; trunks and posts stand where their tile says (the terrain under them), like the rendered props.
  *
  * Every trunk and every standing post is a collider on one shared fixed body: a city's ~14k props as bodies of their
  * own made each step and each body scan (replay's save/restore, rapier.js bookkeeping) walk ~14k bodies. A lamp gets
  * a body of its own only when it leaves the post (knocked over, or followed): its collider moves from the shared body
  * to a new body at the same pose. standUp removes that body and puts a post collider back on the shared body.
  *
- * Lamps by id: in the whole world (the constructor with the manifest's lists) all of them, id = manifest index; in a
- * tiled world those of the loaded chunks (addChunk, removeChunk) plus the ones not standing, which keep their pose,
+ * Lamps by id: those of the loaded chunks (addChunk, removeChunk) plus the ones not standing, which keep their pose,
  * lying without a body, while their chunk is not loaded. Trees come and go with their chunk.
  */
 export class StreetProps {
@@ -73,19 +70,10 @@ export class StreetProps {
   private readonly unsubscribe: () => void;
   private readonly unsubscribeAfter: () => void;
 
-  /**
-   * The manifest's lamps (ids 0 … n − 1) and trees; with `terrain` they stand on it (heightAt), like the rendered props,
-   * without it at y = 0. With no lamps, `count` sets the number of lamps of a tiled world (see addChunk).
-   */
-  constructor(
-    private readonly pw: PhysicsWorld, lamps: readonly (readonly [number, number])[] = [], trees: readonly (readonly [number, number])[] = [],
-    terrain?: TerrainGrid, count = lamps.length,
-  ) {
-    const groundY = (x: number, z: number) => (terrain ? heightAt(terrain, x, z) : 0);
+  /** No lamps or trees yet, for a world of `count` lamps (ids 0 … count − 1): they come per chunk (addChunk). */
+  constructor(private readonly pw: PhysicsWorld, count = 0) {
     this.count = count;
     this.shared = pw.world.createRigidBody(pw.rapier.RigidBodyDesc.fixed());
-    for (const [x, z] of trees) this.trunk(x, groundY(x, z), z);
-    lamps.forEach(([x, z], i) => this.addLamp(i, { x, y: groundY(x, z), z }));
     this.unsubscribe = onBeforeStep(pw, () => { this.checkHits(); this.settle(); });
     this.unsubscribeAfter = onAfterStep(pw, () => {
       for (const b of this.drowsy) if (b.isValid()) b.sleep();

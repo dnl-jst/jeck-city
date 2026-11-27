@@ -1,6 +1,4 @@
 import type RAPIER from '@dimforge/rapier3d-compat';
-import type { WorldManifest } from '../assets/manifest';
-import { heightAt, type TerrainGrid } from '../assets/terrain';
 import type { TileObjects } from '../world/simtile';
 import { RiddenBike, bikeColliderRadius } from './bike';
 import { BIKE_SPECS, BIKE_TYPES, type BikeType } from './biketypes';
@@ -62,17 +60,16 @@ type Bike = { pose: BikePose; readonly home: BikePose; readonly type: BikeType; 
  * keep their pose. mount() swaps a bike's body for a kinematic RiddenBike, dismount() back. Any number of bikes can be
  * ridden at once, each by one rider.
  *
- * Bikes by id: in the whole world (the constructor with the manifest's list) all of them, id = manifest index; in a
- * tiled world those of the loaded chunks (addChunk, removeChunk) plus displaced ones (ridden, followed, moved or fallen
+ * Bikes by id: those of the loaded chunks (addChunk, removeChunk) plus displaced ones (ridden, followed, moved or fallen
  * since), which keep their state, without a body, while their chunk is not loaded.
  */
 export class ParkedBikes {
   /** Bikes in the world (ids 0 … count − 1); not all of them need be here (see ids). */
   readonly count: number;
-  /** Whether a bike at (x, z) may get a body: the ground there is loaded (a tiled world sets this). */
+  /** Whether a bike at (x, z) may get a body: the ground there is loaded (WorldSim sets it from the terrain fields). */
   hasGround: (x: number, z: number) => boolean = () => true;
-  /** Terrain height at (x, z) where known, else null (the fallback under a bike being mounted). */
-  groundAt: (x: number, z: number) => number | null;
+  /** Terrain height at (x, z) where known, else null (the fallback under a bike being mounted; WorldSim sets it). */
+  groundAt: (x: number, z: number) => number | null = () => 0;
   private readonly bikes = new Map<number, Bike>();
   /** ids() cache, null when bikes changed. */
   private sorted: number[] | null = null;
@@ -91,18 +88,9 @@ export class ParkedBikes {
    */
   decideFalls = true;
 
-  /**
-   * The manifest's bikes as ids 0 … n − 1, on the static surface below them (sidewalks lie 0.12 m above the terrain),
-   * else the terrain (0 without one); or, with none, an empty pool for a tiled world of `count` bikes (see addChunk).
-   */
-  constructor(private readonly pw: PhysicsWorld, bikes: WorldManifest['bikes'] = [], terrain?: TerrainGrid, count = bikes.length) {
+  /** An empty pool for a world of `count` bikes (ids 0 … count − 1), filled per chunk by addChunk. */
+  constructor(private readonly pw: PhysicsWorld, count = 0) {
     this.count = count;
-    this.groundAt = (x, z) => (terrain ? heightAt(terrain, x, z) : 0);
-    // (knocked over in the manifest: e-scooters lying on their left side)
-    bikes.forEach((b, i) => {
-      const g = this.groundAt(b.x, b.z)!;
-      this.put(i, { x: b.x, y: surfaceBelow(pw, b.x, b.z, g + 1.5) ?? g, z: b.z, heading: b.heading, fall: b.down ? 1 : 0 }, b.type, b.color);
-    });
   }
 
   /** The bikes of a chunk's tile (final poses), as ids firstId …; a bike still here (displaced) keeps its state. */
@@ -556,24 +544,14 @@ export function surfaceBelow(pw: PhysicsWorld, x: number, z: number, fromY: numb
   return hit ? fromY - hit.timeOfImpact : null;
 }
 
-/**
- * Bike rack hoops as fixed street furniture (one collider per hoop). The whole world: the manifest's racks, ys = the
- * ground height of each hoop. A tiled world: per loaded chunk (addChunk, removeChunk; ys stays empty).
- */
+/** Bike rack hoops as fixed street furniture (one collider per hoop), per loaded chunk (addChunk, removeChunk). */
 export class BikeRacks {
-  readonly ys: number[] = [];
   private readonly body: RAPIER.RigidBody;
   /** Hoop colliders per chunk key. */
   private readonly chunks = new Map<string, RAPIER.Collider[]>();
 
-  constructor(private readonly pw: PhysicsWorld, racks: WorldManifest['bikeRacks'] = [], terrain?: TerrainGrid) {
-    // surfaces first: the hoop colliders must not be hit by the rays of their neighbours
-    for (const r of racks) {
-      const g = terrain ? heightAt(terrain, r.x, r.z) : 0;
-      this.ys.push(surfaceBelow(pw, r.x, r.z, g + 1.5) ?? g);
-    }
+  constructor(private readonly pw: PhysicsWorld) {
     this.body = pw.world.createRigidBody(pw.rapier.RigidBodyDesc.fixed());
-    for (const [i, r] of racks.entries()) this.hoop(r, this.ys[i]!);
   }
 
   /** The racks of chunk `key`'s tile (y: the ground under each). Throws if the chunk has them already. */

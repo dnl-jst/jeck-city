@@ -1,4 +1,4 @@
-export * from './assets';
+export * from './world-hash';
 export * from './cars';
 export * from './boarding';
 export * from './ignition';
