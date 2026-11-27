@@ -35,9 +35,11 @@ const w = await openWorld(base);
 const index = await fetch(new URL('/world/index.json', base)).then((r) => r.json());
 /** The drawn chunks (those with a GLB): corner, file and size. */
 const chunks = w.manifest.chunks.filter((c) => c.glb).map((c) => ({ x: c.ix * CHUNK, z: c.iz * CHUNK, file: c.glb.file, bytes: c.glb.bytes }));
-const { x0: bx0, x1: bx1, z0: bz0, z1: bz1 } = w.bounds();
-const midX = (bx0 + bx1) / 2;
-const midZ = (bz0 + bz1) / 2;
+// the middle of the drawn city (the chunks with a GLB; those beyond the terrain hold only lamps)
+const xs = chunks.map((c) => c.x);
+const zs = chunks.map((c) => c.z);
+const midX = (Math.min(...xs) + Math.max(...xs) + CHUNK) / 2;
+const midZ = (Math.min(...zs) + Math.max(...zs) + CHUNK) / 2;
 const length = speed * seconds;
 const x0 = midX - length / 2;
 console.log(`flying ${length.toFixed(0)} m east at ${speed} m/s through z = ${midZ.toFixed(0)}, ${quality} quality (view ${view} m)`);

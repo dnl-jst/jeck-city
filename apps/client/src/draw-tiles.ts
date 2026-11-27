@@ -6,6 +6,12 @@ export type ChunkIndex = Pick<ChunkDirectory, 'near' | 'entry' | 'firstId' | 'lo
 
 /** s: a decoded tile's objects no drawn chunk holds are kept this long (the GLB of a sim chunk may come a little later). */
 export const UNHELD_KEEP_S = 30;
+/**
+ * A whole tile fetched for drawing (a chunk ahead of the simulation) is kept this long (s), at most FRESH_KEEP of them,
+ * so that the simulation takes it when it gets there instead of downloading it again (shareWith).
+ */
+export const FRESH_KEEP_S = 30;
+export const FRESH_KEEP = 16;
 
 /**
  * The objects of the drawn chunks (lamps, trees, racks, tram stops, shop signs; cars and bikes for what the sim does
@@ -27,6 +33,8 @@ export class DrawTiles {
   private readonly waiting = new Map<string, Promise<TileObjects>>();
   private readonly resolvers = new Map<string, { resolve: (o: TileObjects) => void; reject: (e: unknown) => void }>();
   private source: ((key: string) => Promise<SimTile>) | null = null;
+  /** Whole tiles fetched for drawing, not taken by the simulation yet, and when they came (ms, now()). */
+  private readonly fresh = new Map<string, { t: SimTile; at: number }>();
 
   constructor(readonly dir: ChunkIndex, private readonly now: () => number = () => performance.now()) {}
 
@@ -77,7 +85,12 @@ export class DrawTiles {
 
   private fetch(key: string): void {
     this.source!(key).then(
-      (t) => this.offer(key, t.objects),
+      (t) => {
+        this.fresh.delete(key);
+        this.fresh.set(key, { t, at: this.now() });
+        if (this.fresh.size > FRESH_KEEP) this.fresh.delete(this.fresh.keys().next().value!);
+        this.offer(key, t.objects);
+      },
       (err: unknown) => {
         const r = this.resolvers.get(key);
         this.resolvers.delete(key);
@@ -85,6 +98,19 @@ export class DrawTiles {
         r?.reject(err);
       },
     );
+  }
+
+  /**
+   * The simulation's tile loading (`load`: its tile source) that first takes a whole tile fetched for drawing a moment
+   * ago: a chunk drawn ahead of the simulation is downloaded and decoded once. Every tile is taken once.
+   */
+  shareWith(load: (key: string) => Promise<SimTile>): (key: string) => Promise<SimTile> {
+    return (key) => {
+      const f = this.fresh.get(key);
+      if (!f) return load(key);
+      this.fresh.delete(key);
+      return Promise.resolve(f.t);
+    };
   }
 
   /** Chunk `key` is drawn with objects `o`. */
@@ -105,6 +131,8 @@ export class DrawTiles {
   prune(): void {
     const old = this.now() - UNHELD_KEEP_S * 1000;
     for (const [key, c] of this.cache) if (!this.drawn.has(key) && c.at < old) this.cache.delete(key);
+    const stale = this.now() - FRESH_KEEP_S * 1000;
+    for (const [key, f] of this.fresh) if (f.at < stale) this.fresh.delete(key);
   }
 
   /** Chunks kept (drawn or not): a dev statistic. */

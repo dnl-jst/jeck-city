@@ -1,7 +1,7 @@
 import { afterEach, expect, test, vi } from 'vitest';
 import { Scene } from 'three';
 import { ChunkDirectory, type ChunkEntry, type SimTile, type TileObjects, type WorldIndex, type WorldManifestV3 } from '@nn/shared';
-import { DrawTiles, nearestStop, STOP_SEARCH, UNHELD_KEEP_S } from './draw-tiles';
+import { DrawTiles, FRESH_KEEP_S, nearestStop, STOP_SEARCH, UNHELD_KEEP_S } from './draw-tiles';
 import { WorldLoader } from './loader';
 import { WorldFiles } from './world-files';
 import { BoundaryGlow } from './boundary-glow';
@@ -128,4 +128,25 @@ test('a strip world booted around the spawn: the drawn objects come from the dec
   expect(glow.stats().pieces).toBe(3); // the piece along x = −190 and the long ones along z = ±90 (90 m away)
   glow.update(0.016, 700, 0, 0); // 90 m from the long pieces only
   expect(glow.stats().pieces).toBe(2);
+});
+
+test('a tile fetched for drawing is handed to the simulation when it wants it soon (no second download); kept only a while', async () => {
+  let now = 0;
+  const dir = new ChunkDirectory([entry(0, 0), entry(1, 0), entry(2, 0)]);
+  const tiles = new DrawTiles(dir, () => now);
+  const asked: string[] = [];
+  const load = async (key: string) => { asked.push(key); const [ix, iz] = key.split('_').map(Number); return tile(ix!, iz!); };
+  tiles.attach(load);
+  const simLoad = tiles.shareWith(load);
+  await tiles.load('1_0');
+  await tiles.load('2_0');
+  const t = await simLoad('1_0');
+  expect([t.ix, t.iz]).toEqual([1, 0]);
+  expect(asked).toEqual(['1_0', '2_0']); // (taken, not fetched again)
+  await simLoad('1_0'); // (taken once: a later load is the source's)
+  expect(asked).toEqual(['1_0', '2_0', '1_0']);
+  now = FRESH_KEEP_S * 1000 + 1;
+  tiles.prune();
+  await simLoad('2_0');
+  expect(asked).toEqual(['1_0', '2_0', '1_0', '2_0']);
 });
