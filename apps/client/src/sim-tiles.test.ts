@@ -1,7 +1,7 @@
 import { describe, expect, test, vi } from 'vitest';
 import { ACTIVE_DISTANCES, chunkDistance, ChunkDirectory, decodeSimTile, WorldSim, type SimTile } from '@nn/shared';
 import {
-  Adopter, answerDecode, ClientTileSource, TileBackoff, decodeHere, groundNotice, groundOf, HOLD_MARGIN, loadTiledSim, undergroundAt, retryDelayMs, tileTransfers, TileStreamer, workerDecoder,
+  Adopter, answerDecode, ClientTileSource, TileBackoff, decodeHere, failedKeys, groundNotice, groundOf, HOLD_MARGIN, loadTiledSim, undergroundAt, retryDelayMs, tileTransfers, TileStreamer, workerDecoder,
   type DecodeReply, type DecodeRequest, type WorkerLike,
 } from './sim-tiles';
 import { tileFiles } from './tile-world.test-util';
@@ -354,4 +354,11 @@ test('loadTiledSim fetches the version 3 manifest and the tiles around the spawn
   expect(tiles).not.toContain('sim_3_0.bin'); // (between the two, 500 m from both)
   for (const f of ['collision.bin', 'terrain.bin', 'transit-collision.bin', 'manifest.json']) expect(fetched).not.toContain(f);
   expect(sim.tiled!.ready([start])).toBe(true);
+});
+
+test('failedKeys: the chunks an ensure error names, exactly (1_1 is not 1_10), through its causes', () => {
+  expect([...failedKeys(new Error('sim tile 1_10: 503'))]).toEqual(['1_10']);
+  expect(failedKeys(new Error('sim tile 1_10: 503')).has('1_1')).toBe(false);
+  expect([...failedKeys(new Error('tiled world: x', { cause: new Error('sim tile -3_12: failed 2×, next try in 5 s') }))]).toEqual(['-3_12']);
+  expect(failedKeys(null).size).toBe(0);
 });

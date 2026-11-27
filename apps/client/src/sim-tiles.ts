@@ -239,10 +239,10 @@ export class TileStreamer {
   private checkWaiters(): void {
     const tw = this.sim.tiled;
     if (!tw || this.waiters.length === 0) return;
-    const msg = this.error === null ? '' : this.error instanceof Error ? this.error.message : String(this.error);
+    const failed = failedKeys(this.error);
     this.waiters = this.waiters.filter((w) => {
       if (tw.ready([w.p])) w.resolve();
-      else if (msg && tw.active.plan([w.p]).need.some((k) => msg.includes(`sim tile ${k}`))) w.reject(this.error);
+      else if (failed.size > 0 && tw.active.plan([w.p]).need.some((k) => failed.has(k))) w.reject(this.error);
       else return true;
       return false;
     });
@@ -268,6 +268,16 @@ export class TileStreamer {
     const tw = this.sim.tiled;
     return tw ? tw.dir.near(x, z, HOLD_MARGIN).filter((e) => !tw.loaded(e.key)).map((e) => e.key) : [];
   }
+}
+
+/** The chunk keys an ensure error names ("sim tile <ix>_<iz>: …", through its causes); exact keys, 1_1 is not 1_10. */
+export function failedKeys(err: unknown): Set<string> {
+  const out = new Set<string>();
+  for (let e = err, depth = 0; e && depth < 5; e = e instanceof Error ? e.cause : null, depth++) {
+    const msg = e instanceof Error ? e.message : String(e);
+    for (const m of msg.matchAll(/sim tile (-?\d+_-?\d+)(?![\d_])/g)) out.add(m[1]!);
+  }
+  return out;
 }
 
 /**

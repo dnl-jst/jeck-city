@@ -151,6 +151,32 @@ describe('offline session on tiles', () => {
     expect(events).not.toContain('enter');
   }, 60_000);
 
+  test('held at the edge, teleported to a spot without terrain: rejected, the figure untouched and still held, frame() never throws', async () => {
+    const { sim, s, streamer, stall } = await tiled({ x: 0, z: -60 });
+    stall();
+    const run: PlayerInput = { ...NEUTRAL_INPUT(Math.PI / 2), forward: 1, run: true };
+    for (let i = 0; i < 2000 && !s.held; i++) {
+      s.frame(1 / 12, run);
+      streamer.update();
+      await tick();
+    }
+    expect(s.held).toBe(true);
+    const at = sim.player(7).pos;
+    // in loaded chunk 0_0 but beyond the strip's terrain (z −100 … 100): its ground is "ready", there is no terrain
+    const target = { x: 100, z: 150 };
+    expect(sim.tiled!.ready([target])).toBe(true);
+    const moved = s.moveTo(target, streamer.settleAt(target)).then(() => 'moved', (e: unknown) => String(e));
+    for (let i = 0; i < 10; i++) {
+      expect(() => s.frame(1 / 60, NEUTRAL_INPUT(0))).not.toThrow();
+      streamer.update();
+      await tick();
+    }
+    expect(await moved).toMatch(/no ground/);
+    expect(sim.hasPlayer(7)).toBe(true);
+    expect(sim.player(7).pos).toEqual(at);
+    expect(s.held).toBe(true);
+  }, 60_000);
+
   test('a teleport replaced by a later one is rejected (its focus can be released)', async () => {
     const { s, streamer, stall } = await tiled();
     stall();
@@ -168,7 +194,7 @@ describe('offline session on tiles', () => {
       s.frame(1 / 60, NEUTRAL_INPUT(0));
       await tick();
     }
-    expect(await moved).toMatch(/terrain/);
+    expect(await moved).toMatch(/no ground/);
     unfocus();
     expect(sim.player(7).pos.x).toBeCloseTo(0, 0);
     s.frame(1 / 60, NEUTRAL_INPUT(0));

@@ -101,20 +101,22 @@ export class OfflineSession implements Session {
 
   /**
    * A move whose ground is in: the figure leaves, one step runs without it (scene queries see the new colliders only
-   * after a step), and it is added there; also out of a held spot. No ground there: back where it was.
+   * after a step), and it is added there; also out of a held spot. No ground there: the figure is not touched and the
+   * move is rejected.
    */
   private land(m: NonNullable<OfflineSession['move']>, ev: SimEvent[]): void {
     this.move = null;
-    const was = this.sim.player(this.me).pos;
+    // (decided before the figure leaves: what addPlayer asks, the need chunks around the target and terrain under it;
+    // the spot it would come back to may itself be held, so it must never have to go back)
+    const tw = this.sim.tiled;
+    if (tw && !(tw.ready([m.at]) && tw.fields.covers(m.at.x, m.at.z))) {
+      m.fail(new Error(`teleport: no ground at (${m.at.x.toFixed(1)}, ${m.at.z.toFixed(1)})`));
+      return;
+    }
     this.sim.removePlayer(this.me);
     for (const e of this.sim.step(new Map())) ev.push(e);
-    try {
-      this.sim.addPlayer(this.me, m.at);
-      m.done();
-    } catch (err) {
-      this.sim.addPlayer(this.me, { x: was.x, z: was.z });
-      m.fail(err);
-    }
+    this.sim.addPlayer(this.me, m.at);
+    m.done();
     this.steps++;
     this.onStep?.();
   }
