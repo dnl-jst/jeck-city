@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'vitest';
 import { Euler, Quaternion, Scene, Vector3 } from 'three';
-import { CAR_GROUPS, createPhysicsWorld, type CollisionAsset, type TerrainGrid } from '@nn/shared';
+import { CAR_GROUPS, CHUNK_SIZE, createPhysicsWorld, TERRAIN_RING, TerrainFields, type CollisionAsset, type PhysicsWorld, type TerrainGrid } from '@nn/shared';
 import { PlayerFigure, RISE_S } from './player';
 import { RagdollWorld } from './ragdoll';
 
@@ -168,6 +168,40 @@ describe('ragdoll', () => {
     expect(lo).toBeGreaterThan(1.95);
     const hips = f.group.children[0]!.localToWorld(new Vector3(0, 0.92, 0));
     expect(hips.y).toBeLessThan(2.3 + 0.5);
+  });
+
+  test('copies the terrain once where per-chunk fields overlap (each field only within its own chunk)', async () => {
+    // the city's mesh is far away; a terrain −40..40 sloping up along x, as one field and as four chunk fields (with ring)
+    const far: CollisionAsset = {
+      vertices: new Float32Array([500, 0, 500, 500, 0, 501, 501, 0, 500]), indices: new Uint32Array([0, 1, 2]),
+      boundary: new Float32Array([-190, -190, 190, -190, 190, 190, -190, 190]),
+    };
+    const cols = 81, rows = 81;
+    const heights = new Float32Array(cols * rows);
+    for (let r = 0; r < rows; r++) for (let c = 0; c < cols; c++) heights[r * cols + c] = 2 + 0.1 * (c - 40) + 0.05 * (r - 40);
+    const terrain: TerrainGrid = { x0: -40, z0: -40, cols, rows, datum: 0, heights };
+    const one = await createPhysicsWorld(far, terrain);
+    const tiled = await createPhysicsWorld(far);
+    const fields = new TerrainFields(tiled);
+    for (const iz of [-1, 0]) for (const ix of [-1, 0]) {
+      const c0 = Math.max(0, ix * CHUNK_SIZE - TERRAIN_RING + 40), c1 = Math.min(cols - 1, (ix + 1) * CHUNK_SIZE + TERRAIN_RING + 40);
+      const r0 = Math.max(0, iz * CHUNK_SIZE - TERRAIN_RING + 40), r1 = Math.min(rows - 1, (iz + 1) * CHUNK_SIZE + TERRAIN_RING + 40);
+      const h = new Float32Array((c1 - c0 + 1) * (r1 - r0 + 1));
+      for (let r = r0; r <= r1; r++) h.set(heights.subarray(r * cols + c0, r * cols + c1 + 1), (r - r0) * (c1 - c0 + 1));
+      fields.add(ix, iz, { x0: c0 - 40, z0: r0 - 40, cols: c1 - c0 + 1, rows: r1 - r0 + 1, datum: 0, heights: h });
+    }
+    tiled.step();
+    /** Triangles of the copied ground around the four chunks' corner. */
+    const triangles = (pw: PhysicsWorld) => {
+      const w = new RagdollWorld(pw);
+      w.cover(0, 0);
+      let n = 0;
+      w.world.forEachCollider((c) => { if (c.shapeType() === pw.rapier.ShapeType.TriMesh) n += (c.shape as unknown as { indices: Uint32Array }).indices.length / 3; });
+      w.dispose();
+      return n;
+    };
+    expect(triangles(one)).toBeGreaterThan(0);
+    expect(triangles(tiled)).toBe(triangles(one));
   });
 
   for (const [name, spin] of [['face down', 4], ['face up', -4]] as const) {
