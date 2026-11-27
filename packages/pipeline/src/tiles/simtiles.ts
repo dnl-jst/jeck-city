@@ -73,7 +73,9 @@ export function chunkCollision(prepared: Prepared): Map<string, Prepared> {
  * The collision of the tiles: `c` (collision.bin merged with the Stadtbahn's file, as decoded) prepared once as
  * createPhysicsWorld prepares it, grouped by chunk, and each chunk's vertices put on the 1 cm lattice the tile stores
  * them on (decodeSimTile gives exactly these values). A triangle the rounding made zero-area is dropped (`dropped`; the
- * pieces stay free of them), a piece left empty goes. triangles: what the tiles hold in all.
+ * pieces stay free of them), a piece left empty goes, and so does a chunk left without pieces. triangles: what the tiles
+ * hold in all. The preparation's "no edge longer than maxTriangleEdge" holds before the rounding; after it an edge can be
+ * up to √3 cm (≤ 1.7 cm) longer.
  */
 export function tileCollision(c: CollisionAsset): { chunks: Map<string, Prepared>; dropped: number; triangles: number } {
   const chunks = chunkCollision(prepareCollision(c.vertices, c.indices));

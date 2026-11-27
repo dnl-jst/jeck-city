@@ -97,6 +97,25 @@ describe('sim tiles: collision', () => {
     expect(triangles).toBe(all);
     expect(prepared.pieces.some((p) => p.size < 100)).toBe(true); // (the dense patch is split)
   });
+
+  it('a sliver that the 1 cm rounding makes zero-area is dropped; the other triangles stay intact; a chunk left empty goes', () => {
+    // chunk 0_0: a whole triangle and a sliver 4 mm high (non-zero area before rounding, a line after); chunk 1_0: a sliver only
+    const vertices = new Float32Array([
+      10.001, 5, 10.002, 20.004, 5.006, 10, 15, 5, 18.003, // 0..2 whole
+      30, 5, 30, 40, 5, 30, 35, 5, 30.004, // 3..5 sliver
+      210, 5, 10, 220, 5, 10, 215, 5.004, 10, // 6..8 sliver (in y)
+    ]);
+    const indices = new Uint32Array([0, 1, 2, 3, 4, 5, 6, 7, 8]);
+    const before = prepareCollision(vertices, indices).pieces.reduce((s, p) => s + p.idx.length / 3, 0);
+    expect(before).toBe(3); // (the preparation keeps the slivers: they are not zero-area in float32)
+    const { chunks, dropped, triangles } = tileCollision({ vertices, indices, boundary: new Float32Array(0) });
+    expect([dropped, triangles]).toEqual([2, 1]);
+    expect([...chunks.keys()]).toEqual(['0_0']);
+    const c = chunks.get('0_0')!;
+    expect(c.pieces.length).toBe(1);
+    expect([...c.pieces[0]!.idx]).toEqual([0, 1, 2]);
+    expect(Array.from(c.vertices)).toEqual(Array.from(new Float32Array([10, 5, 10, 20, 5.01, 10, 15, 5, 18])));
+  });
 });
 
 describe('sim tiles: objects', () => {
