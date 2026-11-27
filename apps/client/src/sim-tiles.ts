@@ -112,9 +112,13 @@ export class TileStreamer {
   revision = 0;
   /** The last ensure's error (a needed tile failed), null after one that succeeded. */
   error: unknown = null;
+  /** ms each chunk took to build (colliders, field, objects), the newest last (at most 200), and chunks built so far (dev statistics). */
+  readonly buildMs: number[] = [];
+  built = 0;
   private busy = false;
   private readonly extra = new Map<number, XZ>();
   private nextFocus = 0;
+  private followed: XZ | null = null;
 
   constructor(private readonly sim: WorldSim, private readonly budgetMs = WANT_BUDGET_MS) {
     const tw = sim.tiled;
@@ -124,14 +128,35 @@ export class TileStreamer {
         inner(key, added, tile);
         this.revision++;
       };
+      const add = tw.addChunk.bind(tw);
+      tw.addChunk = (tile) => {
+        const t0 = performance.now();
+        try {
+          add(tile);
+        } finally {
+          this.buildMs.push(performance.now() - t0);
+          this.built++;
+          if (this.buildMs.length > 200) this.buildMs.shift();
+        }
+      };
     }
+  }
+
+  /**
+   * A point the tiles follow besides the players, null for none: the dev free-fly camera, so that a flight loads the
+   * ground as a helicopter would and T lands at once.
+   */
+  follow(p: XZ | null): void {
+    this.followed = p && { x: p.x, z: p.z };
   }
 
   /** Starts the next ensure unless one is running (call every frame). */
   update(): void {
     if (this.busy || !this.sim.tiled) return;
     this.busy = true;
-    this.sim.ensureAround([...this.extra.values()], this.budgetMs).then(
+    const points = [...this.extra.values()];
+    if (this.followed) points.push(this.followed);
+    this.sim.ensureAround(points, this.budgetMs).then(
       () => { this.error = null; },
       (err: unknown) => { this.error = err; },
     ).finally(() => { this.busy = false; });
@@ -139,7 +164,7 @@ export class TileStreamer {
 
   /** An ensure that starts now (after any running one); rejects if a needed tile failed. */
   settle(): Promise<void> {
-    return this.sim.ensureAround([...this.extra.values()], this.budgetMs);
+    return this.sim.ensureAround([...this.extra.values(), ...(this.followed ? [this.followed] : [])], this.budgetMs);
   }
 
   /** Keeps the chunks around `p` loaded (as if a player stood there) until the returned function is called. */

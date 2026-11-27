@@ -122,4 +122,19 @@ describe('offline session on tiles', () => {
     expect(s.steps).toBe(steps);
     expect(sim.player(7).pos).toEqual(at);
   }, 60_000);
+
+  test('a teleport beyond the terrain fails and leaves the figure where it was', async () => {
+    const { sim, s, streamer } = await tiled();
+    const target = { x: 1650, z: 0 }; // (the strip's terrain ends at x = 1600)
+    const unfocus = streamer.focus(target);
+    const moved = s.moveTo(target, streamer.settle()).then(() => 'moved', (e: unknown) => String(e));
+    for (let i = 0; i < 5; i++) {
+      s.frame(1 / 60, NEUTRAL_INPUT(0));
+      await tick();
+    }
+    expect(await moved).toMatch(/terrain/);
+    unfocus();
+    expect(sim.player(7).pos.x).toBeCloseTo(0, 0);
+    s.frame(1 / 60, NEUTRAL_INPUT(0));
+  }, 60_000);
 });

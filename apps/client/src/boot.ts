@@ -85,6 +85,11 @@ declare global {
     __nnWheelNudge?: (dx: number, dy: number) => void;
     /** Where free-fly is allowed: puts the free-fly camera at (x, y, z) looking along yaw / pitch (degrees, as ?cam), e.g. for stills. */
     __nnFlyTo?: (x: number, y: number, z: number, yawDeg: number, pitchDeg: number) => void;
+    /**
+     * Read-only: the simulation's tiles: chunks loaded, chunk adds and removals so far, chunks built so far and ms each of
+     * the last ones took to build, the chunks whose download failed and wait for a retry.
+     */
+    __nnTiles?: () => { loaded: number; revision: number; built: number; buildMs: number[]; failing: string[] };
     /** Online, where write hooks are allowed: send a chat line, the chat log, live speech bubbles. */
     __nnChat?: { send: (c: ChatChannel, t: string) => void; lines: () => readonly ChatLine[]; bubbles: () => number };
   }
@@ -321,7 +326,8 @@ renderer.setAnimationLoop((t: number) => {
       if (below !== null) underground += (below - underground) * Math.min(1, dt * 3);
       game.underground = underground;
     }
-    // the sim tiles around the players: a little each frame (one ensure at a time)
+    // the sim tiles around the players (and the free-fly camera): a little each frame (one ensure at a time)
+    streamer?.follow(game.flying ? camera.position : null);
     streamer?.update();
     game.frame(dt, Math.max(nightFactor, underground));
     {
@@ -555,7 +561,10 @@ Promise.all([world.init((p) => hud.setProgress(p), start, (s) => { worldStatus =
     }
     : (x: number, z: number) => {
       const release = tiles.focus({ x, z });
-      offlineSession!.moveTo({ x, z }, tiles.settle()).catch(console.error).finally(release);
+      offlineSession!.moveTo({ x, z }, tiles.settle()).catch((err: unknown) => {
+        console.error(err);
+        hud.flash(/sim tile/.test(String(err)) ? 'Die Umgebung dort konnte nicht geladen werden' : 'Dort gibt es keinen Boden');
+      }).finally(release);
     };
   game = new Game(session, m, { scene, camera, input, hud, flyAllowed: allowed.fly, devCam, teleport, audio: gameAudio, bikeModels, carModels, characters, character, ground });
   streamer = tiles;
@@ -610,6 +619,7 @@ Promise.all([world.init((p) => hud.setProgress(p), start, (s) => { worldStatus =
     const roster = onlineSession.roster();
     return remoteList(onlineSession.remote(), roster.names, roster.cars, onlineSession.me);
   };
+  window.__nnTiles = () => ({ loaded: sim.tiled?.keys().length ?? 0, revision: tiles.revision, built: tiles.built, buildMs: [...tiles.buildMs], failing: [...source.failing().keys()] });
   window.__nnRemoteAudio = () => ({ ...remoteAudio.stats, levels: [...remoteAudio.engineLevels()] });
   window.__nnTrains = (x, z, n = 6) => {
     if (!sim.trains) return [];

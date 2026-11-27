@@ -5,7 +5,10 @@
 // the moment its download finished (resource timing). Decoding comes on top of the download and is not measured.
 // Reports only; it fails on nothing. A dev server must be running (npm run dev). The frame rate it prints tells how far
 // the result can be trusted: the loader runs once per frame, so a browser that draws a few frames per second (no GPU)
-// loads late whatever the loader does. NN_ANGLE=metal (macOS) picks another ANGLE backend than browser-args.mjs.
+// loads late whatever the loader does. NN_ANGLE=metal (macOS) picks another ANGLE backend (browser-args.mjs).
+// It also prints what was downloaded before the game was ready (__nnReady), by kind, and for the flight: the longest
+// frames, how many took longer than 50 ms and which of those had a sim tile built in them (the free-fly camera pulls
+// the sim tiles along, as a helicopter would), the sim tiles built and their build times, and the JS heap after it.
 import { chromium } from 'playwright';
 import { browserArgs } from './browser-args.mjs';
 
@@ -35,10 +38,11 @@ const length = speed * seconds;
 const x0 = midX - length / 2;
 console.log(`flying ${length.toFixed(0)} m east at ${speed} m/s through z = ${midZ.toFixed(0)}, ${quality} quality (view ${view} m)`);
 
-const args = process.env.NN_ANGLE ? [`--use-angle=${process.env.NN_ANGLE}`, '--enable-gpu', '--ignore-gpu-blocklist'] : browserArgs;
-const browser = await chromium.launch({ args });
+const browser = await chromium.launch({ args: [...browserArgs, '--enable-precise-memory-info'] });
 const page = await browser.newPage({ viewport: { width: 1280, height: 720 } });
 page.on('pageerror', (e) => console.error('page error:', e.message));
+// (the default buffer of 250 entries would drop downloads of the boot: the dev server serves every module on its own)
+await page.addInitScript(() => performance.setResourceTimingBufferSize(20000));
 try {
   const url = new URL(base);
   url.searchParams.set('offline', '1');
@@ -50,6 +54,35 @@ try {
   await page.goto(url.href);
   await page.waitForFunction(() => window.__nnReady !== undefined, null, { timeout: 300_000 });
   if ((await page.evaluate(() => window.__nnReady)) !== true) throw new Error('world failed to load');
+  // what came before the start: resource timing up to now (wire bytes; the dev server sends world files uncompressed)
+  const before = await page.evaluate(() => ({
+    at: performance.now(),
+    entries: performance.getEntriesByType('resource').map((e) => ({ name: e.name, start: e.startTime, wire: e.transferSize, body: e.decodedBodySize })),
+  }));
+  {
+    const kind = (url) => {
+      const path = url.split(/[?#]/)[0];
+      const own = path.slice(path.lastIndexOf('/') + 1);
+      const file = own in index.files && path.includes('/world/') ? own : Object.entries(index.files).find(([, f]) => path.includes(f.hash))?.[0];
+      if (!file) return path.includes('/audio/') ? 'sound' : 'code and page';
+      if (/^sim_-?\d+_-?\d+\.bin$/.test(file)) return 'sim tiles';
+      if (['collision.bin', 'terrain.bin', 'transit-collision.bin'].includes(file)) return 'whole-world physics (must be 0)';
+      if (file.startsWith('chunk_') || file.startsWith('model_') || file.startsWith('transit_')) return 'city (GLB)';
+      if (/^(car|bike|rack|character)_/.test(file)) return 'vehicles and figures';
+      if (file.startsWith('map')) return file === 'map.json' ? 'map.json (until Task 10)' : 'map tiles';
+      if (file === 'manifest.json') return 'manifest.json v2 (until Task 9)';
+      return file;
+    };
+    const sum = new Map();
+    for (const e of before.entries) {
+      const k = kind(e.name), s = sum.get(k) ?? { n: 0, wire: 0, body: 0 };
+      s.n++; s.wire += e.wire; s.body += e.body;
+      sum.set(k, s);
+    }
+    const world = [...sum].filter(([k]) => k !== 'code and page' && k !== 'sound').reduce((a, [, s]) => a + s.body, 0);
+    console.log(`downloaded before the start (__nnReady at ${(before.at / 1000).toFixed(1)} s): world files ${(world / 1e6).toFixed(1)} MB`);
+    for (const [k, s] of [...sum].sort((a, b) => b[1].body - a[1].body)) console.log(`  ${k}: ${s.n} files, ${(s.body / 1e6).toFixed(2)} MB (wire ${(s.wire / 1e6).toFixed(2)} MB)`);
+  }
   if (!(await page.evaluate(() => typeof window.__nnFlyTo === 'function'))) throw new Error('no fly hook (dev build needed)');
   await page.waitForTimeout(8000); // let the chunks around the start arrive
 
@@ -59,12 +92,20 @@ try {
     let frames = 0;
     let last = t0;
     const gaps = [];
+    /** Frames over 50 ms: when, how long, and the sim tiles built since the frame before (their build times). */
+    const long = [];
+    const tiles0 = window.__nnTiles?.() ?? null;
+    let built = tiles0?.built ?? 0;
     await new Promise((done) => {
       const frame = () => {
         const now = performance.now();
         const t = (now - t0) / 1000;
         frames++;
         gaps.push(now - last);
+        const tiles = window.__nnTiles?.();
+        const fresh = tiles && tiles.built > built ? tiles.buildMs.slice(-(tiles.built - built)) : [];
+        if (tiles) built = tiles.built;
+        if (now - last > 50) long.push({ at: (last - t0) / 1000, ms: now - last, buildMs: fresh });
         last = now;
         window.__nnFlyTo(x0 + Math.min(t, seconds) * speed, height, z, 90, -15);
         if (t < seconds + 3) requestAnimationFrame(frame);
@@ -73,7 +114,13 @@ try {
       frame();
     });
     gaps.sort((a, b) => b - a);
-    return { t0, frames, gaps: gaps.slice(0, 5), over250: gaps.filter((g) => g > 250).length, entries: performance.getEntriesByType('resource').map((e) => ({ name: e.name, start: e.startTime, end: e.responseEnd })) };
+    const tiles1 = window.__nnTiles?.() ?? null;
+    const heap = performance.memory ? { used: performance.memory.usedJSHeapSize, total: performance.memory.totalJSHeapSize } : null;
+    return {
+      t0, frames, gaps: gaps.slice(0, 5), over250: gaps.filter((g) => g > 250).length, over50: gaps.filter((g) => g > 50).length, long, heap,
+      tiles: tiles1 && { loaded: tiles1.loaded, changes: tiles1.revision - (tiles0?.revision ?? 0), built: tiles1.built - (tiles0?.built ?? 0), buildMs: tiles1.buildMs, failing: tiles1.failing },
+      entries: performance.getEntriesByType('resource').map((e) => ({ name: e.name, start: e.startTime, end: e.responseEnd })),
+    };
   }, [x0, midZ, HEIGHT, speed, seconds]);
 
   /** Seconds into the flight at which each downloaded file had arrived, by URL ending. */
@@ -105,6 +152,16 @@ try {
   console.log(`  downloaded late:    ${late.length} (median ${median(late).toFixed(1)} s, worst ${Math.max(0, ...late).toFixed(1)} s after coming into view)`);
   console.log(`  not downloaded during the flight: ${missing}`);
   console.log(`frames: ${(result.frames / (seconds + 3)).toFixed(0)} per second; ${result.over250} longer than 0.25 s; the longest ${result.gaps.map((g) => (g / 1000).toFixed(2)).join(', ')} s`);
+  console.log(`frames longer than 50 ms: ${result.over50}; of them with a sim tile built in them: ${result.long.filter((l) => l.buildMs.length > 0).length}`);
+  for (const l of result.long.slice().sort((a, b) => b.ms - a.ms).slice(0, 12)) {
+    console.log(`  ${l.ms.toFixed(0)} ms at ${l.at.toFixed(1)} s: ${l.buildMs.length ? `sim tiles built in ${l.buildMs.map((b) => b.toFixed(0)).join(' + ')} ms` : 'no sim tile built'}`);
+  }
+  if (result.tiles) {
+    const b = [...result.tiles.buildMs].sort((p, q) => p - q);
+    console.log(`sim tiles: ${result.tiles.loaded} loaded at the end, ${result.tiles.built} built and ${result.tiles.changes - result.tiles.built} dropped during the flight; build time of the last ${b.length}: ` +
+      `median ${(b[b.length >> 1] ?? 0).toFixed(1)} ms, worst ${(b[b.length - 1] ?? 0).toFixed(1)} ms; failing: ${result.tiles.failing.length ? result.tiles.failing.join(', ') : 'none'}`);
+  }
+  if (result.heap) console.log(`JS heap after the flight: ${(result.heap.used / 1e6).toFixed(0)} MB used of ${(result.heap.total / 1e6).toFixed(0)} MB`);
   // what limited it: the chunk downloads that started during the flight
   const flown = [];
   for (const c of manifest.chunks) {

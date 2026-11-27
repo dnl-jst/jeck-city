@@ -120,6 +120,22 @@ describe('TileStreamer', () => {
     }
     expect(sim.tiled!.loaded('1_0')).toBe(true); // want (180 m), built ahead
     expect(st.revision).toBeGreaterThan(rev);
+    expect(st.buildMs.length).toBe(st.revision - rev);
+  });
+
+  test('a followed point (the free-fly camera) keeps the tiles around it loaded as well', async () => {
+    const { sim } = await clientSim();
+    const st = new TileStreamer(sim);
+    sim.addPlayer(1);
+    st.follow({ x: 1000, z: 0 });
+    for (let i = 0; i < 10 && !sim.tiled!.loaded('5_0'); i++) {
+      st.update();
+      await new Promise((r) => setTimeout(r, 0));
+    }
+    expect([sim.tiled!.loaded('5_0'), sim.tiled!.loaded('0_0')]).toEqual([true, true]);
+    st.follow(null);
+    await st.settle();
+    expect(sim.tiled!.loaded('5_0')).toBe(false);
   });
 
   test('groundAt: the chunks within the hold margin of a point are loaded', async () => {

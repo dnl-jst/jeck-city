@@ -69,18 +69,19 @@ export class OfflineSession implements Session {
   private jump = false;
   private bell = false;
   /** A move (dev teleport) waiting for its ground: done after the first step once `ready`. */
-  private move: { at: { x: number; z: number }; ready: boolean; done: () => void } | null = null;
+  private move: { at: { x: number; z: number }; ready: boolean; done: () => void; fail: (err: unknown) => void } | null = null;
 
   constructor(readonly sim: WorldSim, readonly me: PlayerId, private readonly gate: StepGate = () => true) {}
 
   /**
    * Puts the own figure at (x, z) once `ground` (the chunks there loaded) has resolved and one step has run since:
    * scene queries (the spawn ray onto a kerb or deck) see new colliders only after a step. Until then the figure plays
-   * on where it is. Resolves when it stands there; a later moveTo replaces an earlier one that has not happened yet.
+   * on where it is. Resolves when it stands there; rejects (the figure stays) if it cannot stand there (no terrain); a
+   * later moveTo replaces an earlier one that has not happened yet.
    */
   moveTo(at: { x: number; z: number }, ground: Promise<void>): Promise<void> {
     return new Promise((resolve, reject) => {
-      const m = { at: { x: at.x, z: at.z }, ready: false, done: resolve };
+      const m = { at: { x: at.x, z: at.z }, ready: false, done: resolve, fail: reject };
       this.move = m;
       ground.then(() => { m.ready = true; }, (err: unknown) => {
         if (this.move === m) this.move = null;
@@ -113,9 +114,16 @@ export class OfflineSession implements Session {
       const m = this.move;
       if (m?.ready) {
         this.move = null;
+        const was = this.sim.player(this.me).pos;
         this.sim.removePlayer(this.me);
-        this.sim.addPlayer(this.me, m.at);
-        m.done();
+        try {
+          this.sim.addPlayer(this.me, m.at);
+          m.done();
+        } catch (err) {
+          // (no ground there, e.g. beyond the terrain): back where it was
+          this.sim.addPlayer(this.me, { x: was.x, z: was.z });
+          m.fail(err);
+        }
       }
       this.onStep?.();
     });
