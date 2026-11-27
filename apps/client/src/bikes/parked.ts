@@ -2,13 +2,14 @@ import { Color, InstancedMesh, Matrix4, MeshStandardMaterial, Quaternion, Vector
 import type { BikePose, BikeType, WorldManifest } from '@nn/shared';
 import { visibleBikes } from './rig';
 
-/** What the view needs of ParkedBikes (shared). */
+/** What the view needs of ParkedBikes (shared): bikes 0 … count − 1, all of them there (the whole world). */
 export type BikeSource = {
-  readonly poses: readonly BikePose[];
-  readonly types: readonly BikeType[];
-  readonly colors: readonly number[];
-  /** Who rides each bike (null: parked); ridden bikes are drawn by their rider's rig, not here. */
-  readonly rider: readonly (number | null)[];
+  readonly count: number;
+  pose(id: number): BikePose | undefined;
+  typeOf(id: number): BikeType | undefined;
+  colorOf(id: number): number | undefined;
+  /** The bikes someone rides; ridden bikes are drawn by their rider's rig, not here. */
+  riddenIds(): number[];
   activeIds(): number[];
   /** The side a bike lies on (1 left, −1 right, 0 standing); optional for sources without any. */
   fallSide?(id: number): number;
@@ -108,11 +109,12 @@ export class BikeView {
     scene: Scene, models: ReadonlyMap<BikeType, Object3D>, racks: ReadonlyMap<0 | 1, Object3D>, private readonly src: BikeSource,
     rackList: WorldManifest['bikeRacks'], rackYs: readonly number[],
   ) {
-    this.slots = new Int32Array(src.poses.length).fill(-1);
-    this.shownFall = new Int8Array(src.poses.length).fill(2);
+    this.slots = new Int32Array(src.count).fill(-1);
+    this.shownFall = new Int8Array(src.count).fill(2);
     for (const [type, model] of models) {
       const ps = parts(model);
-      const n = src.types.filter((t) => t === type).length;
+      let n = 0;
+      for (let i = 0; i < src.count; i++) if (src.typeOf(i) === type) n++;
       const meshes = ps.map((part) => {
         const im = new InstancedMesh(part.geometry, instanceMaterial(part.material), Math.max(1, n));
         im.name = `bike_${type}_${part.name}`;
@@ -153,7 +155,7 @@ export class BikeView {
       else this.falling.set(i, t + dt);
     }
     const ridden = new Set<number>();
-    this.src.rider.forEach((r, i) => { if (r !== null) ridden.add(i); });
+    for (const i of this.src.riddenIds()) ridden.add(i);
     const key = [...ridden].join();
     const moved = !this.last || Math.hypot(camX - this.last.x, camZ - this.last.z) > BIKE_REBUILD_MOVE;
     if (moved || key !== this.lastRidden) {
@@ -165,7 +167,7 @@ export class BikeView {
       for (const i of new Set([...this.src.activeIds(), ...this.falling.keys()])) {
         if (this.slots[i]! < 0) continue;
         this.write(i);
-        touched.add(this.src.types[i]!);
+        touched.add(this.src.typeOf(i)!);
       }
       for (const t of touched) for (const im of this.byType.get(t)!.meshes) im.instanceMatrix.needsUpdate = true;
     }
@@ -184,18 +186,18 @@ export class BikeView {
     // (a bike not drawn until now shows its fall as it is: it fell, if at all, out of sight)
     const before = this.slots.slice();
     this.slots.fill(-1);
-    const shown = visibleBikes(this.src.poses, x, z, BIKE_RENDER_RADIUS, ridden);
+    const shown = visibleBikes(Array.from({ length: this.src.count }, (_, i) => this.src.pose(i)!), x, z, BIKE_RENDER_RADIUS, ridden);
     const next = new Map<BikeType, number>();
     const col = new Color();
     for (const i of shown) {
-      const t = this.src.types[i]!;
+      const t = this.src.typeOf(i)!;
       const e = this.byType.get(t);
       if (!e) continue;
       const k = next.get(t) ?? 0;
       next.set(t, k + 1);
       this.slots[i] = k;
       if (before[i]! < 0) this.shownFall[i] = 2;
-      e.meshes.forEach((im, j) => { if (e.paint[j]) im.setColorAt(k, col.setHex(this.src.colors[i]!)); });
+      e.meshes.forEach((im, j) => { if (e.paint[j]) im.setColorAt(k, col.setHex(this.src.colorOf(i)!)); });
       this.write(i);
     }
     for (const [t, e] of this.byType) {
@@ -210,9 +212,9 @@ export class BikeView {
 
   private write(i: number): void {
     const k = this.slots[i]!;
-    const e = this.byType.get(this.src.types[i]!);
+    const e = this.byType.get(this.src.typeOf(i)!);
     if (k < 0 || !e) return;
-    const s = this.src.poses[i]!;
+    const s = this.src.pose(i)!;
     const side = Math.sign(this.src.fallSide?.(i) ?? 0);
     // a bike lying since it was first drawn just lies; one that falls (or is set down) while drawn falls over
     const shown = this.shownFall[i]!;

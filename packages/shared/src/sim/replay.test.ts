@@ -42,7 +42,7 @@ const where = (sim: WorldSim, id: number) => sim.player(id).pos;
 describe('WorldSim.replay', () => {
   test('replay leaves other dynamic bodies untouched', async () => {
     const sim = await WorldSim.create(fixtureAssets());
-    sim.addPlayer(1, leftOf(sim.cars.poses[0]!, 2.5));
+    sim.addPlayer(1, leftOf(sim.cars.pose(0)!, 2.5));
     for (let t = 0; t < 10; t++) sim.step(new Map());
     sim.step(new Map([[1, { ...N, use: true }]]));
     for (let t = 0; t < 90; t++) sim.step(new Map([[1, N]]));
@@ -99,7 +99,7 @@ describe('predictionMatches', () => {
   async function twins(inputs: (t: number) => PlayerInput, ticks: number) {
     const a = fixtureAssets();
     const server = await WorldSim.create(a), client = await WorldSim.create(a);
-    const at = leftOf(server.cars.poses[0]!, 2.5);
+    const at = leftOf(server.cars.pose(0)!, 2.5);
     server.addPlayer(1, at);
     client.addPlayer(1, at);
     for (let t = 0; t < ticks; t++) {
@@ -165,8 +165,8 @@ for (const [name, assets, skip] of worlds) {
     async function run(ticks: number, input: (t: number, s: WorldSim) => PlayerInput, car: number | null, bike: number | null = null): Promise<number> {
       const a = await assets();
       const server = await WorldSim.create(a);
-      const at = car !== null ? leftOf(server.cars.poses[car]!, 2.5)
-        : bike !== null ? leftOfBike(server.bikes.poses[bike]!, 1) : a.manifest.spawn;
+      const at = car !== null ? leftOf(server.cars.pose(car)!, 2.5)
+        : bike !== null ? leftOfBike(server.bikes.pose(bike)!, 1) : a.manifest.spawn;
       // the client as in the browser: only the city around its player has colliders
       const client = await WorldSim.create(a, { streamCity: [at] });
       server.addPlayer(1, at);

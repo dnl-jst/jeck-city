@@ -31,7 +31,7 @@ test('E next to a bike: mount, pedal off along the heading, step off to the side
   let p = sim.player(1);
   expect(p.mode).toBe('ride');
   expect(p.bikeId).toBe(0);
-  expect(sim.bikes.rider[0]).toBe(1);
+  expect(sim.bikes.riderOf(0)).toBe(1);
   expect(sim.riddenBike(1)!.type).toBe('dutch');
   run(sim, 60, { ...N, forward: 1 });
   p = sim.player(1);
@@ -45,8 +45,8 @@ test('E next to a bike: mount, pedal off along the heading, step off to the side
   p = sim.player(1);
   expect(p.mode).toBe('walk');
   expect(p.bikeId).toBeNull();
-  expect(sim.bikes.rider[0]).toBeNull();
-  const b = sim.bikes.poses[0]!;
+  expect(sim.bikes.riderOf(0)).toBeNull();
+  const b = sim.bikes.pose(0)!;
   expect(Math.hypot(p.pos.x - b.x, p.pos.z - b.z)).toBeCloseTo(1, 1);
   run(sim, 30);
   expect(sim.player(1).char.grounded).toBe(true);
@@ -62,7 +62,7 @@ test('two players press E at one bike in the same tick: the first in the queue r
   expect(ev).toContainEqual({ t: 'mountDenied', id: 1 });
   expect(sim.player(1).mode).toBe('walk');
   expect(sim.player(2).mode).toBe('ride');
-  expect(sim.bikes.rider[0]).toBe(2);
+  expect(sim.bikes.riderOf(0)).toBe(2);
 }, 30_000);
 
 test('E with a car and a bike in reach picks the one the figure faces', async () => {
@@ -88,13 +88,13 @@ test('crashing into a tree throws the rider off: no control until up again', asy
   let crash: SimEvent | undefined;
   for (let t = 0; t < 600 && !crash; t++) crash = sim.step(new Map([[1, { ...N, forward: 1, run: true }]])).find((e) => e.t === 'dismount');
   expect(crash).toMatchObject({ t: 'dismount', id: 1, bike: 0, crash: true });
-  expect(sim.bikes.poses[0]!.z).toBeLessThan(-10);
+  expect(sim.bikes.pose(0)!.z).toBeLessThan(-10);
   const p = sim.player(1);
   expect(p.mode).toBe('down');
   expect(p.falling).toBe(true);
   // thrown from the saddle into the tree: bounces off it and comes down in front of it, never past it; meanwhile
   // walking input (sideways here) and E do nothing
-  const bike = sim.bikes.poses[0]!;
+  const bike = sim.bikes.pose(0)!;
   let top = 0, past = -Infinity;
   const ev: SimEvent[] = [];
   for (let t = 0; t < Math.round(TUNING.bike.getUpSeconds * 60) - 2; t++) {
@@ -133,7 +133,7 @@ test('head-on into the side of a car: thrown over the handlebar onto or over it,
     sim.step(new Map([[1, N]]));
     top = Math.max(top, sim.player(1).pos.y);
   }
-  const at = sim.player(1).pos, car = sim.cars.poses[0]!;
+  const at = sim.player(1).pos, car = sim.cars.pose(0)!;
   expect(top).toBeGreaterThan(1.3); // up over the roof line
   // lying on the car or beyond its far side (the car is ~1.8 m wide, across z)
   expect(at.y > 1 || at.z > car.z + 0.9).toBe(true);
@@ -169,7 +169,7 @@ test('a car faster than KNOCKDOWN_KMH throws a rider off: crash, knock, no contr
   const p = sim.player(1);
   expect(p.mode === 'walk' || p.mode === 'down').toBe(true);
   expect(p.falling).toBe(true);
-  expect(sim.bikes.rider[0]).toBeNull();
+  expect(sim.bikes.riderOf(0)).toBeNull();
 }, 30_000);
 
 test('a slow car shoves a rider along without throwing them off', async () => {
@@ -203,7 +203,7 @@ test('a moved bike goes home after RESET_AFTER_S without riders, only with nobod
   sim.advanceIdleTicks(RESET_AFTER_S * 60);
   run(sim, 61);
   expect(sim.bikes.isMoved(0)).toBe(false);
-  expect(sim.bikes.poses[0]).toMatchObject({ x: -6, z: -30, heading: 0 });
+  expect(sim.bikes.pose(0)).toMatchObject({ x: -6, z: -30, heading: 0 });
 }, 30_000);
 
 test('bell held every tick yields at most one event per 15 ticks', async () => {
@@ -258,7 +258,7 @@ test('a passenger standing on a cargo bike rides along; the bike does not crash 
   for (let t = 0; t < 10; t++) sim.step(new Map([[1, N], [2, N]]));
   sim.step(new Map([[1, USE], [2, N]]));
   expect(sim.player(1).mode).toBe('ride');
-  const b0 = sim.bikes.poses[0]!;
+  const b0 = sim.bikes.pose(0)!;
   sim.onFoot().find((p) => p.id === 2)!.char.teleport({ x: b0.x, y: b0.y + 1, z: b0.z });
   for (let t = 0; t < 30; t++) sim.step(new Map([[1, N], [2, N]]));
   const on = sim.player(2).pos.y;

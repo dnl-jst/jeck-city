@@ -122,11 +122,12 @@ const BELL_EVERY = 15;
 export class WorldSim {
   tick = 0;
   private readonly list = new Map<PlayerId, Player>();
-  private readonly ignitions: Ignition[];
-  /** Per car: whether the last applied driver input brakes (brake lights). */
-  private readonly brakes: boolean[];
-  /** Per car: whether its driver holds the horn. */
-  private readonly horns: boolean[];
+  /** Ignitions of the cars that have one (created when first asked for; dropped once off and the car gone). */
+  private readonly ignitions = new Map<number, Ignition>();
+  /** Cars whose last applied driver input brakes (brake lights). */
+  private readonly brakes = new Set<number>();
+  /** Cars whose driver holds the horn. */
+  private readonly horns = new Set<number>();
   private readonly resets = new ResetTimers();
   private readonly proxies: Proxies;
   /** The underground trains (null in a world without transit). */
@@ -141,9 +142,6 @@ export class WorldSim {
     readonly pw: PhysicsWorld, readonly cars: CarPool, readonly props: StreetProps, readonly bikes: ParkedBikes, readonly racks: BikeRacks,
     private readonly a: WorldAssets, private readonly foci: 'players' | readonly XZ[],
   ) {
-    this.ignitions = cars.poses.map(() => new Ignition());
-    this.brakes = cars.poses.map(() => false);
-    this.horns = cars.poses.map(() => false);
     this.proxies = new Proxies(pw, cars, bikes);
     this.trains = a.manifest.transit ? new Trains(pw, a.manifest.transit) : null;
   }
@@ -242,23 +240,25 @@ export class WorldSim {
 
   /** Ignition of car i (engine sound and lights follow it). */
   ignition(i: number): Ignition {
-    return this.ignitions[i]!;
+    let ign = this.ignitions.get(i);
+    if (!ign) this.ignitions.set(i, (ign = new Ignition()));
+    return ign;
   }
 
   /** Whether car i's brake lights are on: its driver holds the brake or throttles against the direction of travel. */
   braking(i: number): boolean {
-    return this.brakes[i]!;
+    return this.brakes.has(i);
   }
 
   /** Whether car i's driver holds the horn. */
   horning(i: number): boolean {
-    return this.horns[i]!;
+    return this.horns.has(i);
   }
 
   /** Sets the radio of the car player `id` drives; ignored on foot. */
   setRadio(id: PlayerId, station: StationId | null): void {
     const car = this.list.get(id)?.car;
-    if (car !== null && car !== undefined) this.cars.radio[car] = station;
+    if (car !== null && car !== undefined) this.cars.setRadio(car, station);
   }
 
   /**
@@ -284,8 +284,11 @@ export class WorldSim {
     if (this.tick % RESET_CHECK_EVERY === 0) this.resets.update(this);
 
     for (const [id, pl, input] of order) this.useEdge(id, pl, input, ev);
-    for (let i = 0; i < this.ignitions.length; i++) {
-      for (const e of this.ignitions[i]!.update()) ev.push({ t: 'ignition', car: i, e });
+    for (const i of [...this.ignitions.keys()].sort((a, b) => a - b)) {
+      const ign = this.ignitions.get(i)!;
+      for (const e of ign.update()) ev.push({ t: 'ignition', car: i, e });
+      // (an ignition that is off holds nothing: the car gets a fresh one when asked for again)
+      if (ign.state === 'off' && !this.cars.occupied(i)) this.ignitions.delete(i);
     }
     for (const [id, pl, input] of order) this.applyInput(id, pl, input, ev);
 
@@ -329,11 +332,10 @@ export class WorldSim {
    * on. Bikes local players ride are never touched.
    */
   setRemoteRiders(riders: ReadonlyMap<number, PlayerId>): void {
-    const r = this.bikes.rider;
-    for (let i = 0; i < r.length; i++) {
+    for (const i of this.bikes.ids()) {
       if (this.riddenLocally(i)) continue;
       const who = riders.get(i) ?? null;
-      if (r[i] !== who) r[i] = who;
+      if (this.bikes.riderOf(i) !== who) this.bikes.setRider(i, who);
     }
   }
 
@@ -342,15 +344,17 @@ export class WorldSim {
    * slow state. Those seats count as taken when getting in. Seats local players sit on are never touched.
    */
   setRemotePassengers(riders: ReadonlyMap<number, readonly (PlayerId | null)[]>): void {
-    this.cars.riders.forEach((seats, i) => {
-      const from = riders.get(i);
+    for (const i of this.cars.ids()) {
+      const seats = this.cars.ridersOf(i), from = riders.get(i);
       for (let s = 1; s < seats.length; s++) {
         const here = seats[s];
         if (here !== null && here !== undefined && this.list.get(here)?.pass?.car === i) continue;
         const who = from?.[s] ?? null;
-        if (here !== who) seats[s] = who;
+        if (here === who) continue;
+        if (who === null) this.cars.stand(i, s);
+        else this.cars.sit(i, s, who);
       }
-    });
+    }
   }
 
   /**
@@ -358,10 +362,10 @@ export class WorldSim {
    * count as taken when getting in. Cars local players drive are never touched.
    */
   setRemoteDrivers(drivers: ReadonlyMap<number, PlayerId>): void {
-    for (let i = 0; i < this.cars.count; i++) {
+    for (const i of this.cars.ids()) {
       if (this.drivenLocally(i)) continue;
       const d = drivers.get(i) ?? null;
-      if (this.cars.driver[i] !== d) this.cars.driver[i] = d;
+      if (this.cars.driverOf(i) !== d) this.cars.setDriver(i, d);
     }
   }
 
@@ -390,7 +394,7 @@ export class WorldSim {
     const ev: SimEvent[] = [];
     inputs.forEach((input, k) => {
       this.useEdge(id, pl, input, ev);
-      if (pl.car !== null) this.ignitions[pl.car]!.update();
+      if (pl.car !== null) this.ignition(pl.car).update();
       this.applyInput(id, pl, input, ev);
       if (transitTick !== undefined) {
         this.trains?.advance(transitTick + k + 1);
@@ -413,7 +417,7 @@ export class WorldSim {
     const char = pl.char.saveState();
     if (pl.pass) {
       // riding along: where the car is (its physics car, or its resting pose)
-      const v = this.cars.vehicle(pl.pass.car)?.saveState(), at = v ?? this.cars.poses[pl.pass.car]!;
+      const v = this.cars.vehicle(pl.pass.car)?.saveState(), at = v ?? this.cars.pose(pl.pass.car)!;
       return {
         mode: 'sit', pos: { x: at.x, y: at.y, z: at.z }, vel: v ? { x: v.vx, y: v.vy, z: v.vz } : { x: 0, y: 0, z: 0 }, yaw: pl.yaw, facing: pl.facing,
         carId: null, pass: { ...pl.pass }, char, car: null, engine: 'off', bikeId: null, bike: null, falling: false, fallTicks: 0, pedalling: false,
@@ -424,7 +428,7 @@ export class WorldSim {
       const car = v.saveState();
       return {
         mode: 'drive', pos: { x: car.x, y: car.y, z: car.z }, vel: { x: car.vx, y: car.vy, z: car.vz }, yaw: pl.yaw, facing: pl.facing,
-        carId: pl.car, pass: null, char, car, engine: this.ignitions[pl.car]!.state, bikeId: null, bike: null, falling: false, fallTicks: 0, pedalling: false,
+        carId: pl.car, pass: null, char, car, engine: this.ignition(pl.car).state, bikeId: null, bike: null, falling: false, fallTicks: 0, pedalling: false,
       };
     }
     if (pl.bike !== null) {
@@ -473,8 +477,8 @@ export class WorldSim {
   }
 
   private whereIs(pl: Player): XZ {
-    if (pl.car !== null) return this.cars.poses[pl.car]!;
-    if (pl.pass) return this.cars.poses[pl.pass.car]!;
+    if (pl.car !== null) return this.cars.pose(pl.car)!;
+    if (pl.pass) return this.cars.pose(pl.pass.car)!;
     if (pl.ridden) return pl.ridden.state();
     return pl.char.position();
   }
@@ -485,11 +489,9 @@ export class WorldSim {
     return this.props.isResting(i) ? 'lying' : 'tipping';
   }
 
-  /** Indices of the lamps that are not standing. */
+  /** Ids of the lamps that are not standing, ascending. */
   lampsDown(): number[] {
-    const out: number[] = [];
-    for (let i = 0; i < this.props.count; i++) if (!this.props.isStanding(i)) out.push(i);
-    return out;
+    return this.props.downIds();
   }
 
   /** Test hook: advances the tick counter (which the idle resets run on) by n without stepping any physics. */
@@ -513,8 +515,8 @@ export class WorldSim {
       if (p && Math.hypot(p.x - x, p.z - z) < SPAWN_PERSON_GAP) return true;
     }
     const r = TUNING.character.radius + 0.1;
-    for (const [i, c] of this.cars.poses.entries()) {
-      const V = CAR_SPECS[this.cars.types[i]!];
+    for (const i of this.cars.ids()) {
+      const c = this.cars.pose(i)!, V = CAR_SPECS[this.cars.typeOf(i)!];
       const dx = x - c.x, dz = z - c.z;
       if (Math.abs(dx) > V.length || Math.abs(dz) > V.length) continue;
       const h = headingOf(c), s = Math.sin(h), co = Math.cos(h);
@@ -565,29 +567,31 @@ export class WorldSim {
       else pl.char.applyInput({ forward: input.forward, right: input.right, run: input.run, yaw: input.yaw, jump });
     } else {
       const v = this.cars.vehicle(pl.car)!;
-      const running = this.ignitions[pl.car]!.state === 'running';
+      const running = this.ignition(pl.car).state === 'running';
       const throttle = running ? input.forward : 0;
       if (v.spec.fly) {
         // the helicopter: Space climbs, Shift sinks (once the rotor runs)
         v.applyInput({ throttle, steer: input.right, brake: false, lift: running ? (input.brake ? 1 : 0) - (input.run ? 1 : 0) : 0 });
-        this.brakes[pl.car] = false;
+        this.brakes.delete(pl.car);
       } else {
         v.applyInput({ throttle, steer: input.right, brake: input.brake });
-        this.brakes[pl.car] = input.brake || (input.forward < 0 && v.speed() > 1);
+        if (input.brake || (input.forward < 0 && v.speed() > 1)) this.brakes.add(pl.car);
+        else this.brakes.delete(pl.car);
       }
-      this.horns[pl.car] = input.horn === true;
+      if (input.horn === true) this.horns.add(pl.car);
+      else this.horns.delete(pl.car);
     }
   }
 
   /** Whether a player of this sim drives car i. */
   private drivenLocally(i: number): boolean {
-    const d = this.cars.driver[i];
+    const d = this.cars.driverOf(i);
     return d !== null && d !== undefined && this.list.get(d)?.car === i;
   }
 
   /** Whether a player of this sim rides bike i. */
   private riddenLocally(i: number): boolean {
-    const r = this.bikes.rider[i];
+    const r = this.bikes.riderOf(i);
     return r !== null && r !== undefined && this.list.get(r)?.bike === i;
   }
 
@@ -636,7 +640,7 @@ export class WorldSim {
         pl.char.setEnabled(false);
       }
       this.cars.vehicle(target)!.restoreState(s.car!);
-      const ign = this.ignitions[target]!;
+      const ign = this.ignition(target);
       if (s.ignition) ign.restore(s.ignition);
       else if (s.engine) ign.set(s.engine);
     } else {
@@ -675,7 +679,7 @@ export class WorldSim {
     const car = nearestEnterableCar(pos, candidates, ENTER_MAX_DIST);
     // a car and a bike in reach: the one the figure faces
     const bike = this.bikes.nearestMountable(pos);
-    if (pickVehicle(pos, pl.facing, car === null ? null : this.cars.poses[car]!, bike === null ? null : this.bikes.poses[bike]!) === 'bike') {
+    if (pickVehicle(pos, pl.facing, car === null ? null : this.cars.pose(car)!, bike === null ? null : this.bikes.pose(bike)!) === 'bike') {
       this.mountBike(id, pl, bike!, ev);
       return;
     }
@@ -687,13 +691,13 @@ export class WorldSim {
         if (c.full && d <= takenD) [taken, takenD] = [c, d];
       }
       const ridden = this.bikes.nearestRidden(pos);
-      const which = pickVehicle(pos, pl.facing, taken, ridden === null ? null : this.bikes.poses[ridden]!);
+      const which = pickVehicle(pos, pl.facing, taken, ridden === null ? null : this.bikes.pose(ridden)!);
       if (which === 'car') ev.push({ t: 'enterDenied', id });
       else if (which === 'bike') ev.push({ t: 'mountDenied', id });
       return;
     }
     // the seat behind the door they stand at; if it is taken, the free seat with the shortest walk round the car
-    const at = this.cars.poses[car]!, type = this.cars.types[car]!;
+    const at = this.cars.pose(car)!, type = this.cars.typeOf(car)!;
     const from = toCarPoint({ x: at.x, z: at.z, heading: headingOf(at) }, pos.x, pos.z);
     const seat = pickSeat(CAR_SPECS[type], CAR_SEATS[type], this.cars.taken(car), from);
     const moving = this.cars.vehicle(car);
@@ -707,7 +711,7 @@ export class WorldSim {
       this.cars.enter(car, id);
       pl.car = car;
       // the engine waits until the figure has walked to the door and sits (the clients show that; here the player is in already)
-      this.ignitions[car]!.start(boardSeconds(boardingPath(CAR_SPECS[type], CAR_SEATS[type], seat, from)) * TICK_HZ);
+      this.ignition(car).start(boardSeconds(boardingPath(CAR_SPECS[type], CAR_SEATS[type], seat, from)) * TICK_HZ);
     } else {
       this.cars.sit(car, seat, id);
       pl.pass = { car, seat };
@@ -727,7 +731,7 @@ export class WorldSim {
       return;
     }
     // out on the own seat's side, behind its door
-    const pose = v?.pose() ?? this.cars.poses[i]!, type = this.cars.types[i]!, at = CAR_SEATS[type].seats[seat]!;
+    const pose = v?.pose() ?? this.cars.pose(i)!, type = this.cars.typeOf(i)!, at = CAR_SEATS[type].seats[seat]!;
     const spot = exitSpot({ x: pose.x, z: pose.z, heading: headingOf(pose) },
       (x, z) => !v || exitFree(this.pw, this.a.terrain, v.chassis, pose, x, z), CAR_SPECS[type].length,
       approachPoint(CAR_SEATS[type], seat).u, Math.sign(at.x)); // (where they end up after shutting the door behind them)
@@ -814,8 +818,8 @@ export class WorldSim {
 
   private leaveCar(i: number): void {
     this.cars.exit(i);
-    this.ignitions[i]!.stop();
-    this.brakes[i] = false;
-    this.horns[i] = false;
+    this.ignitions.get(i)?.stop();
+    this.brakes.delete(i);
+    this.horns.delete(i);
   }
 }

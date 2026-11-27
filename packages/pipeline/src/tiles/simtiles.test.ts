@@ -135,10 +135,11 @@ describe('sim tiles: objects', () => {
     // the server: BikeRacks and ParkedBikes on the whole city and terrain
     const racks = tiles.flatMap((o) => o.racks), bikes = tiles.flatMap((o) => o.bikes);
     const serverRacks = new BikeRacks(pw, racks.map((r) => ({ x: r.x, z: r.z, heading: r.heading, kind: r.kind as 0 | 1 })), g).ys;
-    const serverBikes = new ParkedBikes(pw, bikes.map((b) => ({ x: b.x, z: b.z, heading: b.heading, type: b.type, color: b.color, down: b.down })), g).poses.map((p) => p.y);
+    const serverBikes = new ParkedBikes(pw, bikes.map((b) => ({ x: b.x, z: b.z, heading: b.heading, type: b.type, color: b.color, down: b.down })), g);
+    const serverBikeY = (i: number) => serverBikes.pose(i)!.y;
     // (the same triangles and heights; Rapier's ray against another split of them may differ in the last bits)
     racks.forEach((r, i) => expect(Math.abs(r.y - serverRacks[i]!)).toBeLessThanOrEqual(0.0005 + 1e-6));
-    bikes.forEach((b, i) => expect(Math.abs(b.y - serverBikes[i]!)).toBeLessThanOrEqual(0.0005 + 1e-6));
+    bikes.forEach((b, i) => expect(Math.abs(b.y - serverBikeY(i))).toBeLessThanOrEqual(0.0005 + 1e-6));
     // and they stand where the fixture put them: on the sidewalk, the low deck, the terrain under the high deck
     const ground = (x: number, z: number) => sharedHeightAt(g, x, z);
     const at = (x: number, z: number) => bikes.find((b) => b.x === x && b.z === z)!;

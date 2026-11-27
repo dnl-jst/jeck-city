@@ -1,6 +1,7 @@
 import type RAPIER from '@dimforge/rapier3d-compat';
 import type { WorldManifest } from '../assets/manifest';
 import { heightAt, type TerrainGrid } from '../assets/terrain';
+import type { TileObjects } from '../world/simtile';
 import { RiddenBike, bikeColliderRadius } from './bike';
 import { BIKE_SPECS, BIKE_TYPES, type BikeType } from './biketypes';
 import { TUNING } from './tuning';
@@ -49,6 +50,9 @@ const yawOf = (q: { x: number; y: number; z: number; w: number }) => 2 * Math.at
 const MOVED_DIST = 0.05;
 const MOVED_ANGLE = (2 * Math.PI) / 180;
 
+/** One bike: its last known pose, its home (manifest or tile), model, colour, rider; loaded: its chunk is loaded. */
+type Bike = { pose: BikePose; readonly home: BikePose; readonly type: BikeType; readonly color: number; rider: number | null; loaded: boolean };
+
 /**
  * Unridden bikes (approach B of the bike design): dynamic boxes that can only turn about the vertical axis, so the
  * solver never tips them. Falling over is a state instead (BikePose.fall): a standing bike that a car or another bike
@@ -57,15 +61,21 @@ const MOVED_ANGLE = (2 * Math.PI) / 180;
  * bikes never fall this way. Bodies exist only near the player (parkedPhysicsNear/Far, like parked cars); the others
  * keep their pose. mount() swaps a bike's body for a kinematic RiddenBike, dismount() back. Any number of bikes can be
  * ridden at once, each by one rider.
+ *
+ * Bikes by id: in the whole world (the constructor with the manifest's list) all of them, id = manifest index; in a
+ * tiled world those of the loaded chunks (addChunk, removeChunk) plus displaced ones (ridden, followed, moved or fallen
+ * since), which keep their state, without a body, while their chunk is not loaded.
  */
 export class ParkedBikes {
-  readonly poses: BikePose[];
-  readonly types: BikeType[];
-  readonly colors: number[];
-  /** Who rides each bike (a player id), null while it is free. */
-  readonly rider: (number | null)[];
-  /** Manifest pose of every bike (where the idle reset puts it back). */
-  private readonly home: BikePose[];
+  /** Bikes in the world (ids 0 … count − 1); not all of them need be here (see ids). */
+  readonly count: number;
+  /** Whether a bike at (x, z) may get a body: the ground there is loaded (a tiled world sets this). */
+  hasGround: (x: number, z: number) => boolean = () => true;
+  /** Terrain height at (x, z) where known, else null (the fallback under a bike being mounted). */
+  groundAt: (x: number, z: number) => number | null;
+  private readonly bikes = new Map<number, Bike>();
+  /** ids() cache, null when bikes changed. */
+  private sorted: number[] | null = null;
   private readonly bodies = new Map<number, RAPIER.RigidBody>();
   /** Bikes placed kinematically on a streamed pose (client prediction, see follow). */
   private readonly followed = new Set<number>();
@@ -81,23 +91,90 @@ export class ParkedBikes {
    */
   decideFalls = true;
 
-  constructor(private readonly pw: PhysicsWorld, bikes: WorldManifest['bikes'], private readonly terrain?: TerrainGrid) {
-    // on the static surface (sidewalks lie 0.12 m above the terrain), else the terrain
+  /**
+   * The manifest's bikes as ids 0 … n − 1, on the static surface below them (sidewalks lie 0.12 m above the terrain),
+   * else the terrain (0 without one); or, with none, an empty pool for a tiled world of `count` bikes (see addChunk).
+   */
+  constructor(private readonly pw: PhysicsWorld, bikes: WorldManifest['bikes'] = [], terrain?: TerrainGrid, count = bikes.length) {
+    this.count = count;
+    this.groundAt = (x, z) => (terrain ? heightAt(terrain, x, z) : 0);
     // (knocked over in the manifest: e-scooters lying on their left side)
-    this.home = bikes.map((b) => ({
-      x: b.x, y: surfaceBelow(pw, b.x, b.z, this.ground(b.x, b.z) + 1.5) ?? this.ground(b.x, b.z), z: b.z, heading: b.heading, fall: b.down ? 1 : 0,
-    }));
-    this.poses = this.home.map((p) => ({ ...p }));
-    this.types = bikes.map((b) => BIKE_TYPES[b.type]!);
-    this.colors = bikes.map((b) => b.color);
-    this.rider = bikes.map(() => null);
+    bikes.forEach((b, i) => {
+      const g = this.groundAt(b.x, b.z)!;
+      this.put(i, { x: b.x, y: surfaceBelow(pw, b.x, b.z, g + 1.5) ?? g, z: b.z, heading: b.heading, fall: b.down ? 1 : 0 }, b.type, b.color);
+    });
+  }
+
+  /** The bikes of a chunk's tile (final poses), as ids firstId …; a bike still here (displaced) keeps its state. */
+  addChunk(firstId: number, bikes: TileObjects['bikes']): void {
+    bikes.forEach((b, k) => {
+      const had = this.bikes.get(firstId + k);
+      if (had) had.loaded = true;
+      else this.put(firstId + k, { x: b.x, y: b.y, z: b.z, heading: b.heading, fall: b.down ? 1 : 0 }, b.type, b.color);
+    });
+  }
+
+  /** The chunk of bikes firstId … firstId + n − 1 unloads: bikes at home go (with their body); displaced ones stay. */
+  removeChunk(firstId: number, n: number): void {
+    for (let id = firstId; id < firstId + n; id++) {
+      const b = this.bikes.get(id);
+      if (!b) continue;
+      b.loaded = false;
+      const body = this.bodies.get(id);
+      if (body && !this.followed.has(id)) this.read(id, body);
+      this.forgetIfHome(id);
+    }
+  }
+
+  /** The ground where `gone` holds is unloaded: bikes with a (dynamic) body there keep their pose and lose the body. */
+  leaveGround(gone: (x: number, z: number) => boolean): void {
+    for (const [id, b] of [...this.bodies]) {
+      if (this.followed.has(id)) continue;
+      const t = b.translation();
+      if (!gone(t.x, t.z)) continue;
+      this.read(id, b);
+      this.removeBody(id, b);
+      this.forgetIfHome(id);
+    }
+  }
+
+  /** Ids of the bikes here (loaded chunks and displaced ones), ascending. */
+  ids(): readonly number[] {
+    return (this.sorted ??= [...this.bikes.keys()].sort((a, b) => a - b));
+  }
+
+  /** Whether bike `id` is here. */
+  has(id: number): boolean {
+    return this.bikes.has(id);
+  }
+
+  /** Last known pose of bike `id` (ground under the wheels); undefined if it is not here. */
+  pose(id: number): BikePose | undefined {
+    return this.bikes.get(id)?.pose;
+  }
+
+  typeOf(id: number): BikeType | undefined {
+    return this.bikes.get(id)?.type;
+  }
+
+  colorOf(id: number): number | undefined {
+    return this.bikes.get(id)?.color;
+  }
+
+  /** Who rides bike `id` (a player id), null while it is free or not here. */
+  riderOf(id: number): number | null {
+    return this.bikes.get(id)?.rider ?? null;
+  }
+
+  /** Client prediction: someone else rides bike `id` (or nobody). Ignored for a bike not here. */
+  setRider(id: number, who: number | null): void {
+    const b = this.bikes.get(id);
+    if (b) b.rider = who;
   }
 
   /** Ids of the bikes someone rides, ascending. */
   riddenIds(): number[] {
-    const out: number[] = [];
-    this.rider.forEach((r, id) => { if (r !== null) out.push(id); });
-    return out;
+    return this.ids().filter((id) => this.bikes.get(id)!.rider !== null);
   }
 
   /** Ids with a physics body, ascending. */
@@ -122,15 +199,17 @@ export class ParkedBikes {
       for (const f of foci) d = Math.min(d, Math.hypot(p.x - f.x, p.z - f.z));
       return d;
     };
-    for (const [id, b] of this.bodies) {
-      if (!this.followed.has(id) && dist(this.poses[id]!) > T.parkedPhysicsFar) {
+    for (const [id, b] of [...this.bodies]) {
+      if (!this.followed.has(id) && dist(this.bikes.get(id)!.pose) > T.parkedPhysicsFar) {
         this.read(id, b);
         this.removeBody(id, b);
+        this.forgetIfHome(id);
       }
     }
-    this.poses.forEach((p, id) => {
-      if (this.rider[id] === null && !this.bodies.has(id) && dist(p) <= T.parkedPhysicsNear) this.create(id);
-    });
+    for (const id of this.ids()) {
+      const b = this.bikes.get(id)!, p = b.pose;
+      if (b.rider === null && !this.bodies.has(id) && dist(p) <= T.parkedPhysicsNear && this.hasGround(p.x, p.z)) this.create(id);
+    }
   }
 
   /**
@@ -149,10 +228,10 @@ export class ParkedBikes {
       const v = b.linvel(), w = b.angvel().y;
       const last = this.lastVel.get(id) ?? [0, 0, 0];
       this.lastVel.set(id, [v.x, v.z, w]);
-      if (!this.decideFalls || fallOf(this.poses[id]!) !== 0) continue;
+      if (!this.decideFalls || fallOf(this.bikes.get(id)!.pose) !== 0) continue;
       // the jump in speed this step, of the centre and of the bike's ends (a hit at the front wheel spins it)
       const dx = v.x - last[0], dz = v.z - last[1];
-      const ends = Math.abs(w - last[2]) * (BIKE_SPECS[this.types[id]!].wheelbase / 2 + 0.3);
+      const ends = Math.abs(w - last[2]) * (BIKE_SPECS[this.bikes.get(id)!.type].wheelbase / 2 + 0.3);
       const hit = Math.max(Math.hypot(dx, dz), ends) >= T.parkedFallDv;
       if ((!hit && Math.hypot(v.x, v.z) < SHOVE_SPEED) || !this.touchesKnocker(b)) {
         this.shoved.delete(id);
@@ -163,7 +242,7 @@ export class ParkedBikes {
       if (!hit && n < SHOVE_TICKS) continue;
       // pushed to its left (cos h, −sin h) or right; straight along it (front or back): the left, where it leans
       const [px, pz] = hit ? [dx, dz] : [v.x, v.z];
-      const h = this.poses[id]!.heading;
+      const h = this.bikes.get(id)!.pose.heading;
       this.setFall(id, px * Math.cos(h) - pz * Math.sin(h) >= 0 ? 1 : -1);
       this.shoved.delete(id);
       this.fallenNow.push(id);
@@ -190,7 +269,7 @@ export class ParkedBikes {
 
   /** Bike `id` stands (0) or lies on its left (1) or right (−1) side; a body it has gets the matching box. */
   private setFall(id: number, fall: -1 | 0 | 1): void {
-    const p = this.poses[id]!;
+    const p = this.bikes.get(id)!.pose;
     if (fallOf(p) === fall) return;
     p.fall = fall;
     const b = this.bodies.get(id);
@@ -202,7 +281,8 @@ export class ParkedBikes {
 
   /** The side unridden bike `id` lies on (1 left, −1 right; knocked over, or so in the manifest), 0 standing or ridden. */
   fallSide(id: number): -1 | 0 | 1 {
-    return this.rider[id] === null ? fallOf(this.poses[id]!) : 0;
+    const b = this.bikes.get(id);
+    return b && b.rider === null ? fallOf(b.pose) : 0;
   }
 
   /** Ids of the bikes with an awake dynamic body (pushed, rolling), ascending. */
@@ -224,39 +304,43 @@ export class ParkedBikes {
 
   private nearest(p: { x: number; z: number }, maxDist: number, ridden: boolean): number | null {
     let best: number | null = null, bestD = maxDist;
-    this.poses.forEach((b, id) => {
-      if ((this.rider[id] !== null) !== ridden) return;
-      const half = BIKE_SPECS[this.types[id]!].wheelbase / 2 + 0.3;
+    for (const id of this.ids()) {
+      const { pose: b, rider, type } = this.bikes.get(id)!;
+      if ((rider !== null) !== ridden) continue;
+      const half = BIKE_SPECS[type].wheelbase / 2 + 0.3;
       const fx = Math.sin(b.heading), fz = Math.cos(b.heading);
       const t = Math.max(-half, Math.min(half, (p.x - b.x) * fx + (p.z - b.z) * fz));
       const d = Math.hypot(p.x - (b.x + fx * t), p.z - (b.z + fz * t));
       if (d <= bestD) [best, bestD] = [id, d];
-    });
+    }
     return best;
   }
 
   /** Player `who` gets on bike `id`: removes its body and returns a RiddenBike at its pose. */
   mount(id: number, who: number): RiddenBike {
+    const bike = this.bikes.get(id);
+    if (!bike) throw new Error(`parked bikes: no bike ${id} here`);
     const b = this.bodies.get(id);
     if (b) this.read(id, b);
     // the parked box stays level, so on a slope it rests on its lowest corner: start on the surface below its centre
     // (queried before the body goes: a removed collider stays in the query pipeline until the next step)
-    const p = this.poses[id]!;
+    const p = bike.pose;
     // (a vertical ray exactly on a heightfield cell edge can miss it: fall back to the terrain height)
-    const y = this.surface(p.x, p.z, p.y + 0.6) ?? (this.terrain ? heightAt(this.terrain, p.x, p.z) : p.y);
+    const y = this.surface(p.x, p.z, p.y + 0.6) ?? this.groundAt(p.x, p.z) ?? p.y;
     if (b) this.removeBody(id, b);
     this.followed.delete(id);
-    this.rider[id] = who;
+    bike.rider = who;
     p.fall = 0; // getting on picks a lying bike up
-    return new RiddenBike(this.pw, this.types[id]!, { x: p.x, y, z: p.z, heading: p.heading });
+    return new RiddenBike(this.pw, bike.type, { x: p.x, y, z: p.z, heading: p.heading });
   }
 
   /** Disposes the ridden bike and puts a dynamic body in its place, moving at its speed (it rolls out). */
   dismount(id: number, bike: RiddenBike): void {
     const s = bike.state();
     bike.dispose();
-    this.poses[id] = { x: s.x, y: s.y, z: s.z, heading: s.heading, fall: 0 };
-    this.rider[id] = null;
+    const it = this.bikes.get(id)!;
+    it.pose = { x: s.x, y: s.y, z: s.z, heading: s.heading, fall: 0 };
+    it.rider = null;
     const b = this.create(id);
     const v = { x: Math.sin(s.heading) * s.speed, y: 0, z: Math.cos(s.heading) * s.speed };
     b.setLinvel(v, true);
@@ -266,10 +350,13 @@ export class ParkedBikes {
   /**
    * Bike `id` as a kinematic body on `pose` (client prediction: a bike someone else rides, or one the server streams
    * because it rolls). It moves there in the next step and shoves the own figure, car or bike; it is never pushed itself.
+   * Ignored for a bike not here.
    */
   follow(id: number, pose: BikePose): void {
+    const it = this.bikes.get(id);
+    if (!it) return;
     this.setFall(id, fallOf(pose));
-    this.poses[id] = { ...pose };
+    it.pose = { ...pose };
     let b = this.bodies.get(id);
     if (!b) b = this.create(id);
     const t = { x: pose.x, y: pose.y + BOX_HALF_Y + 0.005, z: pose.z }, q = yawQuat(pose.heading);
@@ -293,16 +380,19 @@ export class ParkedBikes {
 
   /**
    * Client prediction: puts unridden, unfollowed bike `id` at rest on `pose` (where the server's slow state says it
-   * stands). No-op while ridden or followed.
+   * stands). No-op while ridden or followed, or for a bike not here.
    */
   place(id: number, pose: BikePose): void {
-    if (this.rider[id] === null && !this.followed.has(id)) this.rest(id, pose);
+    const b = this.bikes.get(id);
+    if (!b || b.rider !== null || this.followed.has(id)) return;
+    this.rest(id, pose);
+    this.forgetIfHome(id);
   }
 
   /** Bike `id` on `pose`, its body (if any) there at rest and asleep. */
   private rest(id: number, pose: BikePose): void {
     this.setFall(id, fallOf(pose));
-    this.poses[id] = { ...pose };
+    this.bikes.get(id)!.pose = { ...pose };
     this.lastVel.delete(id);
     this.shoved.delete(id);
     const b = this.bodies.get(id);
@@ -314,9 +404,10 @@ export class ParkedBikes {
     b.sleep();
   }
 
-  /** The manifest pose of bike `id`. */
-  homePose(id: number): BikePose {
-    return { ...this.home[id]! };
+  /** The home pose of bike `id` (manifest or tile); undefined if it is not here. */
+  homePose(id: number): BikePose | undefined {
+    const b = this.bikes.get(id);
+    return b && { ...b.home };
   }
 
   /** Bikes currently followed (see follow). */
@@ -326,21 +417,27 @@ export class ParkedBikes {
 
   /** Whether bike `id` stands more than 5 cm or 2° away from its manifest spot, or fell over (or got up) since. */
   isMoved(id: number): boolean {
-    const p = this.poses[id]!, h = this.home[id]!;
+    const b = this.bikes.get(id);
+    if (!b) return false;
+    const p = b.pose, h = b.home;
     if (fallOf(p) !== fallOf(h)) return true;
     if (Math.hypot(p.x - h.x, p.y - h.y, p.z - h.z) > MOVED_DIST) return true;
     const d = p.heading - h.heading;
     return Math.abs(Math.atan2(Math.sin(d), Math.cos(d))) > MOVED_ANGLE;
   }
 
-  /** Puts unridden bike `id` back on its manifest spot (a resting body there if it had one). No-op while ridden or followed. */
+  /**
+   * Puts unridden bike `id` back on its home spot (a resting body there if it had one). No-op while ridden or followed.
+   * Its chunk not loaded: it is forgotten (its tile has it at home).
+   */
   reset(id: number): void {
-    if (this.rider[id] !== null || this.followed.has(id)) return;
-    this.poses[id] = { ...this.home[id]! };
+    const it = this.bikes.get(id);
+    if (!it || it.rider !== null || this.followed.has(id)) return;
+    it.pose = { ...it.home };
     const b = this.bodies.get(id);
-    if (!b) return;
-    this.removeBody(id, b);
-    this.create(id);
+    if (b) this.removeBody(id, b);
+    if (this.forgetIfHome(id)) return;
+    if (b) this.create(id);
   }
 
   /** A standing person (capsule from the ground at y) at (x, z) touches nothing solid. */
@@ -380,10 +477,6 @@ export class ParkedBikes {
     return surfaceBelow(this.pw, x, z, fromY);
   }
 
-  private ground(x: number, z: number): number {
-    return this.terrain ? heightAt(this.terrain, x, z) : 0;
-  }
-
   private removeBody(id: number, b: RAPIER.RigidBody): void {
     this.pw.world.removeRigidBody(b);
     this.bodies.delete(id);
@@ -393,14 +486,15 @@ export class ParkedBikes {
 
   /** The box of bike `id` (relative to its body), standing or lying as its pose. */
   private collider(id: number): RAPIER.ColliderDesc {
-    const R = this.pw.rapier, spec = BIKE_SPECS[this.types[id]!], fall = fallOf(this.poses[id]!);
+    const { type, pose } = this.bikes.get(id)!;
+    const R = this.pw.rapier, spec = BIKE_SPECS[type], fall = fallOf(pose);
     const hz = spec.wheelbase / 2 + 0.3;
     if (fall !== 0) {
       // on the ground beside the wheels, on the side it lies on (local +x is the bike's left)
       return R.ColliderDesc.cuboid(LIE_HALF_X, LIE_HALF_Y, hz).setTranslation(fall * LIE_HALF_X, LIE_HALF_Y - BOX_HALF_Y, 0)
         .setMass(spec.massParked).setFriction(LIE_FRICTION).setCollisionGroups(LYING_BIKE_GROUPS);
     }
-    return R.ColliderDesc.cuboid(CARGO.has(this.types[id]!) ? bikeColliderRadius(spec) : SLIM_HALF_X, BOX_HALF_Y, hz)
+    return R.ColliderDesc.cuboid(CARGO.has(type) ? bikeColliderRadius(spec) : SLIM_HALF_X, BOX_HALF_Y, hz)
       .setMass(spec.massParked)
       .setFriction(FRICTION)
       .setCollisionGroups(BIKE_GROUPS);
@@ -408,7 +502,7 @@ export class ParkedBikes {
 
   private create(id: number): RAPIER.RigidBody {
     const { rapier: R, world } = this.pw;
-    const p = this.poses[id]!;
+    const p = this.bikes.get(id)!.pose;
     const b = world.createRigidBody(
       R.RigidBodyDesc.dynamic()
         .setTranslation(p.x, p.y + BOX_HALF_Y + 0.005, p.z)
@@ -424,8 +518,24 @@ export class ParkedBikes {
   }
 
   private read(id: number, b: RAPIER.RigidBody): void {
-    const t = b.translation();
-    this.poses[id] = { x: t.x, y: t.y - BOX_HALF_Y, z: t.z, heading: yawOf(b.rotation()), fall: fallOf(this.poses[id]!) };
+    const t = b.translation(), it = this.bikes.get(id)!;
+    it.pose = { x: t.x, y: t.y - BOX_HALF_Y, z: t.z, heading: yawOf(b.rotation()), fall: fallOf(it.pose) };
+  }
+
+  private put(id: number, home: BikePose, type: number, color: number): void {
+    this.bikes.set(id, { pose: { ...home }, home, type: BIKE_TYPES[type]!, color, rider: null, loaded: true });
+    this.sorted = null;
+  }
+
+  /** Bike `id`, its chunk not loaded and nothing displacing it (ridden, followed, moved), is dropped with its body. */
+  private forgetIfHome(id: number): boolean {
+    const b = this.bikes.get(id);
+    if (!b || b.loaded || b.rider !== null || this.followed.has(id) || this.isMoved(id)) return false;
+    const body = this.bodies.get(id);
+    if (body) this.removeBody(id, body);
+    this.bikes.delete(id);
+    this.sorted = null;
+    return true;
   }
 }
 
@@ -439,26 +549,44 @@ export function surfaceBelow(pw: PhysicsWorld, x: number, z: number, fromY: numb
   return hit ? fromY - hit.timeOfImpact : null;
 }
 
-/** Bike rack hoops as fixed street furniture (one collider per hoop). ys: the ground height of each hoop. */
+/**
+ * Bike rack hoops as fixed street furniture (one collider per hoop). The whole world: the manifest's racks, ys = the
+ * ground height of each hoop. A tiled world: per loaded chunk (addChunk, removeChunk; ys stays empty).
+ */
 export class BikeRacks {
   readonly ys: number[] = [];
+  private readonly body: RAPIER.RigidBody;
+  /** Hoop colliders per chunk key. */
+  private readonly chunks = new Map<string, RAPIER.Collider[]>();
 
-  constructor(pw: PhysicsWorld, racks: WorldManifest['bikeRacks'], terrain?: TerrainGrid) {
-    const { rapier: R, world } = pw;
+  constructor(private readonly pw: PhysicsWorld, racks: WorldManifest['bikeRacks'] = [], terrain?: TerrainGrid) {
     // surfaces first: the hoop colliders must not be hit by the rays of their neighbours
     for (const r of racks) {
       const g = terrain ? heightAt(terrain, r.x, r.z) : 0;
       this.ys.push(surfaceBelow(pw, r.x, r.z, g + 1.5) ?? g);
     }
-    const body = world.createRigidBody(R.RigidBodyDesc.fixed());
-    for (const [i, r] of racks.entries()) {
-      const [hx, hy, hz] = RACK_HALF[r.kind];
-      const y = this.ys[i]!;
-      world.createCollider(
-        R.ColliderDesc.cuboid(hx, hy, hz).setTranslation(r.x, y + hy, r.z).setRotation(yawQuat(r.heading)).setCollisionGroups(PROP_GROUPS),
-        body,
-      );
-    }
+    this.body = pw.world.createRigidBody(pw.rapier.RigidBodyDesc.fixed());
+    for (const [i, r] of racks.entries()) this.hoop(r, this.ys[i]!);
+  }
+
+  /** The racks of chunk `key`'s tile (y: the ground under each). Throws if the chunk has them already. */
+  addChunk(key: string, racks: TileObjects['racks']): void {
+    if (this.chunks.has(key)) throw new Error(`bike racks: chunk ${key} is already loaded`);
+    this.chunks.set(key, racks.map((r) => this.hoop(r, r.y)));
+  }
+
+  /** Removes chunk `key`'s racks (no-op if it has none). */
+  removeChunk(key: string): void {
+    for (const c of this.chunks.get(key) ?? []) this.pw.world.removeCollider(c, false);
+    this.chunks.delete(key);
+  }
+
+  private hoop(r: { x: number; z: number; heading: number; kind: number }, y: number): RAPIER.Collider {
+    const [hx, hy, hz] = RACK_HALF[r.kind === 1 ? 1 : 0];
+    return this.pw.world.createCollider(
+      this.pw.rapier.ColliderDesc.cuboid(hx, hy, hz).setTranslation(r.x, y + hy, r.z).setRotation(yawQuat(r.heading)).setCollisionGroups(PROP_GROUPS),
+      this.body,
+    );
   }
 }
 

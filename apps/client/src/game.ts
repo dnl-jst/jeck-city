@@ -168,9 +168,9 @@ export class Game {
     this.follow = new FollowCamera(camera, sim.pw);
     this.follow.yaw = heading;
     this.remotes = session.remote ? new RemotePlayers(scene, this.cars, {
-      me: session.me, colorOf: (i) => sim.cars.colors[i]!, typeOf: (i) => sim.cars.types[i]!,
+      me: session.me, colorOf: (i) => sim.cars.colorOf(i)!, typeOf: (i) => sim.cars.typeOf(i)!,
       carModels: ctx.carModels, figureModel: ctx.character ?? null, figureFor: (v) => this.figureFor(v),
-      bikeModels: ctx.bikeModels?.bikes, bikeTypeOf: (i) => sim.bikes.types[i]!, bikeColorOf: (i) => sim.bikes.colors[i]!,
+      bikeModels: ctx.bikeModels?.bikes, bikeTypeOf: (i) => sim.bikes.typeOf(i)!, bikeColorOf: (i) => sim.bikes.colorOf(i)!,
       // other riders have no physics bike here: their wheels are probed against the static city and terrain
       bikeGroundPose: (type, s) => bikeGroundPose(sim.pw, BIKE_SPECS[type].wheelbase, s, STATIC_ONLY),
       ragdolls: this.ragdolls,
@@ -179,7 +179,7 @@ export class Game {
       localCar: () => (this.mode !== 'walk' && this.drawnPose ? { id: this.carId ?? this.pass?.car ?? -1, pose: this.drawnPose }
         : this.boarding?.kind === 'out' ? { id: this.boarding.car, pose: this.leavingPose(this.boarding.car) } : null),
       ownCarView: () => this.driven,
-      carPose: (i) => sim.cars.poses[i],
+      carPose: (i) => sim.cars.pose(i),
       onOwnRoof: (slot) => session.onOwnRoof?.(slot) ?? null,
     }) : null;
     this.bubbles = session.remote ? new SpeechBubbles(scene) : null;
@@ -295,7 +295,7 @@ export class Game {
 
   /** Whether car i is a helicopter. */
   private isHeli(i: number): boolean {
-    return CAR_SPECS[this.session.sim.cars.types[i]!].fly !== undefined;
+    return CAR_SPECS[this.session.sim.cars.typeOf(i)!].fly !== undefined;
   }
 
   /** Flying the helicopter (mode 'drive'). */
@@ -399,7 +399,7 @@ export class Game {
     if (p.carId !== null || p.pass) {
       // (a passenger's car: its physics stand-in where it has one, else where it rests)
       const id = p.carId ?? p.pass!.car;
-      const pose = sim.cars.vehicle(id)?.pose() ?? sim.cars.poses[id]!;
+      const pose = sim.cars.vehicle(id)?.pose() ?? sim.cars.pose(id)!;
       this.prevPose = changed ? pose : this.currPose;
       this.currPose = pose;
     } else if (p.bike) {
@@ -441,7 +441,7 @@ export class Game {
     }
     const inCar = p.carId ?? p.pass?.car ?? null;
     if (inCar !== null && this.currPose && this.prevPose) {
-      const now = sim.cars.vehicle(inCar)?.pose() ?? sim.cars.poses[inCar]!, was = this.currPose, prev = this.prevPose;
+      const now = sim.cars.vehicle(inCar)?.pose() ?? sim.cars.pose(inCar)!, was = this.currPose, prev = this.prevPose;
       // rotation the correction applied: now · was⁻¹, applied to the previous sample as well
       const d = this.qa.set(now.qx, now.qy, now.qz, now.qw).multiply(this.qb.set(was.qx, was.qy, was.qz, was.qw).invert());
       const q = d.multiply(this.qc.set(prev.qx, prev.qy, prev.qz, prev.qw));
@@ -501,7 +501,7 @@ export class Game {
 
   /** Got into car `car` on `seat` (0: driving it). */
   private enteredCar(car: number, seat: number): void {
-    const pose = this.currPose ?? this.session.sim.cars.poses[car]!;
+    const pose = this.currPose ?? this.session.sim.cars.pose(car)!;
     if (this.boarding?.kind === 'out') this.finishLeave(); // straight into the next car
     const driver = seat === DRIVER_SEAT;
     this.carId = driver ? car : null;
@@ -509,8 +509,8 @@ export class Game {
     this.sentRadio = undefined;
     this.cars.setOwn(car);
     this.driven.setPose(pose);
-    const type = this.session.sim.cars.types[car]!;
-    this.driven.show(type, this.session.sim.cars.colors[car]!, plateText(car));
+    const type = this.session.sim.cars.typeOf(car)!;
+    this.driven.show(type, this.session.sim.cars.colorOf(car)!, plateText(car));
     // the figure walks to its door from where it stands, gets in and shuts the door
     const at = this.figure.group.position;
     const from = toCarPoint({ x: pose.x, z: pose.z, heading: headingOf(pose) }, at.x, at.z);
@@ -527,7 +527,7 @@ export class Game {
     this.carId = null;
     this.pass = null;
     this.currPose = this.prevPose = null;
-    this.figure.heading = headingOf(this.session.sim.cars.poses[car]!);
+    this.figure.heading = headingOf(this.session.sim.cars.pose(car)!);
     this.figure.visible = true;
     this.follow.setDriving(false);
     this.mode = 'walk';
@@ -554,14 +554,14 @@ export class Game {
   /** Where the car just left is now (somebody else may still sit in it, and drive on). */
   private leavingPose(car: number): CarPose {
     const { cars } = this.session.sim;
-    return cars.vehicle(car)?.pose() ?? cars.poses[car]!;
+    return cars.vehicle(car)?.pose() ?? cars.pose(car)!;
   }
 
   /** Getting out is over (or cut short): the car goes back to the parked ones, the figure walks again. */
   private finishLeave(): void {
     const b = this.boarding;
     if (b?.kind !== 'out') return;
-    shutDoors(this.driven, this.session.sim.cars.types[b.car]!);
+    shutDoors(this.driven, this.session.sim.cars.typeOf(b.car)!);
     this.ctx.scene.add(this.figure.group);
     this.boarding = null;
     if (this.carId === null && !this.pass) {
@@ -577,7 +577,7 @@ export class Game {
     const s = this.currBike ?? ridden.state();
     this.rig = this.rigFor(ridden.type);
     if (this.rig) {
-      this.rig.setColor(sim.bikes.colors[id]!);
+      this.rig.setColor(sim.bikes.colorOf(id)!);
       this.rig.snapLean();
       this.ctx.scene.add(this.rig.root);
       this.rig.attachLights(this.bikeLights);
@@ -659,7 +659,7 @@ export class Game {
         const st = leaveStage(out.t), at = this.leavingPose(out.car);
         this.driven.setPose(at);
         this.spinRotor(out.car, false, dt);
-        poseOccupant(this.figure, this.ctx.scene, this.driven, this.session.sim.cars.types[out.car]!, out.seat, at, st, dt);
+        poseOccupant(this.figure, this.ctx.scene, this.driven, this.session.sim.cars.typeOf(out.car)!, out.seat, at, st, dt);
         if (st.done) this.finishLeave();
       } else {
         const seat = this.transit?.seated(p.x, p.y, p.z);
@@ -718,7 +718,7 @@ export class Game {
       const into = this.boarding?.kind === 'in' ? this.boarding : null;
       if (into) into.t += dt;
       const st = into ? enterStage(into.path, into.t) : null;
-      poseOccupant(this.figure, this.ctx.scene, this.driven, sim.cars.types[car]!, seat, pose, st, dt);
+      poseOccupant(this.figure, this.ctx.scene, this.driven, sim.cars.typeOf(car)!, seat, pose, st, dt);
       if (st?.done) this.boarding = null;
       // the lamps: the own ignition when driving; riding along, what the server says about the car
       const level = this.carId !== null ? sim.ignition(car).lightLevel() : this.session.roster?.().cars.get(car)?.level ?? 0;

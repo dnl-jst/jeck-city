@@ -323,7 +323,7 @@ renderer.setAnimationLoop((t: number) => {
       props.standUp(i);
       lighting.lampOn(i);
     }
-    props.syncFallen((i) => game!.session.sim.props.lampPose(i));
+    props.syncFallen((i) => game!.session.sim.props.lampPose(i)!);
     radioWheel.render({ ...game.wheelState, current: gameAudio.station });
     if (maps) {
       const flying = game.flying;

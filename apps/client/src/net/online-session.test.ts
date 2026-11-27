@@ -152,22 +152,23 @@ class FakeNet {
     }
     // a car's pose is written when the entry appears and while the car is at rest (as the room's syncState)
     const cars = new Map<string, Pose & { driver: number; engine: number; lights: boolean; radio: string }>();
-    for (let i = 0; i < s.cars.count; i++) {
+    for (const i of s.cars.ids()) {
       if (!s.cars.occupied(i) && !s.cars.isMoved(i)) continue;
       const v = s.cars.vehicle(i), prev = this.lastCars.get(String(i));
-      const at = !prev || !v || v.chassis.isSleeping() ? pose(v ? v.pose() : s.cars.poses[i]!) : pose(prev);
-      cars.set(String(i), { driver: s.cars.driver[i] ?? -1, engine: 0, lights: false, radio: '', ...at });
+      const at = !prev || !v || v.chassis.isSleeping() ? pose(v ? v.pose() : s.cars.pose(i)!) : pose(prev);
+      cars.set(String(i), { driver: s.cars.driverOf(i) ?? -1, engine: 0, lights: false, radio: '', ...at });
     }
     this.lastCars = cars;
     const lamps = new Map<string, unknown>();
     for (const i of s.lampsDown()) if (s.lampState(i) === 'lying') lamps.set(String(i), s.props.lampPose(i));
     // likewise a bike's pose: when the entry appears and while it is unridden and not rolling
     const bikes = new Map<string, BikePose & { rider: number }>(), rolling = new Set(s.bikes.awake());
-    s.bikes.poses.forEach((b, i) => {
-      if (s.bikes.rider[i] === null && !s.bikes.isMoved(i)) return;
+    s.bikes.ids().forEach((i) => {
+      const b = s.bikes.pose(i)!;
+      if (s.bikes.riderOf(i) === null && !s.bikes.isMoved(i)) return;
       const prev = this.lastBikes.get(String(i));
-      const at = !prev || (s.bikes.rider[i] === null && !rolling.has(i)) ? b : prev;
-      bikes.set(String(i), { rider: s.bikes.rider[i] ?? -1, x: at.x, y: at.y, z: at.z, heading: at.heading });
+      const at = !prev || (s.bikes.riderOf(i) === null && !rolling.has(i)) ? b : prev;
+      bikes.set(String(i), { rider: s.bikes.riderOf(i) ?? -1, x: at.x, y: at.y, z: at.z, heading: at.heading });
     });
     this.lastBikes = bikes;
     return { players, cars, bikes, lamps };
@@ -361,7 +362,7 @@ describe('OnlineSession', () => {
     server.addPlayer(OTHER, { x: beside.x + 0.3, z: beside.z + 0.3 }); // at the driver's door too
     const rnd = prng(4);
     play(net, session, 1000, () => N, rnd);
-    expect(client.cars.driver[car]).toBe(null);
+    expect(client.cars.driverOf(car)).toBe(null);
 
     // OTHER presses E at the server two ticks from now; our E reaches the server ~75 ms later
     const otherUse = server.tick + 2;
@@ -382,7 +383,7 @@ describe('OnlineSession', () => {
     expect(ev.filter((e) => e.t === 'enter')).toEqual([{ t: 'enter', id: ME, car, seat: mine.seat }]);
     expect(client.player(ME)).toMatchObject({ mode: 'sit', pass: mine });
     // the car is OTHER's now: taken in the prediction world and following the server's pose
-    expect(client.cars.driver[car]).toBe(OTHER);
+    expect(client.cars.driverOf(car)).toBe(OTHER);
     expect(client.cars.following().has(car)).toBe(true);
   }, 60_000);
 });
@@ -429,14 +430,14 @@ describe('OnlineSession bikes', () => {
     play(net, session, 1, () => ({ ...N, use: true }), rnd); // one frame: a second pulse would get back on
     let worst = 0;
     play(net, session, 3000, () => N, rnd, () => {
-      const b = client.bikes.poses[0]!;
+      const b = client.bikes.pose(0)!;
       worst = Math.max(worst, Math.hypot(b.x - left.x, b.z - left.z));
       return false;
     });
     expect(client.player(ME).mode).toBe('walk');
     expect(server.player(ME).mode).toBe('walk');
     expect(worst).toBeLessThan(1);
-    const c = client.bikes.poses[0]!, sv = server.bikes.poses[0]!;
+    const c = client.bikes.pose(0)!, sv = server.bikes.pose(0)!;
     expect(Math.hypot(c.x - sv.x, c.z - sv.z)).toBeLessThan(0.05);
   }, 60_000);
 
@@ -450,14 +451,14 @@ describe('OnlineSession bikes', () => {
     play(net, session, 1, () => ({ ...N, use: true }), rnd);
     let nearest = Infinity;
     play(net, session, 4000, () => N, rnd, () => {
-      const b = client.bikes.poses[0]!;
+      const b = client.bikes.pose(0)!;
       nearest = Math.min(nearest, Math.hypot(b.x + 60, b.z + 80));
       return false;
     });
     expect(server.player(ME).mode).toBe('walk');
     expect(server.bikes.awake()).toEqual([]);
     expect(nearest).toBeGreaterThan(5);
-    const c = client.bikes.poses[0]!, sv = server.bikes.poses[0]!;
+    const c = client.bikes.pose(0)!, sv = server.bikes.pose(0)!;
     expect(Math.hypot(c.x - sv.x, c.z - sv.z)).toBeLessThan(0.05);
   }, 60_000);
 
@@ -467,7 +468,7 @@ describe('OnlineSession bikes', () => {
     server.addPlayer(OTHER, { x: -7, z: -30 });
     const rnd = prng(7);
     play(net, session, 1000, () => N, rnd);
-    expect(client.bikes.rider[0]).toBe(null);
+    expect(client.bikes.riderOf(0)).toBe(null);
 
     // OTHER presses E at the server two ticks from now; our E reaches the server ~75 ms later
     const otherUse = server.tick + 2;
@@ -484,7 +485,7 @@ describe('OnlineSession bikes', () => {
     expect(ev.filter((e) => e.t === 'dismount')).toMatchObject([{ t: 'dismount', id: ME, bike: 0, crash: false }]);
     expect(client.player(ME).mode).toBe('walk');
     // the bike is OTHER's now: taken in the prediction world and following the server's pose
-    expect(client.bikes.rider[0]).toBe(OTHER);
+    expect(client.bikes.riderOf(0)).toBe(OTHER);
     expect(client.bikes.following().has(0)).toBe(true);
     const c = client.player(ME).pos, s = server.player(ME).pos;
     expect(Math.hypot(c.x - s.x, c.z - s.z)).toBeLessThan(0.2);
@@ -508,7 +509,7 @@ test('a bike moved before we joined is where the server has it', async () => {
   step(N, 240);
   expect(server.bikes.isMoved(0)).toBe(true);
   play(net, session, 1000, () => N, prng(8));
-  const c = client.bikes.poses[0]!, sv = server.bikes.poses[0]!;
+  const c = client.bikes.pose(0)!, sv = server.bikes.pose(0)!;
   expect(Math.hypot(c.x - sv.x, c.z - sv.z)).toBeLessThan(0.05);
 }, 60_000);
 
@@ -516,7 +517,7 @@ describe('OnlineSession resting cars', () => {
   /** Shoves driverless car 0 on the server (it rolls a few metres and stops). */
   const shove = (server: WorldSim) => server.cars.vehicle(0)!.chassis.setLinvel({ x: 0, y: 0, z: 8 }, true);
   const gap = (client: WorldSim, server: WorldSim) => {
-    const c = client.cars.vehicle(0)?.pose() ?? client.cars.poses[0]!, s = server.cars.vehicle(0)!.pose();
+    const c = client.cars.vehicle(0)?.pose() ?? client.cars.pose(0)!, s = server.cars.vehicle(0)!.pose();
     return Math.hypot(c.x - s.x, c.y - s.y, c.z - s.z);
   };
 
@@ -533,7 +534,7 @@ describe('OnlineSession resting cars', () => {
     // the server puts it back (idle reset): the slow state drops it
     server.cars.reset(0);
     play(net, session, 1000, () => N, prng(11));
-    const c = client.cars.vehicle(0)!.pose(), h = client.cars.homePose(0);
+    const c = client.cars.vehicle(0)!.pose(), h = client.cars.homePose(0)!;
     expect(Math.hypot(c.x - h.x, c.z - h.z)).toBeLessThan(0.05);
   }, 60_000);
 
@@ -546,7 +547,7 @@ describe('OnlineSession resting cars', () => {
     play(net, session, 2000, () => ({ ...N, forward: 1, yaw: headingOf(client.player(ME).car!) }), rnd);
     play(net, session, 6000, () => ({ ...N, brake: true, yaw: headingOf(client.player(ME).car!) }), rnd);
     expect(client.player(ME).mode).toBe('drive');
-    const left = client.cars.vehicle(0)!.pose(), home = client.cars.homePose(0);
+    const left = client.cars.vehicle(0)!.pose(), home = client.cars.homePose(0)!;
     expect(Math.hypot(left.x - home.x, left.z - home.z)).toBeGreaterThan(5);
     play(net, session, 100, () => ({ ...N, use: true }), rnd);
     let worst = 0;

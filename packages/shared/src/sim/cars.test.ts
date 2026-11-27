@@ -1,5 +1,7 @@
-import { expect, test } from 'vitest';
+import { describe, expect, test } from 'vitest';
+import { VEHICLE_REST_Y } from '../physics/vehicle';
 import { createPhysicsWorld } from '../physics/world';
+import type { TileObjects } from '../world/simtile';
 import { CAR_PHYSICS_FAR, CAR_PHYSICS_NEAR, CarPool } from './cars';
 import { fixtureAssets } from './fixture.test-util';
 
@@ -38,10 +40,10 @@ test('proximity: physics cars within 150 m of any focus, released beyond 200 m o
 test('enter/exit: driver, radio cleared, driven car kept with no focus; pose remembered after release', async () => {
   const { pw, cars } = await pool();
   const v = cars.enter(0, 7);
-  expect(cars.driver[0]).toBe(7);
+  expect(cars.driverOf(0)).toBe(7);
   expect(cars.candidates()[0]!.full).toBe(false); // only the driver's seat is taken
   expect(cars.occupied(0)).toBe(true);
-  cars.radio[0] = 'radiokoeln';
+  cars.setRadio(0, 'radiokoeln');
   cars.updateProximity([]);
   expect(cars.vehicle(0)).toBe(v); // never released under its driver
   for (let i = 0; i < 120; i++) {
@@ -50,15 +52,15 @@ test('enter/exit: driver, radio cleared, driven car kept with no focus; pose rem
     cars.sync();
   }
   expect(cars.awake()).toEqual([0]);
-  expect(cars.poses[0]!.z).toBeGreaterThan(1);
+  expect(cars.pose(0)!.z).toBeGreaterThan(1);
   cars.exit(0);
-  expect(cars.driver[0]).toBeNull();
-  expect(cars.radio[0]).toBeNull();
+  expect(cars.driverOf(0)).toBeNull();
+  expect(cars.radioOf(0)).toBeNull();
   step(pw, cars, 300);
-  const left = { ...cars.poses[0]! };
+  const left = { ...cars.pose(0)! };
   cars.updateProximity([]);
   expect(cars.vehicle(0)).toBeNull();
-  expect(cars.poses[0]).toEqual(left);
+  expect(cars.pose(0)).toEqual(left);
   // a new body appears where the car was left
   cars.updateProximity([{ x: 0, z: 0 }]);
   expect(cars.vehicle(0)!.pose().z).toBeCloseTo(left.z, 3);
@@ -71,9 +73,9 @@ test('isMoved / reset', async () => {
   expect(cars.isMoved(0)).toBe(false); // settling on its springs stays within 5 cm
   expect(cars.awake()).toEqual([]);
   const v = cars.vehicle(0)!;
-  v.chassis.setTranslation({ x: 5.2, y: cars.poses[0]!.y, z: 0 }, true);
+  v.chassis.setTranslation({ x: 5.2, y: cars.pose(0)!.y, z: 0 }, true);
   expect(cars.isMoved(0)).toBe(true);
-  v.chassis.setTranslation({ x: 5, y: cars.poses[0]!.y, z: 0 }, true);
+  v.chassis.setTranslation({ x: 5, y: cars.pose(0)!.y, z: 0 }, true);
   const h = 3 * Math.PI / 180;
   v.chassis.setRotation({ x: 0, y: Math.sin(h / 2), z: 0, w: Math.cos(h / 2) }, true);
   expect(cars.isMoved(0)).toBe(true);
@@ -89,12 +91,12 @@ test('isMoved / reset', async () => {
 
 test('place: a car at rest on a given pose (body, no body, followed); homePose', async () => {
   const { pw, cars } = await pool();
-  const home = cars.homePose(0);
-  expect(home).toEqual(cars.poses[0]);
+  const home = cars.homePose(0)!;
+  expect(home).toEqual(cars.pose(0));
   const at = { ...home, x: 12, z: -7 };
   // no body: only the stored pose (a body later appears there)
   cars.place(0, at);
-  expect(cars.poses[0]).toEqual(at);
+  expect(cars.pose(0)).toEqual(at);
   cars.updateProximity([{ x: 0, z: 0 }]);
   expect(cars.vehicle(0)!.pose().x).toBeCloseTo(12, 3);
   // body, moving: set there, still, asleep
@@ -104,9 +106,9 @@ test('place: a car at rest on a given pose (body, no body, followed); homePose',
   expect(v.pose().x).toBeCloseTo(home.x, 3);
   expect(v.chassis.isSleeping()).toBe(true);
   expect(v.chassis.linvel().x).toBe(0);
-  expect(cars.poses[0]).toEqual(home);
+  expect(cars.pose(0)).toEqual(home);
   // followed: released (dynamic again) on the pose
-  cars.follow(1, { ...cars.poses[1]!, x: 8 });
+  cars.follow(1, { ...cars.pose(1)!, x: 8 });
   pw.step();
   cars.place(1, at);
   expect(cars.following().has(1)).toBe(false);
@@ -117,4 +119,82 @@ test('place: a car at rest on a given pose (body, no body, followed); homePose',
   const p2 = cars.vehicle(2)!.pose();
   cars.place(2, at);
   expect(cars.vehicle(2)!.pose().x).toBeCloseTo(p2.x, 3);
+});
+
+describe('tiled: cars come and go with their chunk', () => {
+  /** Two tile cars (final poses on flat ground): (5, 0) and (5, 20), facing +z. */
+  const tile = (): TileObjects['parked'] => [
+    { x: 5, y: VEHICLE_REST_Y, z: 0, qx: 0, qy: 0, qz: 0, qw: 1, heading: 0, color: 0xff0000, type: 1 },
+    { x: 5, y: VEHICLE_REST_Y, z: 20, qx: 0, qy: 0, qz: 0, qw: 1, heading: 0, color: 0x00ff00, type: 0 },
+  ];
+  async function tiled() {
+    const a = fixtureAssets();
+    const pw = await createPhysicsWorld(a.collision, a.terrain);
+    return { pw, cars: new CarPool(pw, [], undefined, 10) };
+  }
+
+  test('a chunk’s cars by id from its first id, with the tile’s poses; removed and added again they are the same', async () => {
+    const { cars } = await tiled();
+    expect(cars.count).toBe(10);
+    expect(cars.ids()).toEqual([]);
+    cars.addChunk(4, tile());
+    expect(cars.ids()).toEqual([4, 5]);
+    expect(cars.pose(4)).toEqual({ x: 5, y: VEHICLE_REST_Y, z: 0, qx: 0, qy: 0, qz: 0, qw: 1 });
+    expect(cars.homePose(5)).toEqual({ x: 5, y: VEHICLE_REST_Y, z: 20, qx: 0, qy: 0, qz: 0, qw: 1 });
+    expect([cars.typeOf(4), cars.colorOf(4), cars.typeOf(5)]).toEqual(['mittelklasse', 0xff0000, 'kleinwagen']);
+    // an id whose chunk is not loaded: answered, no exception
+    expect([cars.has(0), cars.pose(0), cars.homePose(0), cars.typeOf(0), cars.driverOf(0), cars.isMoved(0), cars.occupied(0)]).toEqual([false, undefined, undefined, undefined, null, false, false]);
+    cars.updateProximity([{ x: 0, z: 0 }]);
+    expect(cars.physicsCount()).toBe(2);
+    const before = cars.ids().map((i) => ({ ...cars.pose(i)! }));
+    cars.removeChunk(4, 2);
+    expect(cars.ids()).toEqual([]);
+    expect(cars.physicsCount()).toBe(0);
+    cars.addChunk(4, tile());
+    expect(cars.ids().map((i) => cars.pose(i))).toEqual(before);
+  });
+
+  test('a car driven away keeps its state when its chunk goes, loses its body with the ground and gets it back near a player', async () => {
+    const { pw, cars } = await tiled();
+    cars.addChunk(4, tile());
+    const v = cars.enter(4, 7);
+    cars.setRadio(4, 'einslive');
+    for (let i = 0; i < 120; i++) {
+      v.applyInput({ throttle: 1, steer: 0, brake: false });
+      pw.step();
+      cars.sync();
+    }
+    cars.removeChunk(4, 2);
+    expect(cars.ids()).toEqual([4]); // driven: displaced
+    expect([cars.driverOf(4), cars.radioOf(4), cars.vehicle(4)]).toEqual([7, 'einslive', v]);
+    cars.exit(4);
+    for (let i = 0; i < 300; i++) { pw.step(); cars.sync(); }
+    const left = { ...cars.pose(4)! };
+    expect(cars.isMoved(4)).toBe(true);
+    // its ground goes: no body, the pose stays; no body while the ground is missing
+    cars.leaveGround(() => true);
+    expect(cars.vehicle(4)).toBeNull();
+    expect(cars.pose(4)).toEqual(left);
+    cars.hasGround = () => false;
+    cars.updateProximity([{ x: 0, z: 0 }]);
+    expect(cars.vehicle(4)).toBeNull();
+    cars.hasGround = () => true;
+    cars.updateProximity([{ x: 0, z: 0 }]);
+    expect(cars.vehicle(4)!.pose().z).toBeCloseTo(left.z, 3);
+    // the chunk comes back: the moved car stays where it is, the other one is at home
+    cars.addChunk(4, tile());
+    expect(cars.pose(4)).toEqual(left);
+    expect(cars.pose(5)).toEqual(cars.homePose(5));
+  });
+
+  test('a displaced car whose chunk is not loaded is forgotten once it is back home (idle reset)', async () => {
+    const { cars } = await tiled();
+    cars.addChunk(4, tile());
+    cars.place(4, { ...cars.pose(4)!, x: 30 });
+    cars.removeChunk(4, 2);
+    expect(cars.ids()).toEqual([4]);
+    cars.reset(4);
+    expect(cars.has(4)).toBe(false);
+    expect(cars.pose(4)).toBeUndefined();
+  });
 });

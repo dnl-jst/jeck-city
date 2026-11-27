@@ -544,7 +544,7 @@ type Level = { parts: Part[]; meshes: InstancedMesh[]; paint: boolean[]; used: n
  * Draws the cars of the sim's CarPool. Those within CAR_RENDER_RADIUS of the camera render as instanced meshes, one
  * per model part, type and level of detail (paint coloured per instance; update() packs them into the first instance
  * slots); the own car and the ones other players drive are hidden (a DrivenCar draws them). Poses come from
- * pool.poses, which the sim replaces (new object) whenever a car moves.
+ * pool.pose(i), which the sim replaces (new object) whenever a car moves.
  */
 export class ParkedCars {
   private readonly levels = new Map<CarType, [Level, Level]>();
@@ -579,7 +579,7 @@ export class ParkedCars {
     this.level = new Uint8Array(n);
     this.drawn = new Array<CarPose | null>(n).fill(null);
     for (const [type, m] of models ?? []) {
-      const count = Math.max(1, pool.types.filter((t) => t === type).length);
+      const count = Math.max(1, pool.ids().filter((i) => pool.typeOf(i) === type).length);
       const make = (model: Object3D, tag: string): Level => {
         const parts = modelParts(model);
         const meshes = parts.map((part, k) => {
@@ -626,7 +626,7 @@ export class ParkedCars {
   /** Cars that must have an instance slot regardless of distance: those with physics (near a player) or a driver. */
   private always(): number[] {
     const out: number[] = [];
-    for (let i = 0; i < this.pool.count; i++) if (this.pool.vehicle(i) || this.pool.driver[i] !== null) out.push(i);
+    for (let i = 0; i < this.pool.count; i++) if (this.pool.vehicle(i) || this.pool.driverOf(i) !== null) out.push(i);
     return out;
   }
 
@@ -644,33 +644,34 @@ export class ParkedCars {
 
   update(x: number, z: number): void {
     const always = this.always();
-    if (needsCarRebuild(this.lastRebuild, x, z) || !always.every((i) => this.slots[i]! >= 0 || !this.levels.has(this.pool.types[i]!))) {
+    if (needsCarRebuild(this.lastRebuild, x, z) || !always.every((i) => this.slots[i]! >= 0 || !this.levels.has(this.pool.typeOf(i)!))) {
       this.rebuild(x, z, always);
     }
-    for (const i of this.shown) if (this.pool.poses[i] !== this.drawn[i]) this.writeMatrix(i);
+    for (const i of this.shown) if (this.pool.pose(i) !== this.drawn[i]) this.writeMatrix(i);
     this.flush();
   }
 
   private rebuild(x: number, z: number, always: number[]): void {
     this.lastRebuild = { x, z };
-    this.shown = visibleCars(this.pool.poses, x, z, this.radius, always);
+    // (the whole world: ids 0 … count − 1 are all here)
+    this.shown = visibleCars(Array.from({ length: this.pool.count }, (_, i) => this.pool.pose(i)!), x, z, this.radius, always);
     this.slots.fill(-1);
     this.plateSlot.fill(-1);
     let plates = 0;
     for (const lv of this.levels.values()) for (const l of lv) l.used = 0;
     const col = new Color();
     for (const i of this.shown) {
-      const lv = this.levels.get(this.pool.types[i]!);
+      const lv = this.levels.get(this.pool.typeOf(i)!);
       if (!lv) continue;
-      const s = this.pool.poses[i]!;
+      const s = this.pool.pose(i)!;
       // the margin keeps cars on the full model until the next rebuild, however the camera moved meanwhile
       const near = Math.hypot(s.x - x, s.z - z) < CAR_LOD_NEAR + CAR_REBUILD_MOVE;
       const l = lv[near ? 0 : 1];
       const k = l.used++;
       this.slots[i] = k;
       this.level[i] = near ? 0 : 1;
-      l.meshes.forEach((im, j) => { if (l.paint[j]) im.setColorAt(k, col.setHex(this.pool.colors[i]!)); });
-      const pp = near && this.plates ? this.platePose.get(this.pool.types[i]!) ?? [] : [];
+      l.meshes.forEach((im, j) => { if (l.paint[j]) im.setColorAt(k, col.setHex(this.pool.colorOf(i)!)); });
+      const pp = near && this.plates ? this.platePose.get(this.pool.typeOf(i)!) ?? [] : [];
       if (pp.length > 0 && plates + pp.length <= this.plates!.capacity) {
         this.plateSlot[i] = plates;
         for (let j = 0; j < pp.length; j++) this.plates!.text(plates++, plateText(i));
@@ -693,15 +694,15 @@ export class ParkedCars {
 
   private writeMatrix(i: number): void {
     const k = this.slots[i]!;
-    const lv = this.levels.get(this.pool.types[i]!);
+    const lv = this.levels.get(this.pool.typeOf(i)!);
     if (k < 0 || !lv) return;
     const l = lv[this.level[i]!]!;
-    const s = this.pool.poses[i]!;
+    const s = this.pool.pose(i)!;
     this.drawn[i] = s;
     this.base.compose(this.p.set(s.x, s.y, s.z), this.q.set(s.qx, s.qy, s.qz, s.qw), i === this.own || this.hidden.has(i) ? this.zero : this.one);
     l.meshes.forEach((im, j) => im.setMatrixAt(k, this.m.copy(this.base).multiply(l.parts[j]!.local)));
     const ps = this.plateSlot[i]!;
-    if (ps >= 0) this.platePose.get(this.pool.types[i]!)!.forEach((pm, j) => this.plates!.move(ps + j, this.m.copy(this.base).multiply(pm)));
+    if (ps >= 0) this.platePose.get(this.pool.typeOf(i)!)!.forEach((pm, j) => this.plates!.move(ps + j, this.m.copy(this.base).multiply(pm)));
     this.dirty.add(l);
   }
 

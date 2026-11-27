@@ -560,7 +560,8 @@ export class OnlineSession implements Session {
     for (const i of [...this.bikeRest.keys()]) {
       if (seen.has(i)) continue;
       this.bikeRest.delete(i);
-      bikes.place(i, bikes.homePose(i));
+      const home = bikes.homePose(i);
+      if (home) bikes.place(i, home);
     }
   }
 
@@ -583,7 +584,8 @@ export class OnlineSession implements Session {
     for (const i of [...this.carRest.keys()]) {
       if (seen.has(i)) continue;
       this.carRest.delete(i);
-      if (!streamed.has(i) && own !== i) cars.place(i, cars.homePose(i));
+      const home = cars.homePose(i);
+      if (home && !streamed.has(i) && own !== i) cars.place(i, home);
     }
   }
 
@@ -624,7 +626,7 @@ export class OnlineSession implements Session {
   /** The pose of the prediction world's stand-in for a streamed car or bike, or null if it has none. */
   private standIn(kind: 'car' | 'bike', id: number): CarPose | null {
     if (kind === 'car') return this.streamedCars.has(id) ? this.sim.cars.vehicle(id)?.pose() ?? null : null;
-    const b = this.streamedBikes.has(id) ? this.sim.bikes.poses[id] : undefined;
+    const b = this.streamedBikes.has(id) ? this.sim.bikes.pose(id) : undefined;
     return b ? headingPose(b) : null;
   }
 

@@ -404,9 +404,11 @@ export abstract class NippesRoom extends Room<{ state: NippesState }> {
     }
 
     const cars = sim.cars;
-    for (let i = 0; i < cars.count; i++) {
+    // (the cars here: those of loaded chunks and the displaced ones; one that left goes from the state too)
+    for (const key of [...state.cars.keys()]) if (!cars.has(Number(key))) state.cars.delete(key);
+    for (const i of cars.ids()) {
       const key = String(i);
-      const driver = cars.driver[i] ?? null;
+      const driver = cars.driverOf(i);
       if (!cars.occupied(i) && !cars.isMoved(i)) {
         if (state.cars.has(key)) state.cars.delete(key);
         continue;
@@ -416,18 +418,19 @@ export abstract class NippesRoom extends Room<{ state: NippesState }> {
       const fresh = !e;
       if (!e) state.cars.set(key, (e = new CarState()));
       const ign = sim.ignition(i);
-      const d = driver ?? -1, engine = ENGINE[ign.state], lights = ign.lightLevel() > 0, radio = cars.radio[i] ?? '';
+      const d = driver ?? -1, engine = ENGINE[ign.state], lights = ign.lightLevel() > 0, radio = cars.radioOf(i) ?? '';
       if (e.driver !== d) e.driver = d;
       if (e.engine !== engine) e.engine = engine;
       if (e.lights !== lights) e.lights = lights;
       if (e.radio !== radio) e.radio = radio;
-      if (fresh || !v || v.chassis.isSleeping()) setPose(e, v ? v.pose() : cars.poses[i]!);
+      if (fresh || !v || v.chassis.isSleeping()) setPose(e, v ? v.pose() : cars.pose(i)!);
     }
 
     const bikes = sim.bikes, rolling = new Set(bikes.awake());
-    for (let i = 0; i < bikes.poses.length; i++) {
+    for (const key of [...state.bikes.keys()]) if (!bikes.has(Number(key))) state.bikes.delete(key);
+    for (const i of bikes.ids()) {
       const key = String(i);
-      const rider = bikes.rider[i] ?? null;
+      const rider = bikes.riderOf(i);
       if (rider === null && !bikes.isMoved(i)) {
         if (state.bikes.has(key)) state.bikes.delete(key);
         continue;
@@ -438,7 +441,7 @@ export abstract class NippesRoom extends Room<{ state: NippesState }> {
       const r = rider ?? -1;
       if (e.rider !== r) e.rider = r;
       if (fresh || (rider === null && !rolling.has(i))) {
-        const p = bikes.poses[i]!;
+        const p = bikes.pose(i)!;
         for (const k of ['x', 'y', 'z', 'heading'] as const) if (e[k] !== p[k]) e[k] = p[k];
         const fall = fallOf(p);
         if (e.fall !== fall) e.fall = fall;
@@ -452,7 +455,7 @@ export abstract class NippesRoom extends Room<{ state: NippesState }> {
       lying.add(key);
       let e = state.lamps.get(key);
       if (!e) state.lamps.set(key, (e = new LampState()));
-      setPose(e, sim.props.lampPose(i));
+      setPose(e, sim.props.lampPose(i)!);
     }
     for (const key of [...state.lamps.keys()]) if (!lying.has(key)) state.lamps.delete(key);
   }

@@ -243,7 +243,7 @@ describe.skipIf(!haveAssets)('nippes room', () => {
   const teleport = (r: Room, x: number, z: number) => r.send('devTeleport', { x, z });
   /** Position beside car 0 (right side, 2 m) so that `use` enters it. */
   const besideCar = (side: number) => {
-    const pose = srv.room.sim.cars.vehicle(0)?.pose() ?? srv.room.sim.cars.poses[0]!;
+    const pose = srv.room.sim.cars.vehicle(0)?.pose() ?? srv.room.sim.cars.pose(0)!;
     const h = headingOf(pose);
     return { pose, h, x: pose.x + Math.cos(h) * side, z: pose.z - Math.sin(h) * side };
   };
@@ -276,7 +276,7 @@ describe.skipIf(!haveAssets)('nippes room', () => {
     pb.stop();
     const modes = [slotOf(a), slotOf(b)].map((s) => srv.room.sim.player(s).mode);
     expect(modes.filter((m) => m === 'drive')).toHaveLength(1);
-    expect(srv.room.sim.cars.driver[0]).not.toBeNull();
+    expect(srv.room.sim.cars.driverOf(0)).not.toBeNull();
     await leaveAll();
   });
 
@@ -285,15 +285,16 @@ describe.skipIf(!haveAssets)('nippes room', () => {
    * and the points 1 m left/right of it.
    */
   const lonelyBike = () => {
-    const sim = srv.room.sim, sp = sim.bikes.poses[0]!;
+    const sim = srv.room.sim, sp = sim.bikes.pose(0)!;
     let best = -1, bestD = Infinity;
-    sim.bikes.poses.forEach((b, i) => {
-      if (sim.bikes.rider[i] !== null || sim.cars.poses.some((c) => Math.hypot(c.x - b.x, c.z - b.z) < 6)) return;
-      if (sim.bikes.poses.some((o, j) => j !== i && Math.hypot(o.x - b.x, o.z - b.z) < 4)) return;
+    for (const i of sim.bikes.ids()) {
+      const b = sim.bikes.pose(i)!;
+      if (sim.bikes.riderOf(i) !== null || sim.cars.ids().some((c) => Math.hypot(sim.cars.pose(c)!.x - b.x, sim.cars.pose(c)!.z - b.z) < 6)) continue;
+      if (sim.bikes.ids().some((j) => j !== i && Math.hypot(sim.bikes.pose(j)!.x - b.x, sim.bikes.pose(j)!.z - b.z) < 4)) continue;
       const d = Math.hypot(b.x - sp.x, b.z - sp.z);
       if (d < bestD) [best, bestD] = [i, d];
-    });
-    const b = sim.bikes.poses[best]!;
+    }
+    const b = sim.bikes.pose(best)!;
     const lx = Math.cos(b.heading), lz = -Math.sin(b.heading);
     return { id: best, left: { x: b.x + lx, z: b.z + lz }, right: { x: b.x - lx, z: b.z - lz } };
   };
@@ -313,7 +314,7 @@ describe.skipIf(!haveAssets)('nippes room', () => {
     const modes = slots.map((s) => srv.room.sim.player(s).mode);
     expect(modes.filter((m) => m === 'ride')).toHaveLength(1);
     const rider = slots[modes.indexOf('ride')]!;
-    expect(srv.room.sim.bikes.rider[bike.id]).toBe(rider);
+    expect(srv.room.sim.bikes.riderOf(bike.id)).toBe(rider);
     const [riderRoom, otherWatch, riderWatch] = rider === slots[0] ? [a, wb, wa] : [b, wa, wb];
     // the rider's own snapshot says ride on that bike; the other one sees a rider entry and the slow state
     await until(() => riderWatch.last?.own.mode === 3 && otherWatch.last!.riders.length === 1);
@@ -385,7 +386,7 @@ describe.skipIf(!haveAssets)('nippes room', () => {
     hardClose(a);
     await sleep(1200);
     expect(srv.room.sim.player(slot).mode).toBe('drive');
-    expect(srv.room.sim.cars.driver[0]).toBe(slot);
+    expect(srv.room.sim.cars.driverOf(0)).toBe(slot);
     const a2 = await client().reconnect(token);
     open.push(a2);
     const w = watch(a2);
@@ -393,7 +394,7 @@ describe.skipIf(!haveAssets)('nippes room', () => {
     expect(slotOf(a2)).toBe(slot);
     expect(w.last!.own.mode).toBe(1);
     expect(w.last!.own.carId).toBe(0);
-    expect(srv.room.sim.cars.driver[0]).toBe(slot);
+    expect(srv.room.sim.cars.driverOf(0)).toBe(slot);
     await leaveAll();
   }, 20_000);
 
@@ -412,7 +413,7 @@ describe.skipIf(!haveAssets)('nippes room', () => {
     await sleep(1500);
     expect(srv.room.sim.hasPlayer(slot)).toBe(true);
     await until(() => !srv.room.sim.hasPlayer(slot), 5000);
-    expect(srv.room.sim.cars.driver[0]).toBeNull();
+    expect(srv.room.sim.cars.driverOf(0)).toBeNull();
     await until(() => srv.room.clients.length === 0);
   }, 20_000);
 

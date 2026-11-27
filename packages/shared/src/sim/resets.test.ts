@@ -49,7 +49,7 @@ describe('idle resets', () => {
     const sim = await WorldSim.create(fixtureAssets());
     sim.addPlayer(1, { x: 0, z: 90 }); // 50 m from car 3 at (0, 40)
     run(sim, 2);
-    const home = { ...sim.cars.poses[3]! };
+    const home = { ...sim.cars.pose(3)! };
     expect(sim.cars.isMoved(3)).toBe(false);
     sim.cars.vehicle(3)!.chassis.setTranslation({ x: 3, y: home.y + 0.1, z: 40 }, true);
     run(sim, 600);

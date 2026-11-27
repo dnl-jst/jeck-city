@@ -62,7 +62,7 @@ export class Proxies {
   setBikes(poses: ReadonlyMap<number, BikePose>, skip: (i: number) => boolean, rest?: (i: number) => BikePose | null): void {
     for (const i of [...this.bikes.following()]) {
       if (poses.has(i) || skip(i)) continue;
-      this.bikes.release(i, rest?.(i) ?? this.bikes.poses[i]!);
+      this.bikes.release(i, rest?.(i) ?? this.bikes.pose(i)!);
     }
     for (const [i, pose] of poses) if (!skip(i)) this.bikes.follow(i, pose);
   }

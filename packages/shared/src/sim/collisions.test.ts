@@ -66,7 +66,7 @@ describe('people and cars', () => {
     expect(ev.filter((e) => e.t === 'knock')).toEqual([]);
     expect(sim.player(1).mode).toBe('walk');
     // ahead of the bumper, outside the chassis
-    const c = sim.cars.poses[0]!, p = sim.player(1).pos;
+    const c = sim.cars.pose(0)!, p = sim.player(1).pos;
     expect(p.z).toBeGreaterThan(c.z + TUNING.vehicle.length / 2 - 0.1);
   }, 30_000);
 
@@ -79,7 +79,7 @@ describe('people and cars', () => {
     for (let t = 0; t < 150; t++) {
       launch(sim, kmh(5));
       sim.step(new Map());
-      const p = sim.player(1).pos, c = sim.cars.poses[0]!;
+      const p = sim.player(1).pos, c = sim.cars.pose(0)!;
       expect(Math.hypot(p.x - prev.x, p.z - prev.z)).toBeLessThan(0.55);
       const inside = Math.abs(p.x - c.x) < V.width / 2 && Math.abs(p.z - c.z) < V.length / 2;
       expect(inside).toBe(false);
@@ -127,7 +127,7 @@ describe('people and cars', () => {
     const ev = sim.step(new Map([[1, { ...N, use: true }]]));
     expect(ev.some((e) => e.t === 'enter')).toBe(false);
     expect(sim.player(1).mode).toBe('down');
-    expect(sim.cars.driver[0]).toBeNull();
+    expect(sim.cars.driverOf(0)).toBeNull();
     sim.step(new Map()); // E released
     for (let t = 0; t < 70; t++) sim.step(new Map());
     // (whichever seat is behind the door they lie at)

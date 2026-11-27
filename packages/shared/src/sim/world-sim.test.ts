@@ -66,7 +66,7 @@ for (const [name, assets, skip] of worlds) {
       const a = await assets();
       const sim = await create(a);
       const car = pickCar(a);
-      sim.addPlayer(1, leftOf(sim.cars.poses[car]!, 2.5));
+      sim.addPlayer(1, leftOf(sim.cars.pose(car)!, 2.5));
       run(sim, 10);
       return { sim, car };
     }
@@ -87,7 +87,7 @@ for (const [name, assets, skip] of worlds) {
       expect(ev).toContainEqual({ t: 'enter', id: 1, car, seat: 0 });
       expect(sim.player(1).mode).toBe('drive');
       expect(sim.player(1).carId).toBe(car);
-      expect(sim.cars.driver[car]).toBe(1);
+      expect(sim.cars.driverOf(car)).toBe(1);
       // E held: still one action
       ev = run(sim, 5, () => new Map([[1, USE]]));
       expect(sim.player(1).mode).toBe('drive');
@@ -97,35 +97,35 @@ for (const [name, assets, skip] of worlds) {
       ev = sim.step(new Map([[1, USE]]));
       expect(ev).toContainEqual({ t: 'exit', id: 1, car, seat: 0 });
       expect(sim.player(1).mode).toBe('walk');
-      expect(sim.cars.driver[car]).toBeNull();
+      expect(sim.cars.driverOf(car)).toBeNull();
       expect(sim.ignition(car).state).toBe('off');
       run(sim, 30);
       const p = sim.player(1);
       expect(p.char.grounded).toBe(true);
-      expect(dist(p.pos, sim.cars.poses[car]!)).toBeLessThan(3.2);
+      expect(dist(p.pos, sim.cars.pose(car)!)).toBeLessThan(3.2);
     }, WHOLE_CITY_TIMEOUT);
 
     test('throttle is dead until running', async () => {
       const { sim, car } = await nextToCar();
       sim.step(new Map([[1, USE]]));
-      const start = { ...sim.cars.poses[car]! };
+      const start = { ...sim.cars.pose(car)! };
       run(sim, 49, () => new Map([[1, GAS]]));
       expect(sim.player(1).engine).toBe('starting');
-      expect(dist(sim.cars.poses[car]!, start)).toBeLessThan(0.05);
+      expect(dist(sim.cars.pose(car)!, start)).toBeLessThan(0.05);
     }, WHOLE_CITY_TIMEOUT);
 
     test('same-tick enter: lower queue order wins', async () => {
       const a = await assets();
       const sim = await create(a);
       const car = pickCar(a);
-      sim.addPlayer(1, leftOf(sim.cars.poses[car]!, 2.5));
-      sim.addPlayer(2, leftOf(sim.cars.poses[car]!, 2, 1.2));
+      sim.addPlayer(1, leftOf(sim.cars.pose(car)!, 2.5));
+      sim.addPlayer(2, leftOf(sim.cars.pose(car)!, 2, 1.2));
       run(sim, 10);
       // player 2 arrived first and stands at the driver's door: the driver; player 1 gets another seat, or none in a full car
       const ev = sim.step(new Map([[2, USE], [1, USE]]));
       expect(ev).toContainEqual({ t: 'enter', id: 2, car, seat: 0 });
       expect(sim.player(2).mode).toBe('drive');
-      expect(sim.cars.driver[car]).toBe(2);
+      expect(sim.cars.driverOf(car)).toBe(2);
       expect(sim.player(1).mode).not.toBe('drive');
     }, WHOLE_CITY_TIMEOUT);
 
@@ -134,21 +134,21 @@ for (const [name, assets, skip] of worlds) {
       sim.step(new Map([[1, USE]]));
       run(sim, STARTED);
       sim.setRadio(1, 'einslive');
-      expect(sim.cars.radio[car]).toBe('einslive');
+      expect(sim.cars.radioOf(car)).toBe('einslive');
       sim.removePlayer(1);
       expect([...sim.players()]).toEqual([]);
-      expect(sim.cars.driver[car]).toBeNull();
-      expect(sim.cars.radio[car]).toBeNull();
+      expect(sim.cars.driverOf(car)).toBeNull();
+      expect(sim.cars.radioOf(car)).toBeNull();
       expect(sim.ignition(car).state).toBe('off');
-      sim.addPlayer(3, leftOf(sim.cars.poses[car]!, 2.5));
+      sim.addPlayer(3, leftOf(sim.cars.pose(car)!, 2.5));
       run(sim, 10);
       expect(sim.step(new Map([[3, USE]]))).toContainEqual({ t: 'enter', id: 3, car, seat: 0 });
     }, WHOLE_CITY_TIMEOUT);
 
     /** Where one stands to get into seat `seat` of `car` (world). */
     const doorOf = (sim: WorldSim, car: number, seat: number) => {
-      const c = sim.cars.poses[car]!;
-      return fromCarPoint({ x: c.x, z: c.z, heading: headingOf(c) }, standPoint(CAR_SEATS[sim.cars.types[car]!], seat));
+      const c = sim.cars.pose(car)!;
+      return fromCarPoint({ x: c.x, z: c.z, heading: headingOf(c) }, standPoint(CAR_SEATS[sim.cars.typeOf(car)!], seat));
     };
 
     test('passengers: a seat by the door one stands at, riding along, staying when the driver leaves, out on their side', async () => {
@@ -161,10 +161,10 @@ for (const [name, assets, skip] of worlds) {
       // the passenger gets in first: nobody drives, the engine stays off
       expect(sim.step(new Map([[1, USE]]))).toContainEqual({ t: 'enter', id: 1, car, seat: 1 });
       expect(sim.player(1)).toMatchObject({ mode: 'sit', carId: null, pass: { car, seat: 1 } });
-      expect(sim.cars.driver[car]).toBeNull();
+      expect(sim.cars.driverOf(car)).toBeNull();
       run(sim, 200, () => new Map([[1, GAS]]));
       expect(sim.ignition(car).state).toBe('off');
-      expect(dist(sim.cars.poses[car]!, a.manifest.parked[car]!)).toBeLessThan(0.1); // a passenger's throttle does nothing
+      expect(dist(sim.cars.pose(car)!, a.manifest.parked[car]!)).toBeLessThan(0.1); // a passenger's throttle does nothing
       // the driver gets in and drives: the passenger rides along
       expect(sim.step(new Map([[2, USE]]))).toContainEqual({ t: 'enter', id: 2, car, seat: 0 });
       run(sim, STARTED);
@@ -178,12 +178,12 @@ for (const [name, assets, skip] of worlds) {
       // the driver leaves: the passenger stays, the car counts as used
       expect(sim.step(new Map([[2, USE]]))).toContainEqual({ t: 'exit', id: 2, car, seat: 0 });
       run(sim, 5);
-      expect(sim.cars.driver[car]).toBeNull();
+      expect(sim.cars.driverOf(car)).toBeNull();
       expect(sim.cars.occupied(car)).toBe(true);
       expect(sim.player(1).mode).toBe('sit');
       // the passenger gets out on the right
       expect(sim.step(new Map([[1, USE]]))).toContainEqual({ t: 'exit', id: 1, car, seat: 1 });
-      const c = sim.cars.poses[car]!;
+      const c = sim.cars.pose(car)!;
       expect(toCarPoint({ x: c.x, z: c.z, heading: headingOf(c) }, sim.player(1).pos.x, sim.player(1).pos.z).x).toBeLessThan(-1);
       expect(sim.player(1).mode).toBe('walk');
       expect(sim.cars.occupied(car)).toBe(false);
@@ -193,11 +193,11 @@ for (const [name, assets, skip] of worlds) {
       const a = await assets();
       const sim = await create(a);
       const car = pickCar(a);
-      const n = CAR_SEATS[sim.cars.types[car]!].seats.length;
+      const n = CAR_SEATS[sim.cars.typeOf(car)!].seats.length;
       for (let s = 0; s < n; s++) sim.addPlayer(s + 1, doorOf(sim, car, s));
       run(sim, 10);
       for (let s = 0; s < n; s++) expect(sim.step(new Map([[s + 1, USE]]))).toContainEqual({ t: 'enter', id: s + 1, car, seat: s });
-      sim.addPlayer(9, leftOf(sim.cars.poses[car]!, 2.4));
+      sim.addPlayer(9, leftOf(sim.cars.pose(car)!, 2.4));
       run(sim, 10);
       expect(sim.step(new Map([[9, USE]]))).toContainEqual({ t: 'enterDenied', id: 9 });
       run(sim, 3);
@@ -241,7 +241,7 @@ for (const [name, assets, skip] of worlds) {
       const car = pickCar(a);
       const play = async () => {
         const sim = await create(a);
-        const c = sim.cars.poses[car]!;
+        const c = sim.cars.pose(car)!;
         sim.addPlayer(1, leftOf(c, 2.5));
         sim.addPlayer(2);
         // player 1 walks into the car's side (yaw towards it), gets in after 5 s and drives a curve; player 2 strolls
@@ -259,7 +259,7 @@ for (const [name, assets, skip] of worlds) {
         const p = s1.player(id).pos, q = s2.player(id).pos;
         expect(Math.hypot(p.x - q.x, p.y - q.y, p.z - q.z)).toBeLessThan(1e-6);
       }
-      expect(dist(s1.cars.poses[car]!, a.manifest.parked[car]!)).toBeGreaterThan(5); // it really drove
+      expect(dist(s1.cars.pose(car)!, a.manifest.parked[car]!)).toBeGreaterThan(5); // it really drove
     }, WHOLE_CITY_TIMEOUT);
   });
 }
