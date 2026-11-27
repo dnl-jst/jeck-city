@@ -1,7 +1,7 @@
 // Usage: node scripts/make-announcements.mjs <piper-binary> <voice.onnx>
 // Makes the trains' announcements with a local text-to-speech program (Piper, https://github.com/rhasspy/piper, and one
 // of its German voice models): "Nächster Halt" once, then one clip per station name of the built world
-// (apps/client/public/world/manifest.json, transit.stations) and the end-of-line announcement, as Ogg Vorbis in
+// (apps/client/public/world/manifest3.json, transit.stations) and the end-of-line announcement, as Ogg Vorbis in
 // apps/client/public/audio/stops/, with index.json mapping station name → file. The game plays the prefix and then the
 // station's clip (GameAudio.announceStop); without these files it falls back to the browser's speech synthesis.
 // Needs ffmpeg. Run again when stations are added.
@@ -18,7 +18,7 @@ if (!piper || !voice) {
 }
 const root = fileURLToPath(new URL('..', import.meta.url));
 const out = join(root, 'apps/client/public/audio/stops');
-const manifest = JSON.parse(readFileSync(join(root, 'apps/client/public/world/manifest.json'), 'utf8'));
+const manifest = JSON.parse(readFileSync(join(root, 'apps/client/public/world/manifest3.json'), 'utf8'));
 const stations = [...new Set((manifest.transit?.stations ?? []).map((s) => s.name))].sort((a, b) => a.localeCompare(b, 'de'));
 if (stations.length === 0) throw new Error('the world has no transit stations (run the pipeline first)');
 

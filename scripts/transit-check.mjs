@@ -7,6 +7,7 @@
 // Saves stills into shotsDir when given.
 import { chromium } from 'playwright';
 import { browserArgs } from './browser-args.mjs';
+import { openWorld } from './world-read.mjs';
 
 const base = process.argv[2] ?? 'http://localhost:5173/';
 const shots = process.argv[3];
@@ -17,9 +18,7 @@ const browser = await chromium.launch({ args: browserArgs });
 try {
   const page = await browser.newPage({ viewport: { width: 1280, height: 720 } });
   page.on('pageerror', (e) => console.error(`[page error] ${e.message}`));
-  const origin = new URL(base).origin;
-  const manifest = await (await fetch(`${origin}/world/manifest.json`)).json();
-  const transit = manifest.transit;
+  const transit = (await openWorld(base)).manifest.transit;
   if (!transit) throw new Error('the world has no transit');
   const station = transit.stations[stationIndex];
   // the stairwell nearest to the station: its ring runs up one side (bottom → top) and down the other

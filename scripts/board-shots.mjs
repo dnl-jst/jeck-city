@@ -6,6 +6,7 @@ import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { chromium } from 'playwright';
 import { browserArgs } from './browser-args.mjs';
+import { openWorld } from './world-read.mjs';
 
 const args = process.argv.slice(2);
 const [base, outDir] = args.filter((a) => !a.startsWith('--'));
@@ -15,11 +16,11 @@ if (!base || !outDir) {
   console.error('usage: node scripts/board-shots.mjs <baseUrl> <outDir> [--type=<n>] [--time=HH:MM]');
   process.exit(2);
 }
-const { parked, bikes } = await fetch(new URL('/world/manifest.json', base)).then((r) => r.json());
+const w = await openWorld(base);
 const bright = (c) => Math.max(c.color >> 16, (c.color >> 8) & 255, c.color & 255) > 150;
-// room on both sides and ahead: no other parked car within 6 m, no bike within 8 m
-const free = (c) => parked.every((o) => o === c || Math.hypot(o.x - c.x, o.z - c.z) > 6) && bikes.every((k) => Math.hypot(k.x - c.x, k.z - c.z) > 8);
-const car = parked.find((c) => c.type === type && bright(c) && free(c)) ?? parked.find((c) => c.type === type && free(c));
+// room on both sides and ahead: no other parked car within 6 m, no bike within 8 m (nearest the spawn: world-read.mjs)
+const free = (c, { parked, bikes }) => parked.every((o) => o.id === c.id || Math.hypot(o.x - c.x, o.z - c.z) > 6) && bikes.every((k) => Math.hypot(k.x - c.x, k.z - c.z) > 8);
+const car = await w.find('car', (c, near) => c.type === type && bright(c) && free(c, near)) ?? await w.find('car', (c, near) => c.type === type && free(c, near));
 if (!car) throw new Error(`no free-standing parked car of type ${type}`);
 const left = { x: Math.cos(car.heading), z: -Math.sin(car.heading) };
 const side = args.includes('--driver') ? 1 : -1; // which side the figure starts on: the driver's, or the passenger's

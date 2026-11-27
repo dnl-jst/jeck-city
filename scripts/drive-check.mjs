@@ -9,6 +9,7 @@
 // (night) and radio-wheel.png (open wheel) into shotsDir when given.
 import { chromium } from 'playwright';
 import { browserArgs } from './browser-args.mjs';
+import { openWorld } from './world-read.mjs';
 
 const base = process.argv[2] ?? 'http://localhost:5173/';
 const shots = process.argv[3];
@@ -19,19 +20,10 @@ const HANG_MS = 15 * 60_000;
 const STALL_MS = 10_000;
 const STEPS = { enter: 300, engine: 300, wheel: 300, away12: 900, away30: 1200, stop: 900, exit: 300 };
 
-/** The car to drive and the start beside it (manifest read once, in Node). */
+/** The car to drive and the start beside it (the tiles around the spawn read once, in Node: world-read.mjs). */
 async function pickCar() {
-  const { spawn, parked, bikes } = await fetch(new URL('/world/manifest.json', base)).then((r) => r.json());
-  // no bike within 8 m (with a bike in reach, E enters the one the figure faces) and no other parked car in the 45 m
-  // ahead of it (driving W straight on must not end behind a bumper)
-  const clearAhead = (c) => parked.every((o) => {
-    if (o === c) return true;
-    const dx = o.x - c.x, dz = o.z - c.z;
-    const along = dx * Math.sin(c.heading) + dz * Math.cos(c.heading), side = dx * Math.cos(c.heading) - dz * Math.sin(c.heading);
-    return !(along > -3 && along < 45 && Math.abs(side) < 3);
-  });
-  const car = parked.filter((c) => bikes.every((k) => Math.hypot(k.x - c.x, k.z - c.z) > 8) && clearAhead(c))
-    .map((c) => ({ ...c, d: Math.hypot(c.x - spawn.x, c.z - spawn.z) })).sort((p, q) => p.d - q.d)[0];
+  // no bike within 8 m and a clear road ahead, nearest to the spawn
+  const car = await (await openWorld(base)).clearCar();
   if (!car) throw new Error('no parked car with a clear road ahead');
   return { car, start: { x: car.x + Math.cos(car.heading) * 1.5, z: car.z - Math.sin(car.heading) * 1.5 } };
 }

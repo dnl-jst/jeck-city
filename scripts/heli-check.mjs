@@ -7,6 +7,7 @@
 // Saves heli-parked.png, heli-hover.png and heli-flight.png into shotsDir when given.
 import { chromium } from 'playwright';
 import { browserArgs } from './browser-args.mjs';
+import { openWorld } from './world-read.mjs';
 
 const online = process.argv.includes('--online');
 const args = process.argv.slice(2).filter((a) => !a.startsWith('--'));
@@ -15,9 +16,9 @@ const shots = args[1];
 const HANG_MS = 10 * 60_000;
 const HELI_TYPE = 4; // index of 'heli' in CAR_TYPES
 
-const { parked } = await fetch(new URL('/world/manifest.json', base)).then((r) => r.json());
-const heli = parked.find((c) => c.type === HELI_TYPE);
-if (!heli) throw new Error('no helicopter in the manifest (run `npm run ship-cars`)');
+// the helicopter nearest the spawn (the tiles read outward from there: world-read.mjs)
+const heli = await (await openWorld(base)).find('car', (c) => c.type === HELI_TYPE);
+if (!heli) throw new Error('no helicopter in the world (run `npm run ship-cars`)');
 // 2.2 m to its left, beside the pilot's door
 const start = { x: heli.x + Math.cos(heli.heading) * 2.2, z: heli.z - Math.sin(heli.heading) * 2.2 };
 console.log(`helicopter at (${heli.x}, ${heli.z}); starting beside it`);

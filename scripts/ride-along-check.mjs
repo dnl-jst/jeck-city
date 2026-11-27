@@ -8,6 +8,7 @@ import { mkdir } from 'node:fs/promises';
 import { join as joinPath } from 'node:path';
 import { chromium } from 'playwright';
 import { browserArgs } from './browser-args.mjs';
+import { openWorld } from './world-read.mjs';
 
 const args = process.argv.slice(2).filter((a) => !a.startsWith('--'));
 const base = args[0] ?? 'http://localhost:5173/';
@@ -42,15 +43,8 @@ try {
   const a = await join(browser, 'Check A'), b = await join(browser, 'Check B');
   await until(a, () => window.__nnState().players >= 2, null, 'does not see the other player'); // (somebody else may be on the server too)
   if (!(await a.page.evaluate(() => typeof window.__nnConn === 'function'))) throw new Error('needs a dev-mode server (teleport)');
-  const { parked, bikes, spawn } = await a.page.evaluate(() => fetch('/world/manifest.json').then((r) => r.json()));
-  const clearAhead = (c) => parked.every((o) => {
-    if (o === c) return true;
-    const dx = o.x - c.x, dz = o.z - c.z;
-    const along = dx * Math.sin(c.heading) + dz * Math.cos(c.heading), side = dx * Math.cos(c.heading) - dz * Math.sin(c.heading);
-    return !(along > -3 && along < 45 && Math.abs(side) < 3);
-  });
-  const car = parked.filter((c) => bikes.every((k) => Math.hypot(k.x - c.x, k.z - c.z) > 8) && clearAhead(c))
-    .map((c) => ({ ...c, d: Math.hypot(c.x - spawn.x, c.z - spawn.z) })).sort((p, q) => p.d - q.d)[0];
+  // no bike within 8 m and a clear road ahead, nearest to the spawn (world-read.mjs)
+  const car = await (await openWorld(base)).clearCar();
   if (!car) throw new Error('no parked car with a clear road ahead');
   const left = { x: Math.cos(car.heading), z: -Math.sin(car.heading) };
   const near = (s, [x, z, d]) => Math.hypot(s.x - x, s.z - z) < d;

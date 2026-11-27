@@ -6,6 +6,7 @@
 // bike). Day and night run; saves ride-day.png / ride-night.png into shotsDir when given.
 import { chromium } from 'playwright';
 import { browserArgs } from './browser-args.mjs';
+import { openWorld } from './world-read.mjs';
 
 const base = process.argv[2] ?? 'http://localhost:5173/';
 const shots = process.argv[3];
@@ -42,8 +43,11 @@ async function ride(page, time, shot) {
     return s;
   };
 
-  const { spawn, bikes } = await page.evaluate(() => fetch('/world/manifest.json').then((r) => r.json()));
-  const lj = bikes[0];
+  // the spawn's Long John (manifest3.json's spawnBike, from its tile: world-read.mjs)
+  const w = await openWorld(base);
+  const spawn = w.manifest.spawn;
+  if (w.manifest.spawnBike === null) throw new Error('the world has no spawn bike');
+  const lj = await w.bike(w.manifest.spawnBike);
   const d = Math.hypot(lj.x - spawn.x, lj.z - spawn.z);
   console.log(`${time}: spawn Long John (${lj.x}, ${lj.z}), type ${lj.type}, ${d.toFixed(2)} m from the spawn`);
   if (lj.type !== 3 || d > 3) throw new Error('no Long John within 3 m of the spawn');
