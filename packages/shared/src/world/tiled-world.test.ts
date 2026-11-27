@@ -1,0 +1,176 @@
+import { describe, expect, test } from 'vitest';
+import type { WorldManifestV3 } from '../assets/manifest';
+import { heightAt, type TerrainGrid } from '../assets/terrain';
+import { NO_CITY, synthTerrain, tilesOf } from '../physics/seam.test-util';
+import { createPhysicsWorld, type PhysicsWorld } from '../physics/world';
+import type { ChunkEntry } from './directory';
+import { chunkPieces, prepareCollision } from './prepare';
+import { syntheticMesh } from './prepare.test-util';
+import { simTileFile, type SimTile, type TileObjects } from './simtile';
+import { memorySource, type TileSource } from './source';
+import { TiledWorld } from './tiled-world';
+
+const NONE: TileObjects = { lamps: [], trees: [], parked: [], bikes: [], racks: [], shops: [], tramStops: [] };
+
+/**
+ * The synthetic terrain (x −400..400, z −200..400) cut into its 12 tiles, with the synthetic city mesh's pieces, plus
+ * chunk 3_3 beyond the terrain (0 × 0, one lamp). Boundary: a ring around x ±390, z −190..390 with terrain heights.
+ */
+function synthWorld(): { manifest: WorldManifestV3; tiles: SimTile[]; t: TerrainGrid } {
+  const t = synthTerrain();
+  const m = syntheticMesh();
+  const prep = prepareCollision(m.vertices, m.indices);
+  const tiles: SimTile[] = tilesOf(t).map(({ ix, iz, terrain }) => {
+    const c = chunkPieces(prep, ix, iz);
+    return { ix, iz, terrain, pieces: c.pieces, vertices: c.vertices, objects: NONE };
+  });
+  tiles.push({ ix: 3, iz: 3, terrain: { x0: 600, z0: 600, cols: 0, rows: 0, datum: 0, heights: new Float32Array(0) }, pieces: [], vertices: new Float32Array(0), objects: { ...NONE, lamps: [{ x: 650, y: 3, z: 650 }] } });
+  const chunks: ChunkEntry[] = tiles.map((x) => ({
+    key: `${x.ix}_${x.iz}`, ix: x.ix, iz: x.iz, glb: null, sim: { file: simTileFile(x.ix, x.iz), bytes: 0 }, cars: 0, bikes: 0, lamps: x.objects.lamps.length,
+  })).sort((a, b) => a.iz - b.iz || a.ix - b.ix);
+  const ring: [number, number][] = [[-390, -190], [390, -190], [390, 390], [-390, 390]];
+  const manifest: WorldManifestV3 = {
+    version: 3, origin: { e: 0, n: 0 }, chunkSize: 200, chunks, spawn: { x: 0, y: 0, z: 0, heading: 0 }, spawnBike: null,
+    boundary: ring.map(([x, z]) => [x, heightAt(t, x, z), z]), carModels: [], models: [], bikeModels: [], rackModels: [], characterModels: [],
+    datum: 0, farGroundY: 0, mapTiles: { size: 1000, tiles: [], overview: { file: 'map_overview.json', bytes: 0 } }, attribution: '',
+  };
+  return { manifest, tiles, t };
+}
+
+const colliders = (pw: PhysicsWorld): number => {
+  let n = 0;
+  pw.world.forEachCollider(() => n++);
+  return n;
+};
+
+async function world(source?: (tiles: SimTile[]) => TileSource): Promise<{ pw: PhysicsWorld; tw: TiledWorld; tiles: SimTile[]; t: TerrainGrid; events: string[] }> {
+  const { manifest, tiles, t } = synthWorld();
+  const pw = await createPhysicsWorld(NO_CITY);
+  const tw = TiledWorld.create(pw, manifest, source ? source(tiles) : memorySource(tiles));
+  const events: string[] = [];
+  tw.onChunk = (key, added, tile) => {
+    events.push(`${added ? 'add' : 'del'} ${key}`);
+    if (added) expect(tile && `${tile.ix}_${tile.iz}`).toBe(key);
+  };
+  return { pw, tw, tiles, t, events };
+}
+
+/** First surface below (x, 50, z) (any collider), or null. */
+function rayDown(pw: PhysicsWorld, x: number, z: number): number | null {
+  const R = pw.rapier;
+  const hit = pw.world.castRay(new R.Ray({ x, y: 50, z }, { x: 0, y: -1, z: 0 }), 100, true);
+  return hit ? 50 - hit.timeOfImpact : null;
+}
+
+describe('TiledWorld', () => {
+  test('addChunk builds the field and one trimesh per piece; removeChunk takes them out again', async () => {
+    const { pw, tw, tiles, events } = await world();
+    const start = colliders(pw);
+    const tile = tiles.find((x) => x.ix === 0 && x.iz === 0)!;
+    expect(tile.pieces.length).toBeGreaterThan(1);
+    tw.addChunk(tile);
+    expect(tw.loaded('0_0')).toBe(true);
+    expect(tw.loadedAt(10, 10)).toBe(true);
+    expect(tw.loadedAt(-10, 10)).toBe(false);
+    expect(tw.fields.has(0, 0)).toBe(true);
+    const walls = colliders(pw) - start - 1 - tile.pieces.length;
+    expect(walls).toBe(0); // the boundary does not cross chunk 0_0
+    pw.step();
+    // the city mesh lies at y = 0 over the terrain: a ray finds the higher of the two
+    expect(rayDown(pw, 50.3, 50.7)).toBeCloseTo(Math.max(0, tw.fields.heightAt(50.3, 50.7)), 4);
+    tw.removeChunk('0_0');
+    pw.step();
+    expect(colliders(pw)).toBe(start);
+    expect(tw.loaded('0_0')).toBe(false);
+    expect(rayDown(pw, 50.3, 50.7)).toBeNull();
+    expect(() => tw.addChunk({ ...tile })).not.toThrow();
+    expect(() => tw.addChunk({ ...tile })).toThrow(/0_0/);
+    expect(events).toEqual(['add 0_0', 'del 0_0', 'add 0_0']);
+    pw.world.free();
+  });
+
+  test('boundary walls stand along the ring in loaded chunks: from 1 m below the lowest terrain to far above the highest', async () => {
+    const { pw, tw, tiles, t } = await world();
+    for (const tile of tiles) tw.addChunk(tile);
+    pw.step();
+    const R = pw.rapier;
+    // a ray across the wall at x = 390, at several heights relative to the ground there
+    for (const z of [-150, 0, 199.9, 200, 250, 380]) {
+      const g = heightAt(t, 390, z);
+      for (const dy of [-0.8, 0.5, 30, 300]) {
+        const hit = pw.world.castRay(new R.Ray({ x: 380, y: g + dy, z }, { x: 1, y: 0, z: 0 }), 20, true, undefined, undefined, undefined, undefined, (c) => !pw.terrain!.isField(c.handle));
+        expect(hit, `z ${z} dy ${dy}`).not.toBeNull();
+        expect(380 + hit!.timeOfImpact).toBeCloseTo(390 - 0.2, 2);
+      }
+    }
+    // walls go with their chunk
+    tw.removeChunk('1_0');
+    pw.step();
+    const hit = pw.world.castRay(new R.Ray({ x: 380, y: heightAt(t, 390, 100) + 1, z: 100 }, { x: 1, y: 0, z: 0 }), 20, true);
+    expect(hit).toBeNull();
+    pw.world.free();
+  });
+
+  test('ensure: every chunk within 160 m is loaded when it resolves; up to 260 m as the budget allows, nearest first; beyond 400 m dropped', async () => {
+    const { pw, tw, events } = await world();
+    const p = { x: 100, z: 100 };
+    await tw.ensure([p], 0);
+    // (rect distance from (100, 100): 0_0 0, ±1 neighbours 100 m, diagonals 141 m)
+    for (const k of ['0_0', '-1_0', '1_0', '0_1', '0_-1', '1_1', '-1_1', '1_-1', '-1_-1']) expect(tw.loaded(k), k).toBe(true);
+    expect(tw.loaded('-2_0')).toBe(false); // 300 m
+    expect(tw.ready([p])).toBe(true);
+    // nothing within 260 m beyond: ask from the edge of the loaded block
+    const q = { x: 100, z: 380 };
+    expect(tw.ready([q])).toBe(true);
+    await tw.ensure([q], 0);
+    events.length = 0;
+    const far = { x: -300, z: 100 }; // needs −2_0 (and its neighbours), wants nothing new beyond the terrain
+    expect(tw.ready([far])).toBe(false);
+    await tw.ensure([far], 0);
+    expect(tw.ready([far])).toBe(true);
+    expect(tw.loaded('-2_0')).toBe(true);
+    // 1_* are 500 m from far: dropped
+    expect(tw.loaded('1_0')).toBe(false);
+    expect(events.filter((e) => e.startsWith('del')).sort()).toEqual(['del 1_-1', 'del 1_0', 'del 1_1']);
+    pw.world.free();
+  });
+
+  test('ensure: want chunks are fetched in the background and added nearest first within the budget', async () => {
+    const { pw, tw, events } = await world();
+    const p = { x: -300, z: 100 }; // need: −2_* (≤ 141 m) and −1_* (100 m); want: none on the terrain; 0_* are 300 m
+    await tw.ensure([p], 0);
+    events.length = 0;
+    const q = { x: -230, z: 100 }; // 0_* now 230 m (want), −2_* still need
+    await tw.ensure([q], 0);
+    expect(events).toEqual([]); // budget 0: nothing beyond need
+    await tw.settled();
+    await tw.ensure([q], Infinity);
+    expect(events).toEqual(['add 0_0', 'add 0_-1', 'add 0_1']); // 230 m, then the two at 251 m
+    pw.world.free();
+  });
+
+  test('a tile that fails to load rejects naming the chunk; the world keeps every other chunk complete', async () => {
+    const { pw, tw } = await world((tiles) => {
+      const ok = memorySource(tiles);
+      return { load: (k) => (k === '0_1' ? Promise.reject(new Error('disk on fire')) : ok.load(k)) };
+    });
+    const start = colliders(pw);
+    await expect(tw.ensure([{ x: 100, z: 100 }], 0)).rejects.toThrow(/0_1.*disk on fire/);
+    expect(tw.loaded('0_1')).toBe(false);
+    expect(tw.loaded('0_0')).toBe(true);
+    expect(tw.fields.has(0, 1)).toBe(false);
+    // removing every loaded chunk leaves nothing behind
+    await tw.ensure([], 0);
+    expect(colliders(pw)).toBe(start);
+    pw.world.free();
+  });
+
+  test('loadAll loads every chunk of the directory, also one beyond the terrain (0 × 0 grid)', async () => {
+    const { pw, tw, tiles } = await world();
+    await tw.loadAll();
+    for (const tile of tiles) expect(tw.loaded(`${tile.ix}_${tile.iz}`)).toBe(true);
+    expect(tw.fields.covers(650, 650)).toBe(false);
+    expect(tw.loadedAt(650, 650)).toBe(true);
+    pw.world.free();
+  });
+});

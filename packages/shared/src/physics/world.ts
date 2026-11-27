@@ -169,6 +169,13 @@ export async function createPhysicsWorld(
   const hooks = new Set<() => void>(), after = new Set<() => void>();
   // (rapier.js 0.21 only passes physics hooks on when the step also gets an event queue; auto-drained, nothing reads it)
   let events: RAPIER.EventQueue | null = null;
+  // (the queue is wasm memory of its own: freed with the world, whoever frees it)
+  const freeWorld = world.free.bind(world);
+  world.free = () => {
+    events?.free();
+    events = null;
+    freeWorld();
+  };
   const pw: PhysicsWorld = {
     rapier: RAPIER,
     world,
@@ -367,7 +374,7 @@ export function terrainCollider(t: TerrainGrid): RAPIER.ColliderDesc {
  * it (sampled every 1 m) to boundarySkyHeight above the highest (the visible curtain is only boundaryWallHeight high), so it neither floats nor gets buried.
  */
 function addBoundaryWalls(world: RAPIER.World, body: RAPIER.RigidBody, b: Float32Array, terrain?: TerrainGrid): void {
-  const { boundarySkyHeight: h, boundaryWallThickness: t } = TUNING.world;
+  const h = TUNING.world.boundarySkyHeight;
   const n = b.length / 2;
   for (let i = 0; i < n; i++) {
     const j = (i + 1) % n; // ring is closed: the last point connects back to the first
@@ -375,7 +382,6 @@ function addBoundaryWalls(world: RAPIER.World, body: RAPIER.RigidBody, b: Float3
     const dx = x1 - x0, dz = z1 - z0;
     const len = Math.hypot(dx, dz);
     if (len < 1e-6) continue; // repeated closing point
-    const a = Math.atan2(dx, dz); // rotation about +y that maps local +z onto the edge
     let bottom = 0, height = h;
     if (terrain) {
       let lo = Infinity, hi = -Infinity;
@@ -388,13 +394,21 @@ function addBoundaryWalls(world: RAPIER.World, body: RAPIER.RigidBody, b: Float3
       bottom = lo - 1;
       height = h + (hi - lo) + 1;
     }
-    world.createCollider(
-      RAPIER.ColliderDesc.cuboid(t / 2, height / 2, len / 2 + t / 2) // + t/2 closes the gaps at corners
-        .setTranslation((x0 + x1) / 2, bottom + height / 2, (z0 + z1) / 2)
-        .setRotation({ x: 0, y: Math.sin(a / 2), z: 0, w: Math.cos(a / 2) }),
-      body,
-    );
+    world.createCollider(boundaryWall(x0, z0, x1, z1, bottom, height), body);
   }
+}
+
+/**
+ * The wall along boundary edge (x0, z0)–(x1, z1): a cuboid boundaryWallThickness thick from `bottom` up `height`
+ * (len ≥ 1e-6), half a thickness longer at each end (closes the gaps at corners).
+ */
+export function boundaryWall(x0: number, z0: number, x1: number, z1: number, bottom: number, height: number): RAPIER.ColliderDesc {
+  const t = TUNING.world.boundaryWallThickness;
+  const len = Math.hypot(x1 - x0, z1 - z0);
+  const a = Math.atan2(x1 - x0, z1 - z0); // rotation about +y that maps local +z onto the edge
+  return RAPIER.ColliderDesc.cuboid(t / 2, height / 2, len / 2 + t / 2)
+    .setTranslation((x0 + x1) / 2, bottom + height / 2, (z0 + z1) / 2)
+    .setRotation({ x: 0, y: Math.sin(a / 2), z: 0, w: Math.cos(a / 2) });
 }
 
 /** Returns a function that yields to the event loop once `ms` have passed since the last yield (never without ms). */
