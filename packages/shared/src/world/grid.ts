@@ -43,6 +43,14 @@ export class SpatialGrid<T extends number> {
     const out: T[] = [];
     const c0 = Math.floor((x - r) / this.cell), c1 = Math.floor((x + r) / this.cell);
     const r0 = Math.floor((z - r) / this.cell), r1 = Math.floor((z + r) / this.cell);
+    // a point or radius not finite, or so far out that cx++ no longer counts (a body blown away): every entry, exactly
+    if (!((c1 - c0 + 1) * (r1 - r0 + 1) <= this.cells.size && c0 + 1 > c0 && r0 + 1 > r0)) {
+      for (const [id, e] of this.at) {
+        this.visited++;
+        if (Math.hypot(e.x - x, e.z - z) <= r) out.push(id);
+      }
+      return out.sort((a, b) => a - b);
+    }
     for (let cx = c0; cx <= c1; cx++) {
       for (let cz = r0; cz <= r1; cz++) {
         const s = this.cells.get(cellKey(cx, cz));

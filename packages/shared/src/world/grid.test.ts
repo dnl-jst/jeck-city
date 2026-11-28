@@ -23,6 +23,16 @@ describe('SpatialGrid', () => {
     check(0, 0, 32);
     g.delete(424242); // not in it: no-op
   });
+
+  test('a query from infinitely or absurdly far away, or with NaN, ends and gives what a pass gives', () => {
+    const g = new SpatialGrid<number>(32);
+    g.set(1, 0, 0);
+    g.set(2, 1e300, 5);
+    expect(g.near(Infinity, 0, 150)).toEqual([]);
+    expect(g.near(NaN, 0, 150)).toEqual([]);
+    expect(g.near(1e300, 0, 150)).toEqual([2]);
+    expect(g.near(0, 0, Infinity)).toEqual([1, 2]);
+  });
 });
 
 describe('SortedIds', () => {
