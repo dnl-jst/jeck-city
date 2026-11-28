@@ -1,7 +1,8 @@
 import type RAPIER from '@dimforge/rapier3d-compat';
+import { SortedIds } from '../world/grid';
 import type { TileObjects } from '../world/simtile';
 import { TUNING } from './tuning';
-import { LYING_PROP_GROUPS, onAfterStep, onBeforeStep, PROP_GROUPS, type PhysicsWorld } from './world';
+import { LYING_PROP_GROUPS, onAfterStep, onBeforeStep, PROP_GROUPS, watchBodies, type PhysicsWorld } from './world';
 
 const T = TUNING.props;
 const KMH = 1 / 3.6;
@@ -58,8 +59,15 @@ export class StreetProps {
   private readonly lamps = new Map<number, Lamp>();
   /** Lamps that left their post (knocked over or followed) → their own body (dynamic or kinematic). */
   private readonly bodies = new Map<number, RAPIER.RigidBody>();
-  /** Lamps not standing. */
-  private readonly down = new Set<number>();
+  /** Lamps not standing, ascending. */
+  private readonly down = new SortedIds();
+  /** Own body handle → lamp. */
+  private readonly lampOf = new Map<number, number>();
+  /** Lamps whose body was awake at the last settle pass, and lamps whose body was touched from outside a step since. */
+  private awakeLamps = new Set<number>();
+  private touched = new Set<number>();
+  /** Lamp bodies the last settle pass looked at (diagnostics, tests). */
+  visited = 0;
   /** Collider handle → lamp index, for standing lamps only. */
   private readonly standing = new Map<number, number>();
   private readonly fallen: number[] = [];
@@ -69,6 +77,7 @@ export class StreetProps {
   private readonly drowsy = new Set<RAPIER.RigidBody>();
   private readonly unsubscribe: () => void;
   private readonly unsubscribeAfter: () => void;
+  private readonly unwatch: () => void;
 
   /** No lamps or trees yet, for a world of `count` lamps (ids 0 … count − 1): they come per chunk (addChunk). */
   constructor(private readonly pw: PhysicsWorld, count = 0) {
@@ -79,6 +88,7 @@ export class StreetProps {
       for (const b of this.drowsy) if (b.isValid()) b.sleep();
       this.drowsy.clear();
     });
+    this.unwatch = watchBodies(pw.world, { touched: (h) => { const i = this.lampOf.get(h); if (i !== undefined) this.touched.add(i); } });
   }
 
   /**
@@ -117,6 +127,7 @@ export class StreetProps {
         this.lamps.delete(id);
       } else if (l.body) {
         l.rest = this.lampPose(id)!;
+        this.lampOf.delete(l.body.handle);
         this.pw.world.removeRigidBody(l.body);
         this.bodies.delete(id);
         l.body = null;
@@ -125,9 +136,12 @@ export class StreetProps {
     this.chunks.delete(key);
   }
 
-  /** Ids of the lamps not standing (knocked over, followed, or lying in a chunk not loaded), ascending. */
-  downIds(): number[] {
-    return [...this.down].sort((a, b) => a - b);
+  /**
+   * Ids of the lamps not standing (knocked over, followed, or lying in a chunk not loaded), ascending; kept sorted as
+   * lamps fall and stand up. Changes in place: copy it to go over it while standing lamps up.
+   */
+  downIds(): readonly number[] {
+    return this.down.list;
   }
 
   /** Indices of lamps knocked over since the last call. */
@@ -153,6 +167,7 @@ export class StreetProps {
     if (!l || l.post) return; // standing, or not here
     if (l.body) {
       this.bodies.delete(i);
+      this.lampOf.delete(l.body.handle);
       // (rapier.js rescans every collider wrapper on removeRigidBody, ~15k here: about a millisecond, fine for a rare
       // stand-up)
       this.pw.world.removeRigidBody(l.body);
@@ -203,6 +218,7 @@ export class StreetProps {
   dispose(): void {
     this.unsubscribe();
     this.unsubscribeAfter();
+    this.unwatch();
   }
 
   /** A tree trunk at (x, y, z) (foot on the ground) on the shared body. */
@@ -248,6 +264,8 @@ export class StreetProps {
     const b = world.createRigidBody(desc.setTranslation(pose.x, pose.y, pose.z).setRotation({ x: pose.qx, y: pose.qy, z: pose.qz, w: pose.qw }).setCcdEnabled(true));
     world.createCollider(this.lampCollider().setTranslation(0, T.lampHeight / 2, 0).setCollisionGroups(LYING_PROP_GROUPS), b);
     this.bodies.set(i, b);
+    this.lampOf.set(b.handle, i);
+    this.touched.add(i); // (new: not in the active set before its first step)
     this.lamps.get(i)!.body = b;
     this.down.add(i);
     return b;
@@ -282,11 +300,29 @@ export class StreetProps {
   /**
    * Puts knocked lamps to sleep once they have been nearly still for LAMP_CALM_TICKS: a long post on a triangle mesh
    * keeps jittering just above Rapier's own sleep threshold forever, and a lamp that never sleeps is never "resting".
+   * Looks at the lamp bodies that can be awake: those in Rapier's active set, those touched from outside a step since
+   * (new, woken, retyped: not in the active set yet) and those awake at the last pass (one asleep now gets calm 0, as a
+   * pass over every lamp body gives it). A body asleep at two passes in a row has calm 0 already and is left out.
    */
   private settle(): void {
-    for (const [i, b] of this.bodies) {
+    const look = this.touched;
+    this.touched = new Set();
+    for (const i of this.awakeLamps) look.add(i);
+    if (this.bodies.size > 0) {
+      this.pw.world.forEachActiveRigidBody((b) => {
+        const i = this.lampOf.get(b.handle);
+        if (i !== undefined) look.add(i);
+      });
+    }
+    this.awakeLamps = new Set();
+    this.visited = 0;
+    for (const i of look) {
+      const b = this.bodies.get(i);
+      if (!b) continue;
+      this.visited++;
       const lamp = this.lamps.get(i)!;
       if (!b.isDynamic() || b.isSleeping()) { lamp.calm = 0; continue; }
+      this.awakeLamps.add(i);
       if (++lamp.age === LAMP_DAMP_AFTER) {
         // a post on flat ground has no friction about its axis: undamped it rolls (and is streamed) for minutes
         b.setLinearDamping(T.lampLinearDamping);

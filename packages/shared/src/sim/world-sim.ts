@@ -117,6 +117,8 @@ const FACE_RATE = 12;
 const FACE_MIN_SPEED = 0.2;
 /** A rider's bell rings at most once per this many ticks (0.25 s). */
 const BELL_EVERY = 15;
+/** The spawn test's car footprint (plus a capsule radius) lies within this distance (m) of the car's centre. */
+const SPAWN_CAR_REACH = Math.max(...Object.values(CAR_SPECS).map((c) => Math.hypot(c.length / 2 + TUNING.character.radius + 0.1, c.width / 2 + TUNING.character.radius + 0.1)));
 
 /** m/s: the fastest the own figure or vehicle moves (the helicopter; cars, bikes and running are slower). */
 export const FASTEST_SPEED = Math.max(
@@ -630,9 +632,17 @@ export class WorldSim {
     return this.props.isResting(i) ? 'lying' : 'tipping';
   }
 
-  /** Ids of the lamps that are not standing, ascending. */
-  lampsDown(): number[] {
+  /** Ids of the lamps that are not standing, ascending (kept sorted; changes in place: see StreetProps.downIds). */
+  lampsDown(): readonly number[] {
     return this.props.downIds();
+  }
+
+  /**
+   * The displaced objects, ascending: cars occupied, followed or moved; bikes ridden, followed, moved or fallen; lamps
+   * not standing. Kept as they change (no pass over the world); the arrays change in place.
+   */
+  displaced(): { cars: readonly number[]; bikes: readonly number[]; lamps: readonly number[] } {
+    return { cars: this.cars.displaced(), bikes: this.bikes.displaced(), lamps: this.props.downIds() };
   }
 
   /** Test hook: advances the tick counter (which the idle resets run on) by n without stepping any physics. */
@@ -656,7 +666,8 @@ export class WorldSim {
       if (p && Math.hypot(p.x - x, p.z - z) < SPAWN_PERSON_GAP) return true;
     }
     const r = TUNING.character.radius + 0.1;
-    for (const i of this.cars.ids()) {
+    // (a car whose footprint the spot touches has its centre within SPAWN_CAR_REACH)
+    for (const i of this.cars.near(x, z, SPAWN_CAR_REACH)) {
       const c = this.cars.pose(i)!, V = CAR_SPECS[this.cars.typeOf(i)!];
       const dx = x - c.x, dz = z - c.z;
       if (Math.abs(dx) > V.length || Math.abs(dz) > V.length) continue;
@@ -816,7 +827,7 @@ export class WorldSim {
   private getIn(id: PlayerId, pl: Player, ev: SimEvent[]): void {
     if (pl.char.isDown()) return; // knocked down: no getting into a car
     const pos = pl.char.position();
-    const candidates = this.cars.candidates();
+    const candidates = this.cars.candidates(pos, ENTER_MAX_DIST);
     const car = nearestEnterableCar(pos, candidates, ENTER_MAX_DIST);
     // a car and a bike in reach: the one the figure faces
     const bike = this.bikes.nearestMountable(pos);

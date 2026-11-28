@@ -51,7 +51,7 @@ describe('car pool (fixture tiles)', () => {
     const { pw, cars, id } = await pool();
     const v = cars.enter(id(0), 7);
     expect(cars.driverOf(id(0))).toBe(7);
-    expect(cars.candidates().find((c) => c.id === id(0))!.full).toBe(false); // only the driver's seat is taken
+    expect(cars.candidates(cars.pose(id(0))!, 1).find((c) => c.id === id(0))!.full).toBe(false); // only the driver's seat is taken
     expect(cars.occupied(id(0))).toBe(true);
     cars.setRadio(id(0), 'radiokoeln');
     cars.updateProximity([]);

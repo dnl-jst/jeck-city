@@ -54,3 +54,112 @@ describe('results pinned against the scanning implementation', () => {
     expect(got).toEqual(GOLDEN);
   }, 120_000);
 });
+
+/** The owner pass as it was (d8a31ff): every body, every step, the map rebuilt from the last one. */
+function legacyOwners(sim: WorldSim): () => Map<number, number> {
+  const pw = sim.pw, terrain = pw.terrain!;
+  let last = new Map<number, number>();
+  return () => {
+    // the fields by chunk, from the world's colliders
+    const byChunk = new Map<string, number>();
+    pw.world.forEachCollider((c) => {
+      const a = terrain.isField(c.handle) ? terrain.area!(c.handle) : undefined;
+      if (a) byChunk.set(`${a.x0 / 200}_${a.z0 / 200}`, c.handle);
+    });
+    const next = new Map<number, number>();
+    if (byChunk.size > 0) {
+      pw.world.forEachRigidBody((b) => {
+        if (!b.isDynamic()) return;
+        const o = last.get(b.handle), la = o === undefined || !terrain.isField(o) ? undefined : terrain.area!(o);
+        if (la && b.isSleeping()) return void next.set(b.handle, o!);
+        const p = b.translation();
+        if (la) {
+          const dx = Math.max(la.x0 - p.x, 0, p.x - la.x1), dz = Math.max(la.z0 - p.z, 0, p.z - la.z1);
+          if (Math.max(dx, dz) <= 3) return void next.set(b.handle, o!);
+        }
+        const c = byChunk.get(`${Math.floor(p.x / 200)}_${Math.floor(p.z / 200)}`);
+        if (c !== undefined) next.set(b.handle, c);
+      });
+    }
+    last = next;
+    return next;
+  };
+}
+
+describe('kept-up structures equal the passes they replace', () => {
+  test('busy scenario: displaced sets, grid queries and owners, every step', async () => {
+    const w = fixtureWorld(busyPlan());
+    const sim = await WorldSim.create(w, { active: 'all' });
+    const legacy = legacyOwners(sim), f = sim.pw.contactFilter!, before = f.beforeStep;
+    let owners = 0, bad: string[] = [];
+    f.beforeStep = () => {
+      const want = legacy();
+      before();
+      sim.pw.world.forEachRigidBody((b) => {
+        owners++;
+        const got = sim.tiled.fields.ownerOf(b.handle);
+        if (got !== want.get(b.handle)) bad.push(`tick ${sim.tick} body ${b.handle}: ${got} ≠ ${want.get(b.handle)}`);
+      });
+    };
+    const near = (ids: readonly number[], pose: (i: number) => { x: number; z: number }, x: number, z: number, r: number) =>
+      ids.filter((i) => Math.hypot(pose(i).x - x, pose(i).z - z) <= r);
+    let checks = 0;
+    playScenario(sim, w.ids, () => {
+      const { cars, bikes } = sim;
+      expect(sim.displaced().cars).toEqual(cars.ids().filter((i) => cars.occupied(i) || cars.following().has(i) || cars.isMoved(i)));
+      expect(sim.displaced().bikes).toEqual(bikes.ids().filter((i) => bikes.riderOf(i) !== null || bikes.following().has(i) || bikes.isMoved(i)));
+      expect(bikes.riddenIds()).toEqual(bikes.ids().filter((i) => bikes.riderOf(i) !== null));
+      for (const p of sim.playerPoints()) {
+        expect(cars.near(p.x, p.z, 150)).toEqual(near(cars.ids(), (i) => cars.pose(i)!, p.x, p.z, 150));
+        expect(cars.candidates(p, 3).map((c) => c.id)).toEqual(near(cars.ids(), (i) => cars.pose(i)!, p.x, p.z, 3));
+      }
+      checks++;
+    }, 1200);
+    expect(bad.slice(0, 5)).toEqual([]);
+    expect(owners).toBeGreaterThan(1000);
+    expect(checks).toBeGreaterThan(1000);
+  }, 120_000);
+});
+
+describe('owner pass, bodies changed from outside a step', () => {
+  test('retyped, teleported asleep, woken, removed, and a field removed: the same owners as the full walk', async () => {
+    const sim = await WorldSim.create(fixtureWorld(busyPlan()), { active: 'all' });
+    const pw = sim.pw, R = pw.rapier, legacy = legacyOwners(sim), f = pw.contactFilter!, before = f.beforeStep;
+    const bad: string[] = [];
+    f.beforeStep = () => {
+      const want = legacy();
+      before();
+      pw.world.forEachRigidBody((b) => {
+        const got = sim.tiled.fields.ownerOf(b.handle);
+        if (got !== want.get(b.handle)) bad.push(`body ${b.handle}: ${got} ≠ ${want.get(b.handle)}`);
+      });
+    };
+    const box = (x: number, z: number) => {
+      const b = pw.world.createRigidBody(R.RigidBodyDesc.dynamic().setTranslation(x, 0.5, z));
+      pw.world.createCollider(R.ColliderDesc.cuboid(0.5, 0.5, 0.5), b);
+      return b;
+    };
+    const a = box(-1, 50), c = box(2, -50), d = box(1.5, 10);
+    const steps = (n: number) => { for (let i = 0; i < n; i++) pw.step(); };
+    steps(300);
+    // a: kinematic, carried over the chunk line, dynamic again and asleep (as follow, then release)
+    a.setBodyType(R.RigidBodyType.KinematicPositionBased, true);
+    for (let i = 1; i <= 30; i++) { a.setNextKinematicTranslation({ x: -1 + i * 0.5, y: 0.5, z: 50 }); pw.step(); }
+    a.setBodyType(R.RigidBodyType.Dynamic, false);
+    a.sleep();
+    steps(5);
+    // c: teleported while asleep, then woken in place
+    c.setTranslation({ x: -6, y: 0.5, z: -50 }, false);
+    steps(3);
+    c.wakeUp();
+    steps(60);
+    // d removed, a new one; then chunk 0_0's field goes and comes back
+    pw.world.removeRigidBody(d);
+    box(4, 4);
+    steps(30);
+    const tile = (sim.tiled as unknown as { fields: { remove(ix: number, iz: number): void } }).fields;
+    tile.remove(0, 0);
+    steps(30);
+    expect(bad.slice(0, 5)).toEqual([]);
+  }, 60_000);
+});

@@ -1,7 +1,7 @@
 import type RAPIER from '@dimforge/rapier3d-compat';
 import { CHUNK_SIZE } from '../assets/manifest';
 import { heightAt, terrainNormal, type TerrainGrid } from '../assets/terrain';
-import { terrainCollider, type Area, type PhysicsWorld } from '../physics/world';
+import { terrainCollider, watchBodies, type Area, type PhysicsWorld } from '../physics/world';
 import { openingTest } from '../transit';
 
 /**
@@ -45,17 +45,33 @@ export class TerrainFields {
   private readonly byChunk = new Map<number, Field>();
   private readonly byHandle = new Map<number, Field>();
   /**
-   * Body handle → its field's collider handle, kept from step to step (the hysteresis needs the last owner); and the
-   * spare map the next one is built in. The owner is history, not state of the simulation: it is in no snapshot, so a
-   * client and the server may pick different owners for a body within FIELD_HYSTERESIS of a chunk line, where both
-   * candidate fields hold the same samples (the ring).
+   * Body handle → its field's collider handle, kept from step to step (the hysteresis needs the last owner). The owner
+   * is history, not state of the simulation: it is in no snapshot, so a client and the server may pick different owners
+   * for a body within FIELD_HYSTERESIS of a chunk line, where both candidate fields hold the same samples (the ring).
    */
-  private owner = new Map<number, number>();
-  private spare = new Map<number, number>();
+  private readonly owner = new Map<number, number>();
+  /**
+   * Bodies the next owner pass looks at besides the active set: created, woken, moved or retyped from outside a step
+   * since the last pass (watchBodies), and those whose owning field was removed.
+   */
+  private pending = new Set<number>();
+  /** Dynamic bodies without an owner (their chunk has no field): looked at every pass, as a field may come. */
+  private readonly orphans = new Set<number>();
+  private readonly seen = new Set<number>();
+  /** Bodies the last owner pass looked at (diagnostics, tests). */
+  visited = 0;
 
   constructor(private readonly pw: PhysicsWorld, opts: { openings?: readonly (readonly number[])[] } = {}) {
     if (pw.terrain || pw.contactFilter) throw new Error('terrain fields: the world already has a terrain');
     const R = pw.rapier;
+    watchBodies(pw.world, {
+      touched: (h) => this.pending.add(h),
+      removed: (h) => {
+        this.owner.delete(h);
+        this.pending.delete(h);
+        this.orphans.delete(h);
+      },
+    });
     this.body = pw.world.createRigidBody(R.RigidBodyDesc.fixed());
     const open = opts.openings?.length ? openingTest(opts.openings) : () => false;
     pw.terrain = { isField: (h) => this.byHandle.has(h), open, area: (h) => this.area(h) };
@@ -94,8 +110,10 @@ export class TerrainFields {
     if (!f) return;
     this.byChunk.delete(k);
     if (f.collider) {
-      this.byHandle.delete(f.collider.handle);
+      const h = f.collider.handle;
+      this.byHandle.delete(h);
       this.pw.world.removeCollider(f.collider, false);
+      for (const [b, o] of this.owner) if (o === h) this.pending.add(b);
     }
   }
 
@@ -144,37 +162,71 @@ export class TerrainFields {
   }
 
   /**
-   * Works out every dynamic body's owning field, right before the step (inside it Rapier objects cannot be asked). Walks
-   * every body, also asleep ones: a body woken or moved since the last step (restoreState, a new car) is not in the
-   * active set yet. One asleep keeps its owner while that field exists. A body whose chunk has no field gets none and
-   * meets every field (as do bodies created after this ran, for their first step).
+   * Works out the owning field of every dynamic body that may need a new one, right before the step (inside it Rapier
+   * objects cannot be asked), with the same result as a pass over every body: one asleep keeps its owner while that
+   * field exists, any other gets the field of its chunk (the last owner kept within FIELD_HYSTERESIS), none if that
+   * chunk has no field (it then meets every field; as do bodies created after this ran, for their first step).
+   * Looked at: the active set (awake at the end of the last step), the bodies touched from outside a step since (new,
+   * woken, moved or retyped: Rapier adds them to the active set only in the next step), those whose owning field was
+   * removed, and those without an owner. Every other body is asleep, unmoved and keeps a field that exists, or is not
+   * dynamic and has no entry: the pass would leave it as it is.
    */
   private assignOwners(): void {
-    const last = this.owner, next = this.spare;
-    next.clear();
-    if (this.byHandle.size > 0) {
-      this.pw.world.forEachRigidBody((b) => {
-        if (!b.isDynamic()) return;
-        const h = b.handle, o = last.get(h);
-        const lf = o === undefined ? undefined : this.byHandle.get(o);
-        if (lf && b.isSleeping()) {
-          next.set(h, o!);
+    const look = this.pending;
+    this.pending = new Set();
+    for (const h of this.orphans) look.add(h);
+    if (this.byHandle.size === 0) {
+      // no field: no owners; what would get one keeps waiting for the first field
+      this.owner.clear();
+      this.pw.world.forEachActiveRigidBody((b) => { look.add(b.handle); });
+      this.pending = look;
+      this.visited = 0;
+      return;
+    }
+    const seen = this.seen;
+    seen.clear();
+    const visit = (b: RAPIER.RigidBody) => {
+      const h = b.handle;
+      if (seen.has(h)) return;
+      seen.add(h);
+      if (!b.isDynamic()) {
+        this.owner.delete(h);
+        this.orphans.delete(h);
+        return;
+      }
+      const o = this.owner.get(h);
+      const lf = o === undefined ? undefined : this.byHandle.get(o);
+      if (lf && b.isSleeping()) {
+        this.orphans.delete(h);
+        return;
+      }
+      const p = b.translation();
+      if (lf) {
+        // the last owner stays while the centre is within FIELD_HYSTERESIS of its chunk
+        const dx = Math.max(lf.ix * CHUNK_SIZE - p.x, 0, p.x - (lf.ix + 1) * CHUNK_SIZE), dz = Math.max(lf.iz * CHUNK_SIZE - p.z, 0, p.z - (lf.iz + 1) * CHUNK_SIZE);
+        if (Math.max(dx, dz) <= FIELD_HYSTERESIS) {
+          this.orphans.delete(h);
           return;
         }
-        const p = b.translation();
-        if (lf) {
-          // the last owner stays while the centre is within FIELD_HYSTERESIS of its chunk
-          const dx = Math.max(lf.ix * CHUNK_SIZE - p.x, 0, p.x - (lf.ix + 1) * CHUNK_SIZE), dz = Math.max(lf.iz * CHUNK_SIZE - p.z, 0, p.z - (lf.iz + 1) * CHUNK_SIZE);
-          if (Math.max(dx, dz) <= FIELD_HYSTERESIS) {
-            next.set(h, o!);
-            return;
-          }
-        }
-        const c = this.byChunk.get(slot(Math.floor(p.x / CHUNK_SIZE), Math.floor(p.z / CHUNK_SIZE)))?.collider;
-        if (c) next.set(h, c.handle);
-      });
+      }
+      const c = this.byChunk.get(slot(Math.floor(p.x / CHUNK_SIZE), Math.floor(p.z / CHUNK_SIZE)))?.collider;
+      if (c) {
+        this.owner.set(h, c.handle);
+        this.orphans.delete(h);
+      } else {
+        this.owner.delete(h);
+        this.orphans.add(h);
+      }
+    };
+    this.pw.world.forEachActiveRigidBody(visit);
+    for (const h of look) {
+      const b = this.pw.world.getRigidBody(h);
+      if (b) visit(b);
+      else {
+        this.owner.delete(h);
+        this.orphans.delete(h);
+      }
     }
-    this.owner = next;
-    this.spare = last;
+    this.visited = seen.size;
   }
 }
