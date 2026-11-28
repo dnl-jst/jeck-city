@@ -176,6 +176,51 @@ function skipSoftBodyRemap(world: RAPIER.World): void {
   };
 }
 
+/** Hears of rigid bodies changed from outside a step: see watchBodies. */
+export type BodyWatcher = { touched(handle: number): void; removed?(handle: number): void };
+
+const WATCHERS = new WeakMap<RAPIER.World, Set<BodyWatcher>>();
+/** RawRigidBodySet methods that can move, wake, put to sleep or retype a body (all take its handle first). */
+const TOUCHING = /^rb(Set|Apply|AddForce|AddTorque|WakeUp|Sleep|Reset|Lock|Enable)/;
+
+/**
+ * Tells `w` about every rigid body of `world` that is created (touched, with its new handle), removed, or changed by
+ * a call between steps that can move it, wake it, put it to sleep or change its type (touched): what a pass over the
+ * active set alone cannot see (Rapier puts a woken or new body into its active set only during the next step). Works
+ * on the world's one RawRigidBodySet, through which every RigidBody method calls into wasm (instance overrides, as
+ * skipSoftBodyRemap). Returns the unsubscribe.
+ */
+export function watchBodies(world: RAPIER.World, w: BodyWatcher): () => void {
+  let all = WATCHERS.get(world);
+  if (!all) {
+    const set = (all = new Set());
+    WATCHERS.set(world, set);
+    type Fn = (h: number, ...a: unknown[]) => unknown;
+    const raw = world.bodies.raw as unknown as Record<string, Fn>;
+    for (const name of Object.getOwnPropertyNames(Object.getPrototypeOf(raw))) {
+      if (!TOUCHING.test(name) || typeof raw[name] !== 'function') continue;
+      const f = raw[name].bind(raw);
+      raw[name] = (h, ...a) => {
+        for (const x of set) x.touched(h);
+        return f(h, ...a);
+      };
+    }
+    const create = (raw.createRigidBody as (...a: unknown[]) => number).bind(raw);
+    raw.createRigidBody = (...a: unknown[]) => {
+      const h = create(...a);
+      for (const x of set) x.touched(h);
+      return h;
+    };
+    const remove = raw.remove!.bind(raw);
+    raw.remove = (h, ...a) => {
+      for (const x of set) x.removed?.(h);
+      return remove(h, ...a);
+    };
+  }
+  all.add(w);
+  return () => all.delete(w);
+}
+
 /**
  * Rapier heightfield for the grid. Rapier wants an (nrows+1)×(ncols+1) matrix in column-major order, matrix rows along
  * local z and columns along local x, nrows/ncols being cell counts; the field spans ±scale/2 around the collider
