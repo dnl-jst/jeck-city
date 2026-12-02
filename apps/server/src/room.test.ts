@@ -293,7 +293,11 @@ describe.skipIf(!haveAssets)(haveAssets ? 'nippes room' : `nippes room [SKIPPED:
     const near = new Set(tiled.dir.near(sp.x, sp.z, 400).map((e) => e.key));
     expect(tiled.keys().every((k) => near.has(k))).toBe(true);
     expect(tiled.keys().length).toBeLessThan(40);
-    expect(((await (await fetch(`http://127.0.0.1:${srv.port}/healthz`)).json()) as { chunks: number }).chunks).toBe(tiled.keys().length);
+    // (the want ring may still be coming in: the count lies between the two readings)
+    const n0 = tiled.keys().length;
+    const n = ((await (await fetch(`http://127.0.0.1:${srv.port}/healthz`)).json()) as { chunks: number }).chunks;
+    expect(n).toBeGreaterThanOrEqual(n0);
+    expect(n).toBeLessThanOrEqual(tiled.keys().length);
     void a;
     await leaveAll();
     await until(() => tiled.keys().length === 0, 5000);

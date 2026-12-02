@@ -6,6 +6,7 @@ import { defineRoom, defineServer, matchMaker, WebSocketTransport } from 'colyse
 import { parseWorldIndex, WORLD_INDEX_FILE, worldHash, type TileSource } from '@nn/shared';
 import type { Config } from './config';
 import { log, setLogLevel } from './log';
+import { memoryStats, watchWasmMemory } from './memory';
 import { staticHandler } from './static';
 import { WeatherService } from './weather';
 import { restartOnSignal } from './restart';
@@ -28,6 +29,7 @@ export type RunningServer = { port: number; room: NippesRoom; stop(): Promise<vo
  */
 export async function startServer(cfg: Config, opts: { exitOnShutdown?: boolean; wrapTiles?: (s: TileSource) => TileSource } = {}): Promise<RunningServer> {
   setLogLevel(cfg.logLevel);
+  watchWasmMemory(); // (before the physics is initialised: /healthz reports Rapier's memory)
   const SIGNALS = ['SIGTERM', 'SIGINT'] as const;
   // Until the room exists there is nobody to warn: a signal during the world load ends the process at once instead of
   // letting `docker stop` wait out its grace period. Replaced by the restart handler below.
@@ -72,7 +74,10 @@ export async function startServer(cfg: Config, opts: { exitOnShutdown?: boolean;
       // while the world loads (no room yet) 503: listening, but nobody can join
       app.get('/healthz', (_req: unknown, res: { status(code: number): { json(b: unknown): void }; json(b: unknown): void }) => {
         if (room) return res.json({ ...room.health(), worldPublished });
-        res.status(503).json({ players: 0, tickP95Ms: 0, tickMaxMs: 0, dropped: 0, chunks: 0, version: SERVER_VERSION, worldHash: hash, worldPublished, loading: true });
+        res.status(503).json({
+          players: 0, tickP95Ms: 0, tickMaxMs: 0, dropped: 0, chunks: 0, needLoads: 0, failing: 0, held: 0, ...memoryStats(), version: SERVER_VERSION, worldHash: hash,
+          worldPublished, loading: true,
+        });
       });
       app.get('/config.json', (_req: unknown, res: { setHeader(k: string, v: string): void; json(b: unknown): void }) => {
         res.setHeader('Cache-Control', 'no-cache');

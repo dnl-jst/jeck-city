@@ -12,6 +12,7 @@ import { TickStats, type Health } from './health';
 import { InputQueue } from './inputs';
 import { JoinLimiter } from './join-limit';
 import { ipHash, log } from './log';
+import { memoryStats } from './memory';
 import { syncObjects } from './slow-sync';
 import { NippesState, PlayerState } from './state';
 import { SERVER_VERSION } from './version';
@@ -87,6 +88,8 @@ export abstract class NippesRoom extends Room<{ state: NippesState }> {
   private readonly stats = new TickStats();
   /** Sim events of the last SNAPSHOT_EVERY ticks, by tick % SNAPSHOT_EVERY: a client's snapshot gets all of them. */
   private readonly recentEvents: SimEvent[][] = Array.from({ length: SNAPSHOT_EVERY }, () => []);
+  /** Whether this wall-clock tick has run its paced loading (stepOnce: once per advance). */
+  private loaded = false;
   /** Where a join or teleport waits for the ground (kept loaded with the players' surroundings until placed there). */
   private readonly pending = new Set<{ x: number; z: number }>();
 
@@ -101,7 +104,9 @@ export abstract class NippesRoom extends Room<{ state: NippesState }> {
     // 'players': no tile now, the chunks come and go with the players (every tick, see stepOnce); 'all': every tile
     // now, none dropped later (as before the server loaded by players)
     this.sim = await WorldSim.create(world, { active: cfg.active, sliceMs: LOAD_SLICE_MS, startEmpty: true });
+    // (once per failure period: retries that fail again stay quiet; see TiledWorld.RETRY_MS)
     this.sim.tiled.onFail = (key, err) => log('warn', 'tile failed', { key, error: String(err) });
+    this.sim.tiled.onRecover = (key) => log('info', 'tile loaded after failing', { key });
     log('info', 'world loaded', {
       active: cfg.active, chunks: this.sim.tiled.dir.chunks.length, tiles: this.sim.tiled.keys().length,
       loadMs: Math.round(performance.now() - t0), rssMb: Math.round(process.memoryUsage.rss() / 2 ** 20),
@@ -171,11 +176,15 @@ export abstract class NippesRoom extends Room<{ state: NippesState }> {
   async onJoin(client: Client, _options: unknown, auth: Auth): Promise<void> {
     // the ground around the spawn first (the ticks load it; at once while every tile is loaded); slot and figure after
     // it, in one go. A client that went away meanwhile is removed again by Colyseus (onDrop after this resolves).
-    const release = await this.holdGround(this.sim.spawn);
+    const releases = [await this.holdGround(this.sim.spawn)];
     try {
+      // and around the spot the figure will be put on (up to SPAWN_MAX_DIST from the spawn: its ring can need more)
+      for (let spot = this.sim.spawnSpot(); !this.sim.tiled.ready([spot]); spot = this.sim.spawnSpot()) {
+        releases.push(await this.holdGround(spot));
+      }
       this.seatAt(client, auth);
     } finally {
-      release();
+      for (const r of releases) r();
     }
   }
 
@@ -334,13 +343,21 @@ export abstract class NippesRoom extends Room<{ state: NippesState }> {
    * /healthz: connected players, p95 tick time and dropped steps over the last 600 ticks, plus the totals since start
    * (ticks run, steps dropped), the process' resident memory and the loaded chunks.
    */
-  health(): Health & { ticks: number; droppedTotal: number; rssMb: number; version: string; worldHash: string; chunks: number; needLoads: number } {
+  health(): Health & ReturnType<typeof memoryStats> & {
+    ticks: number; droppedTotal: number; rssMb: number; version: string; worldHash: string; chunks: number; needLoads: number; failing: number; held: number; stateCars: number; stateBikes: number; stateLamps: number;
+  } {
     return {
       version: SERVER_VERSION, worldHash: this.deps.worldHash,
       ...this.stats.health(this.seats.size), ticks: this.sim.tick, droppedTotal: this.droppedSteps,
       rssMb: Math.round(process.memoryUsage.rss() / 2 ** 20),
-      // loaded chunks, and the chunks of a player's need ring that a tick had to load itself (0 while the want ring keeps ahead)
-      chunks: this.sim.tiled.keys().length, needLoads: this.sim.tiled.stats.needBuilds,
+      // loaded chunks; the chunks of a player's need ring that a tick had to load itself (0 while the want ring keeps
+      // ahead); chunks failing now (waiting for a retry); players held because their ring misses one
+      chunks: this.sim.tiled.keys().length, needLoads: this.sim.tiled.stats.needBuilds, failing: this.sim.tiled.failing(),
+      held: [...this.sim.players()].filter((id) => this.sim.isHeld(id)).length,
+      // the room state's object entries (displaced cars and bikes, lying lamps: what every client receives)
+      stateCars: this.state.cars.size, stateBikes: this.state.bikes.size, stateLamps: this.state.lamps.size,
+      // where the memory is: V8 heap, outside it, array buffers, Rapier's WebAssembly memory (only grows)
+      ...memoryStats(),
     };
   }
 
@@ -419,6 +436,7 @@ export abstract class NippesRoom extends Room<{ state: NippesState }> {
     this.lastTickMs = now;
     const step = this.stepper.step;
     const due = Number.isFinite(dt) && dt > 0 ? Math.floor((this.stepper.alpha * step + dt) / step + 1e-9) : 0;
+    this.loaded = false;
     const ran = this.stepper.advance(dt, () => this.stepOnce());
     const dropped = Math.max(0, due - ran);
     this.stats.drop(dropped);
@@ -437,8 +455,12 @@ export abstract class NippesRoom extends Room<{ state: NippesState }> {
     const inputs = new Map<PlayerId, PlayerInput>();
     for (const s of seats) inputs.set(s.slot, s.queue.next());
     const t0 = performance.now();
-    // the chunks around the players (their need rings now, the rest within the budget), joins' and teleports' targets
-    this.sim.updateAround([...this.pending], LOAD_BUDGET_MS, true);
+    // the chunks around the players (their need rings now, the rest within the budget), joins' and teleports' targets:
+    // once per wall-clock tick, however many steps catch up in it (a late turn does not load three times)
+    if (!this.loaded) {
+      this.loaded = true;
+      this.sim.updateAround([...this.pending], LOAD_BUDGET_MS, true);
+    }
     const events = this.sim.step(inputs);
     const phase = this.sim.tick % SNAPSHOT_EVERY;
     this.recentEvents[phase] = events;

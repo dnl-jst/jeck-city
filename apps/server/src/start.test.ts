@@ -67,7 +67,7 @@ async function until(cond: () => boolean, timeoutMs = 5000): Promise<void> {
     await sleep(10);
   }
 }
-type HealthBody = { worldHash: string; players: number; chunks: number; ticks: number };
+type HealthBody = { worldHash: string; players: number; chunks: number; ticks: number; failing: number; held: number; needLoads: number };
 const health = async (port: number) => (await (await fetch(`http://127.0.0.1:${port}/healthz`)).json()) as HealthBody;
 
 /** Tiles held back per key until released (a slow disk for some chunks). */
@@ -269,6 +269,33 @@ describe('server start on a tile world', () => {
       }
     });
 
+    it('a join waits for the ring around the spot its figure is put on, not only around the manifest spawn', async () => {
+      const plan = longStrip();
+      // spawn at x = 230 facing +z (candidates side by side along x); parked cars on the line x 172 … 284 take every
+      // candidate up to 60 m but the last
+      plan.spawn = { x: 230, y: 0, z: 0, heading: 0 };
+      for (let x = 172; x <= 284; x += 4) plan.parked.push({ x, z: 0, heading: Math.PI / 2, color: 0x888888 });
+      const dir = fixtureDir(plan);
+      const g = gated();
+      g.hold('2_0', '2_-1'); // (wanted from the spawn, needed at the spot: they come slowly)
+      const srv = await startServer(config(dir), { wrapTiles: g.wrap });
+      try {
+        let joined = false;
+        const joining = joinAs(srv.port, 'Anna').then((r) => ((joined = true), r));
+        await sleep(400);
+        expect(joined).toBe(false);
+        g.release('2_0', '2_-1');
+        const a = await joining;
+        const sim = srv.room.sim, p = sim.player(srv.room.slotOf(a.sessionId)!).pos;
+        expect(p.x).toBeGreaterThan(285); // (put 60 m from the spawn)
+        expect(sim.tiled.loaded('2_0')).toBe(true); // (needed there, not at the spawn: 400 − 230 > 160)
+        expect(sim.tiled.stats.needBuilds).toBe(0); // (not read inside a tick after the figure was there)
+        await a.leave();
+      } finally {
+        await srv.stop();
+      }
+    });
+
     it('a tile whose hash differs from index.json fails the join that needs it (naming the file); the server runs on', async () => {
       const dir = fixtureDir(longStrip());
       const index = readIndex(dir);
@@ -281,6 +308,54 @@ describe('server start on a tile world', () => {
         expect(srv.room.playerCount()).toBe(0);
         const r = await fetch(`http://127.0.0.1:${srv.port}/healthz`);
         expect(r.status).toBe(200);
+      } finally {
+        await srv.stop();
+      }
+    });
+
+    it('a wanted tile that cannot be read: /healthz counts it in failing (with the memory fields), the log names it once', async () => {
+      const dir = fixtureDir(longStrip());
+      const index = readIndex(dir);
+      index.files['sim_1_0.bin']!.hash = '0'.repeat(32); // (wanted from the spawn: 200 m away)
+      writeFileSync(join(dir, WORLD_INDEX_FILE), JSON.stringify(index));
+      const logged: string[] = [];
+      const write = process.stdout.write.bind(process.stdout);
+      process.stdout.write = ((chunk: string | Uint8Array, ...rest: unknown[]) => {
+        if (String(chunk).includes('tile failed')) logged.push(String(chunk));
+        return (write as (...a: unknown[]) => boolean)(chunk, ...rest);
+      }) as typeof process.stdout.write;
+      const srv = await startServer({ ...config(dir), logLevel: 'warn' });
+      try {
+        const a = await joinAs(srv.port, 'Anna');
+        await until(() => srv.room.sim.tiled.failing() === 1);
+        await sleep(2500); // (retries at 1 s and 4 s: still the one failure period)
+        const h = (await health(srv.port)) as HealthBody & Record<string, unknown>;
+        expect(h).toMatchObject({ failing: 1, held: 0, needLoads: 0, stateCars: 0, stateBikes: 0, stateLamps: 0 });
+        for (const f of ['heapUsedMb', 'externalMb', 'arrayBuffersMb', 'wasmMb']) expect(typeof h[f], f).toBe('number');
+        expect(logged.length).toBe(1);
+        expect(logged[0]).toMatch(/1_0.*sim_1_0\.bin passt nicht/);
+        await a.leave();
+      } finally {
+        process.stdout.write = write;
+        await srv.stop();
+      }
+    });
+
+    it('a late wall-clock tick catches up its steps with one paced loading, not one per step', async () => {
+      const dir = fixtureDir(longStrip());
+      const srv = await startServer(config(dir));
+      try {
+        const room = srv.room as unknown as { advance(): void; lastTickMs: number | null };
+        let loads = 0;
+        const sim = srv.room.sim, was = sim.updateAround.bind(sim);
+        sim.updateAround = (...a) => { loads++; was(...a); };
+        await sleep(50);
+        const t0 = sim.tick;
+        loads = 0;
+        room.lastTickMs = performance.now() - 50; // (three steps due)
+        room.advance();
+        expect(sim.tick - t0).toBeGreaterThanOrEqual(3);
+        expect(loads).toBe(1);
       } finally {
         await srv.stop();
       }
