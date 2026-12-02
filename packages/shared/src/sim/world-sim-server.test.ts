@@ -61,8 +61,8 @@ class Disk implements TileSource {
 
 type Server = { sim: WorldSim; disk: Disk; w: TiledWorldSource & { ids: { car(i: number): number; bike(i: number): number; lamp(i: number): number } } };
 
-async function server(delay = 6): Promise<Server> {
-  const w = fixtureWorld(longStrip());
+async function server(delay = 6, plan = longStrip()): Promise<Server> {
+  const w = fixtureWorld(plan);
   const disk = new Disk(w.tiles, delay);
   const sim = await WorldSim.create({ manifest: w.manifest, source: disk }, { active: 'players', startEmpty: true });
   return { sim, disk, w };
@@ -274,6 +274,58 @@ describe('WorldSim as the server loads it (paced, active players)', () => {
     expect(sim.tiled.loaded('0_0')).toBe(false);
   }, 120_000);
 
+  test('parked bikes and cars get bodies by 3-D distance: a helicopter 120 m up makes none below it; landing, it has them well before it touches', async () => {
+    const plan = longStrip();
+    // bikes 20 m south of the flight line z = 60, cars 30 … 100 m north of it would be off the strip: cars at z = 0 … −80
+    for (let x = 300; x <= 1500; x += 100) plan.bikes.push({ x, z: 40, heading: Math.PI / 2, type: 0, color: 0x3366cc });
+    for (let x = 300; x <= 1500; x += 100) plan.parked.push({ x: x + 50, z: -80 + ((x / 100) % 4) * 25, heading: Math.PI / 2, color: 0xffffff });
+    const s = await server(6, plan);
+    const { sim, w } = s;
+    await join(s, 1, { x: 20, z: 57 });
+    await tick(s, new Map([[1, USE]]));
+    const heli = w.ids.car(0);
+    expect(sim.player(1).carId).toBe(heli);
+    for (let i = 0; i < 400; i++) await tick(s);
+    const ground = sim.player(1).pos.y;
+    // straight up to 120 m, then east at full speed, holding the height
+    let bikeBodies = 0, carBodies = 0, dbg = '';
+    const carsNear = new Set<number>();
+    const carIds = Array.from({ length: 13 }, (_, k) => w.ids.car(3 + k));
+    for (let t = 0; t < 70 * TICK_HZ && sim.player(1).pos.x < 1550; t++) {
+      const h = sim.player(1).pos.y - ground;
+      await tick(s, new Map([[1, { ...N, brake: h < 120, run: h > 125, forward: h > 110 ? 1 : 0 }]]));
+      const p = sim.player(1).pos;
+      if (p.y - ground > 60 && p.x > 250) {
+        bikeBodies += sim.bikes.activeIds().length;
+        if (sim.bikes.activeIds().length && !dbg) dbg = `t ${t} heli ${JSON.stringify(p)} bikes ${sim.bikes.activeIds().map((i) => JSON.stringify(sim.bikes.pose(i)))}`;
+        for (const i of carIds) {
+          const c = sim.cars.pose(i);
+          if (!c) continue; // (its chunk not loaded)
+          const d3 = Math.hypot(c.x - p.x, c.y - p.y, c.z - p.z);
+          // beyond the far radius in 3-D: none (plus the 19 m it flies between two proximity updates, every 0.5 s)
+          if (sim.cars.vehicle(i) && d3 > 200 + 20) carBodies++;
+          if (sim.cars.vehicle(i) && d3 <= 150) carsNear.add(i);
+        }
+      }
+    }
+    expect(sim.player(1).pos.x).toBeGreaterThan(1500);
+    expect(sim.player(1).pos.y - ground).toBeGreaterThan(110);
+    expect(bikeBodies, dbg).toBe(0);
+    expect(carBodies).toBe(0);
+    expect(carsNear.size).toBeGreaterThan(0); // (within the 3-D radius they still get theirs)
+    // it comes down beside the last bike (1500, 40): the bikes there get bodies while it is still high
+    let heightAtBody = -1;
+    for (let t = 0; t < 60 * TICK_HZ && sim.player(1).pos.y - ground > 3; t++) {
+      const p = sim.player(1).pos, h = p.y - ground;
+      const back = p.x > 1505 ? -1 : 0;
+      await tick(s, new Map([[1, { ...N, run: true, forward: back }]]));
+      const bike = w.ids.bike(1 + 12); // (the bike at x = 1500)
+      if (heightAtBody < 0 && sim.bikes.body(bike)) heightAtBody = h;
+    }
+    expect(heightAtBody).toBeGreaterThan(15);
+    expect(sim.player(1).pos.y - ground).toBeLessThan(5);
+  }, 120_000);
+
   test('a tile that fails 6 times (the want ring met the first ones): the player whose ring needs it is held (no step, no fall, inputs ignored) while the other plays on; retried on the backoff, released the tick it is there', async () => {
     const s = await server();
     const { sim } = s;
@@ -299,7 +351,7 @@ describe('WorldSim as the server loads it (paced, active players)', () => {
       expect(sim.tiled.fields.covers(p.x, p.z)).toBe(true);
     }
     expect(heldAt).not.toBeNull();
-    expect(heldAt!.x).toBeGreaterThan(230); // (at the edge of its ring: 160 m short of the missing chunk)
+    expect(heldAt!.x).toBeGreaterThan(325); // (GROUND_MARGIN = 70 m short of the missing chunk at x = 400)
     expect(released).toBeGreaterThan(0);
     expect(sim.tiled.loaded('2_0') && sim.tiled.loaded('2_-1')).toBe(true);
     expect(sim.tiled.failing()).toBe(0);
@@ -313,6 +365,25 @@ describe('WorldSim as the server loads it (paced, active players)', () => {
     const x = sim.player(2).pos.x;
     for (let t = 0; t < 60; t++) await tick(s, new Map([[2, east]]));
     expect(sim.player(2).pos.x).toBeGreaterThan(x + 2);
+  }, 120_000);
+
+  test('a chunk that never loads: a player with it in the need ring but beyond GROUND_MARGIN plays on; held only within 70 m', async () => {
+    const s = await server();
+    const { sim } = s;
+    sim.tiled.now = () => (sim.tick * 1000) / TICK_HZ;
+    for (const k of ['2_0', '2_-1']) s.disk.failing.set(k, Infinity); // (x 400 … 600)
+    await join(s, 1, { x: 230, z: 0 }); // (2_* 170 m away: not needed yet)
+    let firstHeld = -1, xs: number[] = [];
+    for (let t = 0; t < 40 * TICK_HZ && firstHeld < 0; t++) {
+      await tick(s, new Map([[1, { ...N, forward: 1, run: true, yaw: Math.PI / 2 }]]));
+      const x = sim.player(1).pos.x;
+      xs.push(x);
+      if (sim.isHeld(1)) firstHeld = x;
+    }
+    expect(sim.tiled.failing()).toBe(2);
+    expect(xs.some((x) => x > 260 && x < 320)).toBe(true); // (walked on with the broken chunks in its need ring)
+    expect(firstHeld).toBeGreaterThan(325);
+    expect(firstHeld).toBeLessThan(335);
   }, 120_000);
 
   test('a tile that never loads: the player stays held and safe; a driver\'s car is held too and runs on afterwards', async () => {

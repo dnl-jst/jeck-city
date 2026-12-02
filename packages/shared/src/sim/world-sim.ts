@@ -305,12 +305,19 @@ export class WorldSim {
     return this.held.has(id);
   }
 
-  /** Holds the players whose need ring misses one of TiledWorld.unready()'s chunks, releases the others. */
+  /**
+   * Holds the players with one of TiledWorld.unready()'s chunks within GROUND_MARGIN of them (what their next steps can
+   * reach: a player merely within the need distance of a broken chunk plays on, and one who backs off is released),
+   * releases the others.
+   */
   private holdUnready(): void {
     const missing = this.tiled.unready(), now = new Set<PlayerId>();
     if (missing.length > 0) {
       const gone = new Set(missing);
-      for (const [id, pl] of this.list) if (this.tiled.active.plan([this.whereIs(pl)]).need.some((k) => gone.has(k))) now.add(id);
+      for (const [id, pl] of this.list) {
+        const p = this.whereIs(pl);
+        if (this.tiled.dir.near(p.x, p.z, GROUND_MARGIN).some((e) => gone.has(e.key))) now.add(id);
+      }
     }
     for (const id of [...this.held]) if (!now.has(id)) this.freeze(id, false);
     for (const id of now) if (!this.held.has(id)) this.freeze(id, true);
@@ -455,7 +462,11 @@ export class WorldSim {
       // (an ignition that is off holds nothing: the car gets a fresh one when asked for again)
       if (ign.state === 'off' && !this.cars.occupied(i)) this.ignitions.delete(i);
     }
-    for (const [id, pl, input] of order) if (!this.held.has(id)) this.applyInput(id, pl, input, ev);
+    for (const [id, pl, input] of order) {
+      if (!this.held.has(id)) this.applyInput(id, pl, input, ev);
+      // held on foot: stays where it is, carried on by what carries it (a train's ground is the train)
+      else if (pl.car === null && pl.bike === null && !pl.pass && !pl.char.isDown()) pl.char.rest();
+    }
 
     if (this.tick % PROXIMITY_EVERY === 0) {
       const foci = this.focusPoints();
@@ -710,9 +721,16 @@ export class WorldSim {
   }
 
   /** Where cars need physics: every player (the car they drive, else their feet) or the fixed foci. */
-  private focusPoints(): XZ[] {
+  private focusPoints(): { x: number; z: number; y?: number }[] {
     if (this.foci !== 'players') return [...this.foci];
-    return this.playerPoints();
+    // with their height: parked cars and bikes get bodies by 3-D distance to a player (the figure, the car driven or
+    // ridden along in, the bike ridden, the pilot's helicopter)
+    const out: { x: number; y: number; z: number }[] = [];
+    for (const pl of this.list.values()) {
+      const p = this.whereIs(pl) as XZ & { y?: number };
+      out.push({ x: p.x, y: p.y ?? pl.char.position().y, z: p.z });
+    }
+    return out;
   }
 
   /**

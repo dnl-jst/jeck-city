@@ -231,11 +231,12 @@ export class ParkedBikes {
     this.updateProximity([{ x, z }]);
   }
 
-  /** updatePhysics for several foci (players): the distance to the nearest one counts. */
-  updateProximity(foci: readonly { x: number; z: number }[]): void {
+  /** updatePhysics for several foci (players): the distance to the nearest one counts, in 3-D for a focus with y. */
+  updateProximity(foci: readonly { x: number; z: number; y?: number }[]): void {
+    // in 3-D for a focus with a height (a helicopter 120 m up makes no bodies below it), else on the ground plane
     const dist = (p: BikePose): number => {
       let d = Infinity;
-      for (const f of foci) d = Math.min(d, Math.hypot(p.x - f.x, p.z - f.z));
+      for (const f of foci) d = Math.min(d, f.y === undefined ? Math.hypot(p.x - f.x, p.z - f.z) : Math.hypot(p.x - f.x, p.y - f.y, p.z - f.z));
       return d;
     };
     for (const [id, b] of [...this.bodies]) {

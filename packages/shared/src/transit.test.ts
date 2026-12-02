@@ -61,6 +61,23 @@ test('someone standing in a train is carried along when it leaves', async () => 
   expect(p.x).toBeCloseTo(60.3, 1);
 });
 
+test('someone held (surroundings incomplete) standing in a train is carried along all the same: a train\'s ground is the train', async () => {
+  const a = fixturePlan();
+  a.transit = transit;
+  const sim = await WorldSim.create(fixtureWorld(a), { active: 'all' });
+  sim.setTransitTick(34 * 60);
+  const z0 = sectionOffset(3);
+  sim.addPlayer(1, { x: 60.3, z: z0 });
+  sim.step(new Map());
+  (sim as unknown as { held: Set<number> }).held.add(1); // (as WorldSim.holdUnready holds a player)
+  const N = NEUTRAL_INPUT(0);
+  for (let i = 0; i < 9 * 60; i++) sim.step(new Map([[1, { ...N, forward: 1 }]])); // (inputs ignored)
+  const p = sim.player(1).pos, s = sectionStates(sim.trains!.model, sim.transitTick);
+  expect(s[3 * S + 3]! - z0).toBeGreaterThan(5);
+  expect(p.z - s[3 * S + 3]!).toBeCloseTo(0, 1);
+  expect(p.x).toBeCloseTo(60.3, 1);
+});
+
 test('inside an opening in the ground the terrain does not hold a person', async () => {
   const a = fixturePlan();
   a.transit = transit;

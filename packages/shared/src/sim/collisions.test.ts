@@ -40,6 +40,25 @@ for (const form of FIXTURE_WORLDS) describe(`people and cars (${form.name})`, ()
     expect(sim.player(1).pos.z - start.z).toBeGreaterThan(0); // displaced in the driving direction (+z)
   }, 30_000);
 
+  test('a held player (its surroundings incomplete) is neither knocked down nor pushed apart from others', async () => {
+    const sim = await newSim(form);
+    sim.addPlayer(1, { x: 5, z: 10 });
+    sim.addPlayer(2, { x: 5.3, z: 10 }); // (overlapping player 1)
+    sim.step(new Map());
+    (sim as unknown as { held: Set<number> }).held.add(1); // (as WorldSim.holdUnready holds a player)
+    const p1 = sim.player(1).pos;
+    const ev: SimEvent[] = [];
+    for (let t = 0; t < 60 * 3; t++) {
+      if (!ev.some((e) => e.t === 'knock')) launch(sim, kmh(30));
+      ev.push(...sim.step(new Map()));
+    }
+    expect(ev.filter((e) => e.t === 'knock' && e.id === 1)).toEqual([]);
+    expect(sim.player(1).mode).toBe('walk');
+    const q1 = sim.player(1).pos;
+    expect(Math.hypot(q1.x - p1.x, q1.y - p1.y, q1.z - p1.z)).toBeLessThan(1e-6);
+    expect(ev.some((e) => e.t === 'knock' && e.id === 2)).toBe(true); // (the other one, not held, is)
+  }, 30_000);
+
   test('the car keeps its speed through a knockdown', async () => {
     const sim = await newSim(form);
     sim.addPlayer(1, { x: 5, z: 10 });

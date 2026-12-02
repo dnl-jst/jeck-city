@@ -33,10 +33,11 @@ export function carHitsPeople(sim: WorldSim, ev: SimEvent[]): void {
   const awake = sim.cars.awake();
   if (awake.length === 0) return;
   const people = new Map<number, { id: PlayerId; char: Character }>();
-  for (const p of sim.onFoot()) people.set(p.char.colliderHandle, p);
+  // (a held player, whose surroundings are not complete, is out of reach: not knocked down, not thrown off)
+  for (const p of sim.onFoot()) if (!sim.isHeld(p.id)) people.set(p.char.colliderHandle, p);
   /** Riders by the collider handles of their bikes. */
   const riders = new Map<number, { id: PlayerId; bike: RiddenBike }>();
-  for (const r of sim.riders()) for (const h of r.bike.colliderHandles()) riders.set(h, r);
+  for (const r of sim.riders()) if (!sim.isHeld(r.id)) for (const h of r.bike.colliderHandles()) riders.set(h, r);
   if (people.size === 0 && riders.size === 0) return;
   const { rapier, world } = sim.pw;
   const knocked = new Set<number>();
@@ -128,7 +129,8 @@ export function carHitsPeople(sim: WorldSim, ev: SimEvent[]): void {
 
 /** Pairs of people on foot closer than two radii are moved apart by half the deficit each (grid of CELL m, O(n²) per cell neighbourhood). */
 export function separatePeople(sim: WorldSim): void {
-  const people = sim.onFoot();
+  // (a held player is not pushed: see carHitsPeople)
+  const people = sim.onFoot().filter((p) => !sim.isHeld(p.id));
   if (people.length < 2) return;
   const pos = people.map((p) => p.char.position());
   const grid = new Map<string, number[]>();

@@ -243,14 +243,15 @@ export class CarPool {
    * Creates physics cars within CAR_PHYSICS_NEAR of any focus (where there is ground) and disposes driverless ones
    * beyond CAR_PHYSICS_FAR of all foci (keeping their pose). Goes, in id order, over the cars within CAR_PHYSICS_NEAR of
    * a focus (the grid) and those with a body: the only ones a pass over every car would change, in the same order.
+   * The distance is 3-D for a focus with a height (a helicopter 120 m up makes no bodies below it), else horizontal.
    */
-  updateProximity(foci: readonly { x: number; z: number }[]): void {
+  updateProximity(foci: readonly { x: number; z: number; y?: number }[]): void {
     const look = new Set(this.vehicles.keys());
     for (const f of foci) for (const i of this.grid.near(f.x, f.z, CAR_PHYSICS_NEAR)) look.add(i);
     for (const i of [...look].sort((a, b) => a - b)) {
       const s = this.cars.get(i)!.pose;
       let d = Infinity;
-      for (const f of foci) d = Math.min(d, Math.hypot(s.x - f.x, s.z - f.z));
+      for (const f of foci) d = Math.min(d, f.y === undefined ? Math.hypot(s.x - f.x, s.z - f.z) : Math.hypot(s.x - f.x, s.y - f.y, s.z - f.z));
       const v = this.vehicles.get(i);
       if (!v && d <= CAR_PHYSICS_NEAR && this.hasGround(s.x, s.z)) this.addVehicle(i, this.spawn(i));
       else if (v && d > CAR_PHYSICS_FAR && !this.occupied(i) && !this.followed.has(i)) {
