@@ -68,13 +68,14 @@ async function server(delay = 6): Promise<Server> {
   return { sim, disk, w };
 }
 
-/** One server tick: the disk answers, the paced update (the players urgent, `pending` waiting), the step; loading ms. */
+/** One server tick: the disk answers, the paced update (the players urgent, `pending` waiting), the step; loading ms (CPU). */
 async function tick(s: Server, inputs: Map<number, PlayerInput> = new Map(), pending: { x: number; z: number }[] = []): Promise<number> {
   s.disk.tick();
   await new Promise((r) => setImmediate(r)); // (the read's continuation: between ticks, as on the server)
-  const t0 = performance.now();
+  // (thread CPU time: a test file sharing the machine with others is preempted, which wall time would count)
+  const t0 = process.threadCpuUsage();
   s.sim.updateAround(pending, BUDGET, true);
-  const ms = performance.now() - t0;
+  const d = process.threadCpuUsage(t0), ms = (d.user + d.system) / 1000;
   s.sim.step(inputs);
   return ms;
 }
