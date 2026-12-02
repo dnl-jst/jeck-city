@@ -135,6 +135,7 @@ Umgebungsvariablen:
 | --- | --- | --- |
 | `PORT` | 2567 | Port im Container |
 | `MAX_PLAYERS` | 60 | gleichzeitige Spieler; bis 100 möglich, 100 nur auf einem schnelleren Einzelkern |
+| `NN_MAX_PLAYERS` | – | nur Entwicklungsmodus: Spielerzahl für Lasttests über 100 hinaus (bis 250); gilt statt `MAX_PLAYERS` |
 | `PUBLIC_URL` | – | nur nötig, wenn die Spiel-Verbindung über eine andere Adresse laufen soll als die Seite (z. B. `spiel.example.org`); ohne Angabe nutzt der Client die Adresse der Seite |
 | `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error` |
 | `WORLD_URL` | – | öffentliche Adresse der Welt im Objektspeicher (z. B. `https://jeck-city.nbg1.your-objectstorage.com/`); die Browser laden die Welt dann von dort, der Server prüft beim Start im Hintergrund, ob sie dort liegt (`worldPublished` in `/healthz`). Ohne Angabe liefert der Server die Welt selbst aus (Image mit `WORLD_FILES=full`) |
@@ -147,6 +148,25 @@ Ohne Docker: ein bloßes `npm start` ohne `NODE_ENV=production` startet den Serv
 Mindestgröße: 2 dedizierte vCPU mit hohem Einzelkern-Takt und 2 GB RAM für 60 Spieler; mit der großen Welt (≈ 800 MB)
 braucht der leere Server schon ≈ 1,1 GB, daher besser 4 GB. Die Simulation läuft auf einem Kern; Messwerte und Lasttest:
 `docs/superpowers/notes/2026-11-15-multiplayer-loadtest.md` (`npm run loadtest`).
+
+Lasttest (`apps/server/src/bots/loadtest.ts`) gegen einen Server im Entwicklungsmodus, der mit `NN_JOIN_PER_MIN=10000`
+gestartet ist (alle Bots kommen von einer Adresse) und dieselbe Welt liest (`NN_WORLD_DIR`):
+
+```sh
+npm run loadtest -- --url ws://localhost:2567 --bots 60 --minutes 4 --seed 1 [--spread 300] [--heli 0]
+```
+
+- `--bots`: mehr als 60 Bots braucht einen Server mit `NN_MAX_PLAYERS=<n>` (nur im Entwicklungsmodus, bis 250; in
+  Produktion bleibt es bei `MAX_PLAYERS`, höchstens 100).
+- `--spread <Meter>`: bis 300 eine Gruppe um den Spawn (wie bisher, dieselben Bots und Fahrzeuge); größer verteilt der
+  Lasttest die Bots gleichmäßig auf mindestens Spread/600 Gruppen um Chunks mit Autos und Rädern im Umkreis von Spread
+  Metern um den Spawn (aus dem Seed gewählt, möglichst 600 m auseinander).
+- `--heli <Anteil>`: dieser Anteil der Bots steigt in einen Hubschrauber, steigt auf und fliegt gerade Linien über die
+  Karte, an der Weltgrenze kehrt er um. Es gibt nur so viele Flieger wie geparkte Hubschrauber (in der Welt einer);
+  die übrigen fahren Auto. Die Auswertung sagt, wie viele wirklich geflogen sind.
+- Die Auswertung nennt neben den Kriterien (Tick-p95, verworfene Ticks, Bandbreite, RSS-Wachstum, alle verbunden und
+  `needLoads` = 0) den Median und p99 der 10-s-Fenster, den längsten Tick (`tickMaxMs`), die meisten geladenen Chunks
+  und den höchsten RSS.
 
 Logs enthalten keine Klartext-IP, sondern einen gesalzenen SHA-256-Präfix.
 

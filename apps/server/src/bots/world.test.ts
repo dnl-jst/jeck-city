@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { fixtureWorld } from '../../../../packages/shared/src/sim/fixture.test-util';
-import { vehiclesNear } from './world';
+import { CAR_TYPES } from '@nn/shared';
+import { fixturePlan, fixtureWorld } from '../../../../packages/shared/src/sim/fixture.test-util';
+import { helicopters, vehiclesNear } from './world';
 
 describe('vehiclesNear', () => {
   it('lists the parked cars and bikes within the radius of the spawn from the tiles, with their ids', async () => {
@@ -16,5 +17,21 @@ describe('vehiclesNear', () => {
     expect(wider.cars).toHaveLength(4);
     // in id order
     expect(wider.cars.map((c) => c.id)).toEqual([...wider.cars.map((c) => c.id)].sort((a, b) => a - b));
+  });
+
+  it('around another centre: the vehicles within the radius of that point', async () => {
+    const w = fixtureWorld();
+    const near = await vehiclesNear(w.manifest, w.source, 15, { x: 0, z: 40 });
+    expect(near.cars.map((c) => c.id)).toEqual([w.ids.car(3)]);
+  });
+});
+
+describe('helicopters', () => {
+  it('lists the parked helicopters of the whole world with their ids, and nothing else', async () => {
+    const a = fixturePlan();
+    a.parked.push({ x: 100, z: -100, heading: 0.6, color: 0xe69e0d, type: CAR_TYPES.indexOf('heli') });
+    const w = fixtureWorld(a);
+    expect(await helicopters(w.manifest, w.source)).toEqual([{ id: w.ids.car(4), x: 100, z: -100, heading: expect.closeTo(0.6, 6) }]);
+    expect(await helicopters(fixtureWorld().manifest, fixtureWorld().source)).toEqual([]);
   });
 });

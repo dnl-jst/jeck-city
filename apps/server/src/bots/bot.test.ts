@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { decodeInputs, MAX_INPUTS_PER_PACKET, TICK_HZ, type InputPacket } from '@nn/shared';
+import { decodeInputs, encodeSnapshot, MAX_INPUTS_PER_PACKET, TICK_HZ, type InputPacket, type PlayerInput } from '@nn/shared';
 import { Bot, type BotOptions, type BotRoom } from './bot';
 
 /** Records what a bot sends; handlers registered by the bot can be fed by the test. */
@@ -109,5 +109,83 @@ describe('Bot', () => {
     now = 3100;
     bot.received(10);
     expect(bot.bytesPerSecond()).toEqual([1500, 300, 0]);
+  });
+
+  describe('helicopter', () => {
+    /** A snapshot: driving a car at (x, y, z) with heading h (forward = (sin h, cos h)), engine running. */
+    const flying = (x: number, y: number, z: number, h: number) => encodeSnapshot({
+      serverTick: 1, ackSeq: 0,
+      own: {
+        mode: 1, engine: 2, carId: 7, seat: 0, char: { x, y, z, vx: 0, vy: 0, vz: 0, grounded: false, downTicks: 0 },
+        car: { x, y, z, qx: 0, qy: Math.sin(h / 2), qz: 0, qw: Math.cos(h / 2), vx: 0, vy: 0, vz: 0, ax: 0, ay: 0, az: 0, steer: 0 },
+        bikeId: 0, fallTicks: 0, bike: null,
+      },
+      walkers: [], cars: [], riders: [], bikes: [], lamps: [], events: [],
+    });
+    const bounds = [{ x: -1000, z: -1000 }, { x: 1000, z: -1000 }, { x: 1000, z: 1000 }, { x: -1000, z: 1000 }];
+    const heli = (over: Partial<BotOptions> = {}) => {
+      const f = fakeRoom();
+      const bot = new Bot(f.room, opts({ role: 'heli', vehicles: [{ x: 0, z: 0, heading: 0 }], bounds, ...over }));
+      const feed = (x: number, y: number, z: number, h: number) => f.handlers.get('s')!(flying(x, y, z, h));
+      const inputs = (): PlayerInput[] => f.packets.flatMap(({ p }) => p.inputs);
+      return { ...f, bot, feed, inputs };
+    };
+    const wrap = (a: number) => Math.atan2(Math.sin(a), Math.cos(a));
+
+    it('boards its helicopter like a car, climbs straight up first, then flies forward on a fixed course', () => {
+      const h = heli();
+      h.bot.start();
+      vi.advanceTimersByTime(1000);
+      const tp = h.sent.find((s) => s.type === 'devTeleport')!.msg as { x: number; z: number };
+      expect(Math.hypot(tp.x, tp.z)).toBeCloseTo(2.2, 5);
+      expect(h.inputs().some((i) => i.use)).toBe(true);
+      h.feed(0, 10, 0, 0); // aboard, on its skids
+      vi.advanceTimersByTime(1000);
+      const n0 = h.inputs().length;
+      h.feed(0, 10, 0, 0);
+      vi.advanceTimersByTime(1000);
+      const climbing = h.inputs().slice(n0);
+      expect(climbing.every((i) => i.brake && i.forward === 0 && !i.run && !i.use)).toBe(true); // brake = climb
+      expect(h.bot.flew).toBe(false);
+      const course = h.bot.course!;
+      expect(course).not.toBeNull();
+      h.feed(0, 150, 0, course); // high up, facing its course
+      vi.advanceTimersByTime(1000);
+      const n1 = h.inputs().length;
+      vi.advanceTimersByTime(1000);
+      const cruising = h.inputs().slice(n1);
+      expect(cruising.every((i) => i.forward === 1 && !i.brake && Math.abs(i.right) < 1e-9)).toBe(true);
+      expect(h.bot.flew).toBe(true);
+      expect(h.bot.airborne).toBe(true);
+      expect(h.bot.course).toBe(course); // a straight line
+      h.feed(30 * Math.sin(course), 150, 30 * Math.cos(course), course);
+      vi.advanceTimersByTime(100);
+      expect(h.bot.airDistance).toBeCloseTo(30, 3);
+      expect(h.bot.turns).toBe(0);
+    });
+
+    it('steers towards its course (right > 0 turns the heading down) and turns back at the boundary', () => {
+      const h = heli();
+      h.bot.start();
+      h.feed(0, 10, 0, 0);
+      vi.advanceTimersByTime(500);
+      h.feed(0, 150, 0, 0);
+      vi.advanceTimersByTime(500);
+      const c0 = h.bot.course!;
+      // near the north edge, its course out of the boundary: a new course pointing inwards
+      h.feed(0, 150, 900, 0);
+      const course = (h.bot.course = 0.1); // (heading to the edge)
+      expect(course).toBe(0.1);
+      vi.advanceTimersByTime(500);
+      const c1 = h.bot.course!;
+      expect(Math.cos(c1) * (0 - 900)).toBeGreaterThan(0); // points back towards the centre (−z)
+      expect(h.bot.turns).toBe(1);
+      // facing away: steering towards the course, sign as the flight model wants (yaw rate = −right)
+      const n = h.inputs().length;
+      vi.advanceTimersByTime(500);
+      const err = wrap(c1 - 0);
+      for (const i of h.inputs().slice(n)) expect(Math.sign(i.right)).toBe(-Math.sign(err));
+      expect(c0).not.toBeNull();
+    });
   });
 });
