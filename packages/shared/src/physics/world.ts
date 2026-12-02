@@ -56,6 +56,8 @@ export function initRapier(): Promise<void> {
  *   bit 2  0x04 car chassis
  *   bit 3  0x08 people (walking capsules and their kinematic stand-ins)
  *   bit 4  0x10 bikes (ridden and parked)
+ *   bit 8 0x100 parked bikes whose body was made at rest, locked until something moving touches them; they ignore each
+ *               other (RESTING_BIKE_GROUPS, see ParkedBikes)
  * Cars ignore people in the solver (carHitsPeople handles that contact); everything else collides. A knocked-down
  * lamp only collides with the city and furniture (filter bits 0–1): no car body bulldozes it along, and no bike or
  * person is stopped by it; the wheel rays still roll over it.
@@ -182,6 +184,15 @@ export type BodyWatcher = { touched(handle: number): void; removed?(handle: numb
 const WATCHERS = new WeakMap<RAPIER.World, Set<BodyWatcher>>();
 /** RawRigidBodySet methods that can move, wake, put to sleep or retype a body (all take its handle first). */
 const TOUCHING = /^rb(Set|Apply|AddForce|AddTorque|WakeUp|Sleep|Reset|Lock|Enable)/;
+/**
+ * The RawRigidBodySet methods watchBodies relies on (rapier.js 0.21's names): the ones RigidBody's setters for pose,
+ * velocity, type, kinematic targets, enabling, waking and sleeping call, and creation and removal. A rapier.js that
+ * renamed any of them would silently stop the watch: watchBodies throws instead.
+ */
+export const WATCHED_RAW_METHODS: readonly string[] = [
+  'rbSetTranslation', 'rbSetRotation', 'rbSetLinvel', 'rbSetAngvel', 'rbSetBodyType', 'rbSetNextKinematicTranslation',
+  'rbSetNextKinematicRotation', 'rbSetEnabled', 'rbWakeUp', 'rbSleep', 'createRigidBody', 'remove',
+];
 
 /**
  * Tells `w` about every rigid body of `world` that is created (touched, with its new handle), removed, or changed by
@@ -197,6 +208,8 @@ export function watchBodies(world: RAPIER.World, w: BodyWatcher): () => void {
     WATCHERS.set(world, set);
     type Fn = (h: number, ...a: unknown[]) => unknown;
     const raw = world.bodies.raw as unknown as Record<string, Fn>;
+    const missing = WATCHED_RAW_METHODS.filter((n) => typeof raw[n] !== 'function');
+    if (missing.length > 0) throw new Error(`watchBodies: rapier.js's RawRigidBodySet has no ${missing.join(', ')} (renamed in this rapier version?)`);
     for (const name of Object.getOwnPropertyNames(Object.getPrototypeOf(raw))) {
       if (!TOUCHING.test(name) || typeof raw[name] !== 'function') continue;
       const f = raw[name].bind(raw);
