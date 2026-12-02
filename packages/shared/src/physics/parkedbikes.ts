@@ -4,7 +4,7 @@ import type { TileObjects } from '../world/simtile';
 import { RiddenBike, bikeColliderRadius } from './bike';
 import { BIKE_SPECS, BIKE_TYPES, type BikeType } from './biketypes';
 import { TUNING } from './tuning';
-import { BIKE_GROUPS, CAR_GROUPS, onBeforeStep, PROP_GROUPS, staticWorldFilter, type PhysicsWorld } from './world';
+import { BIKE_GROUPS, CAR_GROUPS, PROP_GROUPS, staticWorldFilter, type PhysicsWorld } from './world';
 
 /**
  * Ground under the wheels (y) and heading (forward = (sin h, cos h)). fall: lying on its left side (1, rider's left),
@@ -37,11 +37,6 @@ const LIE_FRICTION = 0.8;
 const LIE_LINEAR_DAMPING = 2;
 /** Bikes (bit 4) that only collide with the static city (bit 0): see LIE_HALF_X. */
 export const LYING_BIKE_GROUPS = 0x0010_0001;
-/**
- * A standing bike whose body was made at rest and that nothing has touched since (see create): bit 8, colliding with
- * everything but other such bikes (in the tiles bikes in a rack overlap each other).
- */
-export const RESTING_BIKE_GROUPS = 0x0100_feff;
 /** What knocks a standing bike over (membership bits): a car's chassis or a bike (ridden, or a parked one shoved into it). */
 const KNOCKERS = (CAR_GROUPS >>> 16) | (BIKE_GROUPS >>> 16);
 /** A standing bike a car or bike shoves along faster than SHOVE_SPEED (m/s) for parkedShoveSeconds falls over too. */
@@ -76,11 +71,6 @@ type Bike = { pose: BikePose; readonly home: BikePose; readonly type: BikeType; 
 export class ParkedBikes {
   /** Bikes in the world (ids 0 … count − 1); not all of them need be here (see ids). */
   readonly count: number;
-  /**
-   * Bikes whose body was made at rest and that nothing moving has touched since: the body is locked (no translation,
-   * no rotation), so the bike stays exactly at its stored pose (see create).
-   */
-  private readonly resting = new Set<number>();
   /** Whether a bike at (x, z) may get a body: the ground there is loaded (WorldSim sets it from the terrain fields). */
   hasGround: (x: number, z: number) => boolean = () => true;
   /** Terrain height at (x, z) where known, else null (the fallback under a bike being mounted; WorldSim sets it). */
@@ -118,13 +108,6 @@ export class ParkedBikes {
   /** An empty pool for a world of `count` bikes (ids 0 … count − 1), filled per chunk by addChunk. */
   constructor(private readonly pw: PhysicsWorld, count = 0) {
     this.count = count;
-    // before every step (also a replay's): a bike at rest that something moving touched in the last one is unlocked
-    onBeforeStep(pw, () => {
-      for (const id of this.resting) {
-        const b = this.bodies.get(id);
-        if (b && !b.isSleeping() && this.touchedByMover(b)) this.wake(id, b);
-      }
-    });
   }
 
   /** Ids of the displaced bikes (ridden, followed, or moved or fallen: isMoved), ascending; see CarPool.displaced. */
@@ -267,7 +250,7 @@ export class ParkedBikes {
     for (const f of foci) for (const id of this.grid.near(f.x, f.z, T.parkedPhysicsNear)) look.add(id);
     for (const id of [...look].sort((a, b) => a - b)) {
       const b = this.bikes.get(id)!, p = b.pose;
-      if (b.rider === null && !this.bodies.has(id) && dist(p) <= T.parkedPhysicsNear && this.hasGround(p.x, p.z)) this.create(id, true);
+      if (b.rider === null && !this.bodies.has(id) && dist(p) <= T.parkedPhysicsNear && this.hasGround(p.x, p.z)) this.create(id);
     }
   }
 
@@ -283,7 +266,6 @@ export class ParkedBikes {
         this.shoved.delete(id);
         continue;
       }
-      if (this.resting.has(id)) continue; // (locked: nothing to read)
       this.read(id, b);
       const v = b.linvel(), w = b.angvel().y;
       const last = this.lastVel.get(id) ?? [0, 0, 0];
@@ -317,25 +299,6 @@ export class ParkedBikes {
   }
 
   /** Whether a car or a bike touches the body of a parked bike. */
-  /** Whether a collider of a body that is neither fixed nor a bike at rest touches bike body `b`. */
-  private touchedByMover(b: RAPIER.RigidBody): boolean {
-    let hit = false;
-    this.pw.world.contactPairsWith(b.collider(0), (c) => {
-      const o = c.parent();
-      if (o && !o.isFixed() && c.collisionGroups() !== RESTING_BIKE_GROUPS) hit = true;
-    });
-    return hit;
-  }
-
-  /** Bike `id`, at rest so far: its body is unlocked and an ordinary bike's from now on. */
-  private wake(id: number, b: RAPIER.RigidBody): void {
-    this.resting.delete(id);
-    b.setEnabledTranslations(true, true, true, true);
-    b.setEnabledRotations(false, true, false, true);
-    const c = b.collider(0);
-    if (c.collisionGroups() === RESTING_BIKE_GROUPS) c.setCollisionGroups(BIKE_GROUPS);
-  }
-
   private touchesKnocker(b: RAPIER.RigidBody): boolean {
     const w = this.pw.world, mine = b.collider(0), near: RAPIER.Collider[] = [];
     // (pairs exist for overlapping bounding boxes, and for groups that do not collide: only real contact points count.
@@ -440,7 +403,6 @@ export class ParkedBikes {
     this.setFall(id, fallOf(pose));
     this.store(id, { ...pose });
     let b = this.bodies.get(id);
-    if (b && this.resting.has(id)) this.wake(id, b);
     if (!b) b = this.create(id);
     const t = { x: pose.x, y: pose.y + BOX_HALF_Y + 0.005, z: pose.z }, q = yawQuat(pose.heading);
     if (!this.followed.has(id)) {
@@ -531,7 +493,7 @@ export class ParkedBikes {
     const b = this.bodies.get(id);
     if (b) this.removeBody(id, b);
     if (this.forgetIfHome(id)) return;
-    if (b) this.create(id, true);
+    if (b) this.create(id);
   }
 
   /** A standing person (capsule from the ground at y) at (x, z) touches nothing solid. */
@@ -570,7 +532,6 @@ export class ParkedBikes {
   }
 
   private removeBody(id: number, b: RAPIER.RigidBody): void {
-    this.resting.delete(id);
     this.byHandle.delete(b.handle);
     this.pw.world.removeRigidBody(b);
     this.bodies.delete(id);
@@ -591,30 +552,21 @@ export class ParkedBikes {
     return R.ColliderDesc.cuboid(CARGO.has(type) ? bikeColliderRadius(spec) : SLIM_HALF_X, BOX_HALF_Y, hz)
       .setMass(spec.massParked)
       .setFriction(FRICTION)
-      .setCollisionGroups(this.resting.has(id) ? RESTING_BIKE_GROUPS : BIKE_GROUPS);
+      .setCollisionGroups(BIKE_GROUPS);
   }
 
-  /**
-   * A body for bike `id` at its stored pose. rest: it stands (or lies) there untouched (a body made for someone coming
-   * near, or after a reset): the body is locked until something that moves touches it (checked before every step). Unlocked it would
-   * slide down a steep spot, settle onto a surface a few cm above its stored height, or be pushed out by its
-   * neighbours in a rack: a bike nobody touched would count as moved (isMoved) because someone passed by.
-   */
-  private create(id: number, rest = false): RAPIER.RigidBody {
+  private create(id: number): RAPIER.RigidBody {
     const { rapier: R, world } = this.pw;
     const p = this.bikes.get(id)!.pose;
-    const desc = R.RigidBodyDesc.dynamic()
-      .setTranslation(p.x, p.y + BOX_HALF_Y + 0.005, p.z)
-      .setRotation(yawQuat(p.heading))
-      .enabledRotations(false, true, false)
-      .setLinearDamping(fallOf(p) !== 0 ? LIE_LINEAR_DAMPING : LINEAR_DAMPING)
-      .setAngularDamping(ANGULAR_DAMPING)
-      .setCanSleep(true);
-    if (rest) {
-      desc.lockTranslations().lockRotations();
-      this.resting.add(id);
-    } else this.resting.delete(id);
-    const b = world.createRigidBody(desc);
+    const b = world.createRigidBody(
+      R.RigidBodyDesc.dynamic()
+        .setTranslation(p.x, p.y + BOX_HALF_Y + 0.005, p.z)
+        .setRotation(yawQuat(p.heading))
+        .enabledRotations(false, true, false)
+        .setLinearDamping(fallOf(p) !== 0 ? LIE_LINEAR_DAMPING : LINEAR_DAMPING)
+        .setAngularDamping(ANGULAR_DAMPING)
+        .setCanSleep(true),
+    );
     world.createCollider(this.collider(id), b);
     this.bodies.set(id, b);
     this.byHandle.set(b.handle, id);

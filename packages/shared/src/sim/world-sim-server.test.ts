@@ -61,22 +61,20 @@ class Disk implements TileSource {
 
 type Server = { sim: WorldSim; disk: Disk; w: TiledWorldSource & { ids: { car(i: number): number; bike(i: number): number; lamp(i: number): number } } };
 
-async function server(delay = 6, plan = longStrip(), edit: (tiles: SimTile[]) => void = () => {}): Promise<Server> {
-  const w = fixtureWorld(plan);
-  edit(w.tiles);
+async function server(delay = 6): Promise<Server> {
+  const w = fixtureWorld(longStrip());
   const disk = new Disk(w.tiles, delay);
   const sim = await WorldSim.create({ manifest: w.manifest, source: disk }, { active: 'players', startEmpty: true });
   return { sim, disk, w };
 }
 
-/** One server tick: the disk answers, the paced update (the players urgent, `pending` waiting), the step; loading ms (CPU). */
+/** One server tick: the disk answers, the paced update (the players urgent, `pending` waiting), the step; loading ms. */
 async function tick(s: Server, inputs: Map<number, PlayerInput> = new Map(), pending: { x: number; z: number }[] = []): Promise<number> {
   s.disk.tick();
   await new Promise((r) => setImmediate(r)); // (the read's continuation: between ticks, as on the server)
-  // (thread CPU time: a test file sharing the machine with others is preempted, which wall time would count)
-  const t0 = process.threadCpuUsage();
+  const t0 = performance.now();
   s.sim.updateAround(pending, BUDGET, true);
-  const d = process.threadCpuUsage(t0), ms = (d.user + d.system) / 1000;
+  const ms = performance.now() - t0;
   s.sim.step(inputs);
   return ms;
 }
@@ -273,33 +271,6 @@ describe('WorldSim as the server loads it (paced, active players)', () => {
     expect(worst).toBeLessThan(2 * BUDGET);
     // behind it the chunks went: x0 is more than 400 m back
     expect(sim.tiled.loaded('0_0')).toBe(false);
-  }, 120_000);
-
-  test('parked bikes and cars a helicopter passes (bodies made for it) do not become displaced, though their surface lies above their tile height', async () => {
-    const plan = longStrip();
-    // along the flight line z ≈ 60: bikes 20 m south of it, cars 30 m north, x 200 … 1600
-    for (let x = 200; x <= 1600; x += 100) {
-      plan.bikes.push({ x, z: 40, heading: Math.PI / 2, type: 0, color: 0x3366cc });
-      plan.parked.push({ x: x + 50, z: 90 - 3, heading: Math.PI / 2, color: 0xffffff });
-    }
-    // as in the real tiles: a bike's tile height can lie a few cm under the surface its body comes to rest on
-    const s = await server(30, plan, (tiles) => { for (const t of tiles) for (const b of t.objects.bikes) b.y -= 0.08; });
-    const { sim, w } = s;
-    await join(s, 1, { x: 20, z: 57 });
-    await tick(s, new Map([[1, USE]]));
-    expect(sim.player(1).carId).toBe(w.ids.car(0));
-    for (let i = 0; i < 400; i++) await tick(s);
-    let bodies = 0;
-    const seen = new Set<number>();
-    for (let t = 0; t < 50 * TICK_HZ; t++) {
-      await tick(s, new Map([[1, { ...N, forward: 1, brake: t < 3 * TICK_HZ }]]));
-      for (const i of sim.bikes.activeIds()) if (!seen.has(i)) (seen.add(i), bodies++);
-      const d = sim.displaced();
-      expect(d.bikes, `tick ${t}`).toEqual([]);
-      expect(d.cars, `tick ${t}`).toEqual([w.ids.car(0)]); // (the helicopter itself)
-    }
-    expect(sim.player(1).pos.x).toBeGreaterThan(1650);
-    expect(bodies).toBeGreaterThanOrEqual(15); // (every bike along the line got a body on the way)
   }, 120_000);
 
   test('a tile that fails 6 times (the want ring met the first ones): the player whose ring needs it is held (no step, no fall, inputs ignored) while the other plays on; retried on the backoff, released the tick it is there', async () => {

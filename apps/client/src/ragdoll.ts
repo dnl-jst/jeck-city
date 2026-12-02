@@ -24,9 +24,9 @@ const KEEP_S = 20;
 const PART_GROUPS = 0x0020_0007;
 /** Copied cars: bit 2, colliding with ragdoll parts only. */
 const CAR_COPY_GROUPS = 0x0004_0020;
-/** Membership bits of the source world's colliders: cars (2; followed as moving bodies), people (3), bikes (4; 8: parked at rest). */
+/** Membership bits of the source world's colliders: cars (2; followed as moving bodies), people (3), bikes (4). */
 const CAR_MEMBER = 0x0004;
-const SKIP_MEMBERS = 0x0008 | 0x0010 | 0x0100;
+const SKIP_MEMBERS = 0x0008 | 0x0010;
 /** A dynamic body other than a car (a fallen lamp) moving faster than this (m/s) is not copied: it would be a stale obstacle. */
 const MOVING = 0.5;
 
