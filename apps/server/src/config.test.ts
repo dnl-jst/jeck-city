@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { JOIN_PER_IP_PER_MIN, MANIFEST_FILE, MAX_PLAYERS } from '@nn/shared';
-import { loadConfig, pickWorldDir, PLAYER_LIMIT } from './config';
+import { DEV_PLAYER_LIMIT, loadConfig, pickWorldDir, PLAYER_LIMIT } from './config';
 
 describe('loadConfig', () => {
   it('MAX_PLAYERS defaults to 60 and can be raised up to 100 by the environment', () => {
@@ -12,6 +12,18 @@ describe('loadConfig', () => {
     expect(loadConfig({ MAX_PLAYERS: '100' }).maxPlayers).toBe(PLAYER_LIMIT);
     expect(() => loadConfig({ MAX_PLAYERS: '101' })).toThrow();
     expect(() => loadConfig({ MAX_PLAYERS: '0' })).toThrow();
+  });
+
+  it('NN_MAX_PLAYERS raises the player cap beyond PLAYER_LIMIT in dev only (load tests with more bots)', () => {
+    expect(loadConfig({ NN_MAX_PLAYERS: '120' }).maxPlayers).toBe(120);
+    expect(loadConfig({ NN_MAX_PLAYERS: String(DEV_PLAYER_LIMIT) }).maxPlayers).toBe(DEV_PLAYER_LIMIT);
+    expect(() => loadConfig({ NN_MAX_PLAYERS: String(DEV_PLAYER_LIMIT + 1) })).toThrow();
+    expect(DEV_PLAYER_LIMIT).toBeLessThanOrEqual(256); // slots travel as u8
+    // wins over MAX_PLAYERS in dev; ignored in production, where MAX_PLAYERS and its cap of 100 stay
+    expect(loadConfig({ MAX_PLAYERS: '80', NN_MAX_PLAYERS: '150' }).maxPlayers).toBe(150);
+    expect(loadConfig({ NODE_ENV: 'production', NN_MAX_PLAYERS: '150' }).maxPlayers).toBe(MAX_PLAYERS);
+    expect(loadConfig({ NODE_ENV: 'production', MAX_PLAYERS: '80', NN_MAX_PLAYERS: '150' }).maxPlayers).toBe(80);
+    expect(() => loadConfig({ NODE_ENV: 'production', MAX_PLAYERS: '120' })).toThrow();
   });
 
   it('PUBLIC_URL becomes a scheme-less public address (the client adds wss:// itself)', () => {

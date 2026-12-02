@@ -51,6 +51,8 @@ type Env = Record<string, string | undefined>;
 
 /** Highest MAX_PLAYERS accepted from the environment (the default is MAX_PLAYERS = 60, sized for 2 vCPU). */
 export const PLAYER_LIMIT = 100;
+/** Highest NN_MAX_PLAYERS (dev only: load tests with more bots than a production server takes); slots travel as u8. */
+export const DEV_PLAYER_LIMIT = 250;
 
 const repoPath = (p: string): string => fileURLToPath(new URL(`../../../${p}`, import.meta.url));
 
@@ -127,7 +129,10 @@ export function loadConfig(env: Env = process.env, overrides: Partial<Config> = 
   const dev = env.NODE_ENV !== 'production';
   return {
     port: intEnv(env, 'PORT', 2567, 0, 65535),
-    maxPlayers: intEnv(env, 'MAX_PLAYERS', MAX_PLAYERS, 1, PLAYER_LIMIT),
+    // NN_MAX_PLAYERS (dev only) wins over MAX_PLAYERS and may go beyond PLAYER_LIMIT
+    maxPlayers: dev && env.NN_MAX_PLAYERS
+      ? intEnv(env, 'NN_MAX_PLAYERS', MAX_PLAYERS, 1, DEV_PLAYER_LIMIT)
+      : intEnv(env, 'MAX_PLAYERS', MAX_PLAYERS, 1, PLAYER_LIMIT),
     publicUrl: env.PUBLIC_URL ? env.PUBLIC_URL.trim().replace(/^[a-z][a-z0-9+.-]*:\/\//i, '').replace(/\/+$/, '') || null : null,
     logLevel,
     dev,
