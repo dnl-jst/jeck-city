@@ -125,16 +125,16 @@ const CHAR_FIELDS = ['x', 'y', 'z', 'vx', 'vy', 'vz'] as const;
 const CAR_FIELDS = ['x', 'y', 'z', 'qx', 'qy', 'qz', 'qw', 'vx', 'vy', 'vz', 'ax', 'ay', 'az', 'steer'] as const;
 const BIKE_FIELDS = ['x', 'y', 'z', 'heading', 'speed', 'steer', 'vy', 'crank'] as const;
 
-const SNAP_HEADER = 18; // version u8, tick u32, ack u32, walkers u8, cars u16, riders u8, bikes u16, lamps u16, events u8
-const OWN_BASE = 10 + 4 * CHAR_FIELDS.length; // mode, engine, carId u16, flags, downTicks u16, bikeId u16, fallTicks u8, char float32s
+const SNAP_HEADER = 24; // version u8, tick u32, ack u32, walkers u8, cars u32, riders u8, bikes u32, lamps u32, events u8
+const OWN_BASE = 14 + 4 * CHAR_FIELDS.length; // mode, engine, carId u32, flags, downTicks u16, bikeId u32, fallTicks u8, char float32s
 // (the own bike's state follows as float64s: the ridden bike's controller reacts to millimetres – a float32 position
 // makes the prediction miss a whole step of travel now and then)
 const WALKER_SIZE = 13;
-const CAR_SIZE = 24;
-const RIDER_SIZE = 17;
-const BIKE_SIZE = 13;
-const LAMP_SIZE = 17;
-const EVENT_SIZE = { knock: 2, impact: 8, lamp: 3, bell: 8 } as const;
+const CAR_SIZE = 26;
+const RIDER_SIZE = 19;
+const BIKE_SIZE = 15;
+const LAMP_SIZE = 19;
+const EVENT_SIZE = { knock: 2, impact: 8, lamp: 5, bell: 8 } as const;
 
 const clampInt = (v: number, lo: number, hi: number): number => (Number.isFinite(v) ? Math.max(lo, Math.min(hi, Math.round(v))) : 0);
 const I24 = 8388607;
@@ -153,6 +153,12 @@ class Writer {
   u16(v: number): void { this.dv.setUint16(this.o, clampInt(v, 0, 65535)); this.o += 2; }
   i16(v: number): void { this.dv.setInt16(this.o, clampInt(v, -32768, 32767)); this.o += 2; }
   u32(v: number): void { this.dv.setUint32(this.o, v >>> 0); this.o += 4; }
+  /** An id or a count: exact u32; anything else is a programming error and throws (never clamped). */
+  id32(v: number): void {
+    if (!Number.isInteger(v) || v < 0 || v > 0xffffffff) throw new RangeError(`id or count out of u32 range: ${v}`);
+    this.dv.setUint32(this.o, v);
+    this.o += 4;
+  }
   f32(v: number): void { this.dv.setFloat32(this.o, finite(v)); this.o += 4; }
   f64(v: number): void { this.dv.setFloat64(this.o, finite(v)); this.o += 8; }
   i24(v: number): void {
@@ -197,14 +203,14 @@ const writePose = (w: Writer, x: number, y: number, z: number, q: { x: number; y
 
 
 /**
- * Entity and event counts are u8 (walkers, riders, events) or u16 (cars, bikes, lamps) on the wire: longer lists are
- * cut to that bound, so the counts always match what follows.
+ * Walker, rider and event counts are u8: longer lists are cut to that bound, so the counts always match what follows.
+ * Car, bike and lamp counts are u32 (the interest radius bounds them in practice, but a pile-up of bodies has no hard
+ * bound) and all ids are u32; an id or count outside that range throws.
  */
 export function encodeSnapshot(full: Snapshot): Uint8Array {
   const s: Snapshot = {
     ...full,
     walkers: full.walkers.slice(0, 255), riders: full.riders.slice(0, 255), events: full.events.slice(0, 255),
-    cars: full.cars.slice(0, 65535), bikes: full.bikes.slice(0, 65535), lamps: full.lamps.slice(0, 65535),
   };
   const own = s.own;
   const size =
@@ -216,18 +222,18 @@ export function encodeSnapshot(full: Snapshot): Uint8Array {
   w.u32(s.serverTick);
   w.u32(s.ackSeq);
   w.u8(s.walkers.length);
-  w.u16(s.cars.length);
+  w.id32(s.cars.length);
   w.u8(s.riders.length);
-  w.u16(s.bikes.length);
-  w.u16(s.lamps.length);
+  w.id32(s.bikes.length);
+  w.id32(s.lamps.length);
   w.u8(s.events.length);
 
   w.u8(own.mode);
   w.u8(own.engine | (clampInt(own.seat, 0, 15) << 2)); // the seat shares the engine's byte
-  w.u16(own.carId);
+  w.id32(own.carId);
   w.u8((own.char.grounded ? 1 : 0) | (own.car ? 2 : 0) | (own.bike ? 4 : 0) | (own.bike?.grounded ? 8 : 0));
   w.u16(own.char.downTicks);
-  w.u16(own.bikeId);
+  w.id32(own.bikeId);
   w.u8(own.fallTicks);
   for (const k of CHAR_FIELDS) w.f32(own.char[k]);
   if (own.car) for (const k of CAR_FIELDS) w.f32(own.car[k]);
@@ -243,7 +249,7 @@ export function encodeSnapshot(full: Snapshot): Uint8Array {
     w.u8(k.state);
   }
   for (const c of s.cars) {
-    w.u16(c.id);
+    w.id32(c.id);
     // pose layout: pos 8 bytes + quat 6 bytes; the quaternion index rides in the flags byte
     const idx = writePose(w, c.x, c.y, c.z, { x: c.qx, y: c.qy, z: c.qz, w: c.qw });
     w.i16(qVel(c.vx));
@@ -254,7 +260,7 @@ export function encodeSnapshot(full: Snapshot): Uint8Array {
   }
   for (const r of s.riders) {
     w.u8(r.slot);
-    w.u16(r.bikeId);
+    w.id32(r.bikeId);
     w.i24(qPos(r.x));
     w.i16(qPos(r.y));
     w.i24(qPos(r.z));
@@ -264,7 +270,7 @@ export function encodeSnapshot(full: Snapshot): Uint8Array {
     w.u8((r.pedalling ? 1 : 0) | (r.airborne ? 2 : 0));
   }
   for (const b of s.bikes) {
-    w.u16(b.id);
+    w.id32(b.id);
     w.i24(qPos(b.x));
     w.i16(qPos(b.y));
     w.i24(qPos(b.z));
@@ -272,14 +278,14 @@ export function encodeSnapshot(full: Snapshot): Uint8Array {
     w.i8(b.fall);
   }
   for (const l of s.lamps) {
-    w.u16(l.i);
+    w.id32(l.i);
     const idx = writePose(w, l.x, l.y, l.z, { x: l.qx, y: l.qy, z: l.qz, w: l.qw });
     w.u8(idx);
   }
   for (const e of s.events) {
     if (e.t === 'knock') { w.u8(0); w.u8(e.slot); }
     else if (e.t === 'impact') { w.u8(1); w.i24(qPos(e.x)); w.i24(qPos(e.z)); w.u8(e.strength); }
-    else if (e.t === 'lamp') { w.u8(2); w.u16(e.i); }
+    else if (e.t === 'lamp') { w.u8(2); w.id32(e.i); }
     else { w.u8(3); w.u8(e.slot); w.i24(qPos(e.x)); w.i24(qPos(e.z)); }
   }
   return w.buf;
@@ -303,18 +309,18 @@ export function decodeSnapshot(b: Uint8Array): Snapshot | null {
   const serverTick = r.u32();
   const ackSeq = r.u32();
   const nWalkers = r.u8();
-  const nCars = r.u16();
+  const nCars = r.u32();
   const nRiders = r.u8();
-  const nBikes = r.u16();
-  const nLamps = r.u16();
+  const nBikes = r.u32();
+  const nLamps = r.u32();
   const nEvents = r.u8();
 
   const mode = r.u8();
   const engineSeat = r.u8(), engine = engineSeat & 3, seat = engineSeat >> 2;
-  const carId = r.u16();
+  const carId = r.u32();
   const flags = r.u8();
   const downTicks = r.u16();
-  const bikeId = r.u16();
+  const bikeId = r.u32();
   const fallTicks = r.u8();
   if (mode > 4 || engine > 2) return null;
   const hasCar = (flags & 2) !== 0, hasBike = (flags & 4) !== 0;
@@ -352,7 +358,7 @@ export function decodeSnapshot(b: Uint8Array): Snapshot | null {
   }
   const cars: SnapshotCar[] = [];
   for (let n = 0; n < nCars; n++) {
-    const id = r.u16();
+    const id = r.u32();
     const p = readPose(r);
     const vx = dqVel(r.i16());
     const vy = dqVel(r.i16());
@@ -368,7 +374,7 @@ export function decodeSnapshot(b: Uint8Array): Snapshot | null {
   const riders: SnapshotRider[] = [];
   for (let n = 0; n < nRiders; n++) {
     const slot = r.u8();
-    const bikeId = r.u16();
+    const bikeId = r.u32();
     const x = dqPos(r.i24());
     const y = dqPos(r.i16());
     const z = dqPos(r.i24());
@@ -380,12 +386,12 @@ export function decodeSnapshot(b: Uint8Array): Snapshot | null {
   }
   const bikes: SnapshotBike[] = [];
   for (let n = 0; n < nBikes; n++) {
-    const id = r.u16();
+    const id = r.u32();
     bikes.push({ id, x: dqPos(r.i24()), y: dqPos(r.i16()), z: dqPos(r.i24()), heading: dqHeading(r.u16()), fall: Math.sign(r.i8()) });
   }
   const lamps: SnapshotLamp[] = [];
   for (let n = 0; n < nLamps; n++) {
-    const i = r.u16();
+    const i = r.u32();
     const p = readPose(r);
     const q = unpackQuat({ a: p.a, b: p.b, c: p.c, idx: (r.u8() & 3) as 0 | 1 | 2 | 3 });
     lamps.push({ i, x: p.x, y: p.y, z: p.z, qx: q.x, qy: q.y, qz: q.z, qw: q.w });
@@ -399,8 +405,8 @@ export function decodeSnapshot(b: Uint8Array): Snapshot | null {
       if (r.left < 7) return null;
       events.push({ t: 'impact', x: dqPos(r.i24()), z: dqPos(r.i24()), strength: r.u8() });
     } else if (t === 2) {
-      if (r.left < 2) return null;
-      events.push({ t: 'lamp', i: r.u16() });
+      if (r.left < 4) return null;
+      events.push({ t: 'lamp', i: r.u32() });
     } else if (t === 3) {
       if (r.left < 7) return null;
       events.push({ t: 'bell', slot: r.u8(), x: dqPos(r.i24()), z: dqPos(r.i24()) });

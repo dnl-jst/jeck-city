@@ -10,6 +10,10 @@ import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { chromium } from 'playwright';
 import { browserArgs } from './browser-args.mjs';
+import { openWorld } from './world-read.mjs';
+
+/** m around the spawn the car is looked for in (the busiest street of parked cars there). */
+const CAR_SEARCH = 2000;
 
 const args = process.argv.slice(2);
 const [base, outDir] = args.filter((a) => !a.startsWith('--'));
@@ -20,11 +24,14 @@ if (!base || (!outDir && !frameOnly)) {
   process.exit(2);
 }
 
-const { parked } = await fetch(new URL('/world/manifest.json', base)).then((r) => r.json());
+// the cars within 2 km of the spawn (the tiles there: world-read.mjs)
+const w = await openWorld(base);
+const { parked } = await w.objectsNear(w.manifest.spawn.x, w.manifest.spawn.z, CAR_SEARCH);
 const near = (c) => parked.filter((o) => Math.hypot(o.x - c.x, o.z - c.z) < 40).length;
 /** Bright paint shows the body's shape; black cars hide it. */
 const bright = (c) => Math.max(c.color >> 16, (c.color >> 8) & 255, c.color & 255) > 150;
-const car = parked.filter((c) => c.type === type && bright(c)).map((c) => ({ ...c, n: near(c) })).sort((a, b) => b.n - a.n)[0];
+const inner = (c) => Math.hypot(c.x - w.manifest.spawn.x, c.z - w.manifest.spawn.z) <= CAR_SEARCH - 50; // (its neighbours all read)
+const car = parked.filter((c) => c.type === type && bright(c) && inner(c)).map((c) => ({ ...c, n: near(c) })).sort((a, b) => b.n - a.n)[0];
 if (!car) throw new Error(`no parked car of type ${type}`);
 console.log(`car at (${car.x.toFixed(1)}, ${car.z.toFixed(1)}), ${car.n} parked cars within 40 m`);
 const fwd = { x: Math.sin(car.heading), z: Math.cos(car.heading) }, left = { x: Math.cos(car.heading), z: -Math.sin(car.heading) };

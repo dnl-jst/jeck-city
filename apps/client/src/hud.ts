@@ -60,6 +60,7 @@ export const HUD_CSS = `
   .nn-net { position: fixed; z-index: 3; left: 50%; top: 14px; transform: translateX(-50%); padding: 4px 12px; border-radius: 12px;
     background: rgba(10,12,20,0.7); color: #ffb4a8; pointer-events: none; font: 13px/1.3 system-ui, sans-serif; }
   .nn-net:empty { display: none; }
+  .nn-ground { top: 50px; }
   .nn-wheel { position: fixed; left: 50%; top: 50%; width: min(340px, 80vmin); aspect-ratio: 1; pointer-events: none;
     transform: translate(-50%, -50%) scale(0.86); opacity: 0; visibility: hidden;
     transition: opacity 0.14s ease-out, transform 0.18s cubic-bezier(0.2, 0.9, 0.3, 1.25), visibility 0s 0.18s;
@@ -111,6 +112,7 @@ export class Hud {
   private readonly hint: HTMLDivElement;
   private readonly note: HTMLDivElement;
   private readonly net: HTMLDivElement;
+  private readonly ground: HTMLDivElement;
   private noteTimer = 0;
   private readonly loading: HTMLDivElement;
   private readonly attribution: HTMLDivElement;
@@ -133,6 +135,7 @@ export class Hud {
     this.hint = el('div', 'nn-hint', root);
     this.note = el('div', 'nn-note', root);
     this.net = el('div', 'nn-net', root);
+    this.ground = el('div', 'nn-net nn-ground', root);
     const style = document.createElement('style');
     style.textContent = HUD_CSS;
     document.head.append(style);
@@ -194,6 +197,11 @@ export class Hud {
   /** Connection status at the top centre (e.g. "Verbindung unterbrochen …"); '' hides it. */
   setNetStatus(text: string): void {
     this.net.textContent = text;
+  }
+
+  /** Why the figure stands still (its surroundings are still loading); '' hides it. */
+  setGroundNotice(text: string): void {
+    if (this.ground.textContent !== text) this.ground.textContent = text;
   }
 
   setAttribution(text: string): void {

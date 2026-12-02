@@ -1,13 +1,12 @@
-import type { MapData } from '@nn/shared';
 import { drawArrow, drawMap, drawPlayerDot, playerColor } from './draw';
 import type { MapPlayer } from './others';
-import type { MapGrid } from './grid';
-import { rotForYaw, worldToScreen, type MapView } from './view';
+import type { MapTiles } from './tiles';
+import { rotForYaw, viewBox, worldToScreen, type MapView } from './view';
 
 const SIZE = 180;
 const DIAMETER_M = 250;
 
-/** Round, heading-up minimap at the top right; redrawn on every update. */
+/** Round, heading-up minimap at the top right; redrawn on every update, from the map tiles around the player (MapTiles.follow). */
 export class Minimap {
   private readonly box: HTMLDivElement;
   private readonly ctx: CanvasRenderingContext2D;
@@ -15,7 +14,7 @@ export class Minimap {
   private readonly street: HTMLDivElement;
   private readonly dpr = Math.max(1, window.devicePixelRatio || 1);
 
-  constructor(root: HTMLElement, private readonly data: MapData, private readonly grid: MapGrid) {
+  constructor(root: HTMLElement, private readonly tiles: MapTiles) {
     this.box = div('nn-minimap', root);
     const disc = div('nn-minimap-disc', this.box);
     const canvas = document.createElement('canvas');
@@ -33,7 +32,7 @@ export class Minimap {
     const v: MapView = { cx: x, cz: z, scale: SIZE / DIAMETER_M, rot: rotForYaw(yaw), w: SIZE, h: SIZE };
     const ctx = this.ctx;
     ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
-    drawMap(ctx, this.data, this.grid, v, { minimap: true });
+    drawMap(ctx, this.tiles.query(...viewBox(v), true), v, { minimap: true });
     // Other players; those out of range sit on the rim, in their direction, a bit smaller.
     const rim = SIZE / 2 - 6;
     for (const o of others) {

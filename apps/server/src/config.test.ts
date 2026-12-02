@@ -1,6 +1,9 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { JOIN_PER_IP_PER_MIN, MAX_PLAYERS } from '@nn/shared';
-import { loadConfig, PLAYER_LIMIT } from './config';
+import { JOIN_PER_IP_PER_MIN, MANIFEST_FILE, MAX_PLAYERS } from '@nn/shared';
+import { loadConfig, pickWorldDir, PLAYER_LIMIT } from './config';
 
 describe('loadConfig', () => {
   it('MAX_PLAYERS defaults to 60 and can be raised up to 100 by the environment', () => {
@@ -50,5 +53,21 @@ describe('loadConfig', () => {
     expect(loadConfig({ RESTART_NOTICE_S: '600' }).restartNoticeS).toBe(600);
     expect(() => loadConfig({ NODE_ENV: 'production', RESTART_NOTICE_S: '601' })).toThrow();
     expect(() => loadConfig({ RESTART_NOTICE_S: '-1' })).toThrow();
+  });
+});
+
+describe('pickWorldDir', () => {
+  it('takes the built client\'s world only when its manifest is a tile world (version 3), else the pipeline output', () => {
+    const root = mkdtempSync(join(tmpdir(), 'nn-worlddir-'));
+    const dist = join(root, 'dist'), pub = join(root, 'public');
+    mkdirSync(dist);
+    expect(pickWorldDir(dist, pub)).toBe(pub); // no manifest
+    writeFileSync(join(dist, MANIFEST_FILE), JSON.stringify({ version: 2, chunks: [] }));
+    expect(pickWorldDir(dist, pub)).toBe(pub); // built before the tiles
+    writeFileSync(join(dist, MANIFEST_FILE), '{ not json');
+    expect(pickWorldDir(dist, pub)).toBe(pub);
+    writeFileSync(join(dist, MANIFEST_FILE), JSON.stringify({ version: 3, chunks: [] }));
+    expect(pickWorldDir(dist, pub)).toBe(dist);
+    rmSync(root, { recursive: true });
   });
 });

@@ -1,10 +1,11 @@
 import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { Client, type Room } from '@colyseus/sdk';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
-  CHAT_TEXTS, decodeSnapshot, encodeInputs, headingOf, KNOCKDOWN_S, NEUTRAL_INPUT, PROTOCOL_VERSION, weatherPreset, WORLD_INDEX_FILE,
+  CHAT_TEXTS, decodeSnapshot, encodeInputs, headingOf, KNOCKDOWN_S, NEUTRAL_INPUT, PROTOCOL_VERSION, MANIFEST_FILE, weatherPreset, WORLD_INDEX_FILE,
   worldHash, type ChatLineMsg, type PlayerInput, type Snapshot,
 } from '@nn/shared';
 import { loadConfig } from './config';
@@ -15,8 +16,11 @@ import { SERVER_VERSION } from './version';
 const clientDir = mkdtempSync(join(tmpdir(), 'nn-dist-'));
 writeFileSync(join(clientDir, 'index.html'), '<h1>nippes</h1>');
 const base = { port: 0, maxPlayers: 2, logLevel: 'error' as const, joinPerMin: 1000, reconnectS: 3, clientDir, weather: 'off' as const };
-const cfg = loadConfig({}, base);
-const haveAssets = ['manifest.json', 'collision.bin', 'terrain.bin', WORLD_INDEX_FILE].every((f) => existsSync(`${cfg.worldDir}/${f}`));
+/** The real tile world: NN_TILE_WORLD (relative to the repository root, or absolute), default data/reference/world-s2. */
+const REPO = fileURLToPath(new URL('../../../', import.meta.url));
+const worldDir = (process.env.NN_TILE_WORLD ?? 'data/reference/world-s2').replace(/^(?!\/)/, REPO);
+const cfg = loadConfig({}, { ...base, worldDir });
+const haveAssets = [MANIFEST_FILE, WORLD_INDEX_FILE].every((f) => existsSync(`${cfg.worldDir}/${f}`));
 /** worldHash() over a file of the world directory. */
 const hashOf = async (file: string): Promise<string> => {
   const b = readFileSync(`${cfg.worldDir}/${file}`);
@@ -32,7 +36,7 @@ async function until(cond: () => boolean, timeoutMs = 3000): Promise<void> {
   }
 }
 
-describe.skipIf(!haveAssets)('nippes room', () => {
+describe.skipIf(!haveAssets)(haveAssets ? 'nippes room' : `nippes room [SKIPPED: no tile world in ${worldDir}; set NN_TILE_WORLD]`, () => {
   let srv: RunningServer;
   let hash: string;
   const open: Room[] = [];
@@ -96,8 +100,8 @@ describe.skipIf(!haveAssets)('nippes room', () => {
     expect(e2.code).toBe(409);
   });
 
-  it('a join with the hash of manifest.json is rejected as a version conflict', async () => {
-    const e = await rejection(join('Jupp', { worldHash: await hashOf('manifest.json') }));
+  it('a join with the hash of the manifest is rejected as a version conflict', async () => {
+    const e = await rejection(join('Jupp', { worldHash: await hashOf(MANIFEST_FILE) }));
     expect(e.code).toBe(409);
     expect(e.message).toBe('version');
   });
@@ -243,7 +247,7 @@ describe.skipIf(!haveAssets)('nippes room', () => {
   const teleport = (r: Room, x: number, z: number) => r.send('devTeleport', { x, z });
   /** Position beside car 0 (right side, 2 m) so that `use` enters it. */
   const besideCar = (side: number) => {
-    const pose = srv.room.sim.cars.vehicle(0)?.pose() ?? srv.room.sim.cars.poses[0]!;
+    const pose = srv.room.sim.cars.vehicle(0)?.pose() ?? srv.room.sim.cars.pose(0)!;
     const h = headingOf(pose);
     return { pose, h, x: pose.x + Math.cos(h) * side, z: pose.z - Math.sin(h) * side };
   };
@@ -262,6 +266,65 @@ describe.skipIf(!haveAssets)('nippes room', () => {
     await leaveAll();
   });
 
+  it('the server holds every tile of the directory', () => {
+    const tiled = srv.room.sim.tiled!;
+    expect(tiled.keys().length).toBe(tiled.dir.chunks.length);
+    expect(tiled.keys().length).toBeGreaterThan(100);
+  });
+
+  it('devTeleport to a far chunk puts the figure there on the ground, and its snapshot says so', async () => {
+    const a = await join('Anna');
+    const wa = watch(a);
+    await until(() => !!wa.last);
+    const sp = srv.room.sim.spawn;
+    // a chunk about 2 km from the spawn, with terrain: its middle
+    const far = srv.room.sim.tiled!.dir.chunks.find((e) => Math.hypot(e.ix * 200 + 100 - sp.x, e.iz * 200 + 100 - sp.z) > 2000 && srv.room.sim.tiled!.fields.covers(e.ix * 200 + 100, e.iz * 200 + 100))!;
+    const x = far.ix * 200 + 100, z = far.iz * 200 + 100;
+    teleport(a, x, z);
+    await until(() => !!wa.last && Math.hypot(wa.last.own.char.x - x, wa.last.own.char.z - z) < 2, 3000);
+    await sleep(500);
+    const p = srv.room.sim.player(slotOf(a)).pos;
+    expect(Math.hypot(p.x - x, p.z - z)).toBeLessThan(2);
+    expect(Math.abs(p.y - srv.room.sim.tiled!.fields.heightAt(x, z))).toBeLessThan(5);
+    expect(wa.last!.own.char.grounded).toBe(true);
+    await leaveAll();
+  });
+
+  it('devTeleport to a spot without terrain (outside the world, a 0 × 0 chunk, a clipped tile\'s missing part) is ignored: the player stays, the room keeps ticking', async () => {
+    const a = await join('Anna');
+    const wa = watch(a);
+    await until(() => !!wa.last);
+    const sim = srv.room.sim, tw = sim.tiled!, slot = slotOf(a);
+    /** Points every 10 m inside a chunk's square. */
+    const inside = (e: { ix: number; iz: number }) => {
+      const out: { x: number; z: number }[] = [];
+      for (let u = 5; u < 200; u += 10) for (let v = 5; v < 200; v += 10) out.push({ x: e.ix * 200 + u, z: e.iz * 200 + v });
+      return out;
+    };
+    const covered = (p: { x: number; z: number }) => tw.fields.covers(p.x, p.z);
+    const empty = tw.dir.chunks.find((e) => inside(e).every((p) => !covered(p)))!;
+    const clipped = tw.dir.chunks.map(inside).find((ps) => ps.some(covered) && ps.some((p) => !covered(p)))!;
+    expect(empty).toBeDefined();
+    expect(clipped).toBeDefined();
+    const targets = [{ x: 1e6, z: -1e6 }, inside(empty)[200]!, clipped.find((p) => !covered(p))!];
+    for (const p of targets) {
+      const before = sim.player(slot).pos;
+      teleport(a, p.x, p.z);
+      await sleep(150);
+      expect(sim.hasPlayer(slot)).toBe(true);
+      const now = sim.player(slot).pos;
+      expect(Math.hypot(now.x - before.x, now.z - before.z)).toBeLessThan(0.5);
+    }
+    const tick = wa.last!.serverTick;
+    await sleep(300);
+    expect(wa.last!.serverTick).toBeGreaterThan(tick + 10);
+    // a valid teleport afterwards still lands
+    const sp = sim.spawn;
+    teleport(a, sp.x + 3, sp.z);
+    await until(() => Math.hypot(sim.player(slot).pos.x - sp.x - 3, sim.player(slot).pos.z - sp.z) < 1);
+    await leaveAll();
+  });
+
   it('enter is exclusive', async () => {
     const a = await join('Anna'), b = await join('Bert');
     const { x, z } = besideCar(2);
@@ -276,7 +339,7 @@ describe.skipIf(!haveAssets)('nippes room', () => {
     pb.stop();
     const modes = [slotOf(a), slotOf(b)].map((s) => srv.room.sim.player(s).mode);
     expect(modes.filter((m) => m === 'drive')).toHaveLength(1);
-    expect(srv.room.sim.cars.driver[0]).not.toBeNull();
+    expect(srv.room.sim.cars.driverOf(0)).not.toBeNull();
     await leaveAll();
   });
 
@@ -285,15 +348,16 @@ describe.skipIf(!haveAssets)('nippes room', () => {
    * and the points 1 m left/right of it.
    */
   const lonelyBike = () => {
-    const sim = srv.room.sim, sp = sim.bikes.poses[0]!;
+    const sim = srv.room.sim, sp = sim.bikes.pose(0)!;
     let best = -1, bestD = Infinity;
-    sim.bikes.poses.forEach((b, i) => {
-      if (sim.bikes.rider[i] !== null || sim.cars.poses.some((c) => Math.hypot(c.x - b.x, c.z - b.z) < 6)) return;
-      if (sim.bikes.poses.some((o, j) => j !== i && Math.hypot(o.x - b.x, o.z - b.z) < 4)) return;
+    for (const i of sim.bikes.ids()) {
+      const b = sim.bikes.pose(i)!;
+      if (sim.bikes.riderOf(i) !== null || sim.cars.ids().some((c) => Math.hypot(sim.cars.pose(c)!.x - b.x, sim.cars.pose(c)!.z - b.z) < 6)) continue;
+      if (sim.bikes.ids().some((j) => j !== i && Math.hypot(sim.bikes.pose(j)!.x - b.x, sim.bikes.pose(j)!.z - b.z) < 4)) continue;
       const d = Math.hypot(b.x - sp.x, b.z - sp.z);
       if (d < bestD) [best, bestD] = [i, d];
-    });
-    const b = sim.bikes.poses[best]!;
+    }
+    const b = sim.bikes.pose(best)!;
     const lx = Math.cos(b.heading), lz = -Math.sin(b.heading);
     return { id: best, left: { x: b.x + lx, z: b.z + lz }, right: { x: b.x - lx, z: b.z - lz } };
   };
@@ -313,7 +377,7 @@ describe.skipIf(!haveAssets)('nippes room', () => {
     const modes = slots.map((s) => srv.room.sim.player(s).mode);
     expect(modes.filter((m) => m === 'ride')).toHaveLength(1);
     const rider = slots[modes.indexOf('ride')]!;
-    expect(srv.room.sim.bikes.rider[bike.id]).toBe(rider);
+    expect(srv.room.sim.bikes.riderOf(bike.id)).toBe(rider);
     const [riderRoom, otherWatch, riderWatch] = rider === slots[0] ? [a, wb, wa] : [b, wa, wb];
     // the rider's own snapshot says ride on that bike; the other one sees a rider entry and the slow state
     await until(() => riderWatch.last?.own.mode === 3 && otherWatch.last!.riders.length === 1);
@@ -385,7 +449,7 @@ describe.skipIf(!haveAssets)('nippes room', () => {
     hardClose(a);
     await sleep(1200);
     expect(srv.room.sim.player(slot).mode).toBe('drive');
-    expect(srv.room.sim.cars.driver[0]).toBe(slot);
+    expect(srv.room.sim.cars.driverOf(0)).toBe(slot);
     const a2 = await client().reconnect(token);
     open.push(a2);
     const w = watch(a2);
@@ -393,7 +457,7 @@ describe.skipIf(!haveAssets)('nippes room', () => {
     expect(slotOf(a2)).toBe(slot);
     expect(w.last!.own.mode).toBe(1);
     expect(w.last!.own.carId).toBe(0);
-    expect(srv.room.sim.cars.driver[0]).toBe(slot);
+    expect(srv.room.sim.cars.driverOf(0)).toBe(slot);
     await leaveAll();
   }, 20_000);
 
@@ -412,7 +476,7 @@ describe.skipIf(!haveAssets)('nippes room', () => {
     await sleep(1500);
     expect(srv.room.sim.hasPlayer(slot)).toBe(true);
     await until(() => !srv.room.sim.hasPlayer(slot), 5000);
-    expect(srv.room.sim.cars.driver[0]).toBeNull();
+    expect(srv.room.sim.cars.driverOf(0)).toBeNull();
     await until(() => srv.room.clients.length === 0);
   }, 20_000);
 

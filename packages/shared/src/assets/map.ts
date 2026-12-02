@@ -1,6 +1,9 @@
 /**
- * Map data (apps/client/public/world/map.json), written by the pipeline and loaded separately from the manifest.
- * Local coordinates in metres: x east, z south. All point lists are flat [x0, z0, x1, z1, …].
+ * Map data, written by the pipeline: the whole map (in memory only, cut into the rest), the 1 km map tiles (map_<kx>_<kz>.json:
+ * the items whose bounding box overlaps the tile, bounds = the tile's square, boundary empty) and the overview
+ * (map_overview.json: bounds, boundary, water, tram and tram stops whole, the main roads), all listed in the
+ * manifest's mapTiles. The client reads the tiles and the overview. Local coordinates in metres: x east, z south. All
+ * point lists are flat [x0, z0, x1, z1, …].
  */
 export type MapRoad = { kind: string; name?: string; width: number; pts: number[] };
 export type MapData = {

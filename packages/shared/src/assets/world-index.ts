@@ -6,14 +6,15 @@ export type WorldIndex = { version: 1; files: Record<string, { hash: string; byt
 
 export const WORLD_INDEX_FILE = 'index.json';
 
-/** Files the server loads from the world directory. */
-export const SERVER_WORLD_FILES = [
-  'index.json',
-  'manifest.json',
-  'collision.bin',
-  'terrain.bin',
-  'transit-collision.bin',
-] as const;
+/** The world's manifest (version 3: chunk directory, spawn, boundary, models; assets/manifest.ts). */
+export const MANIFEST_FILE = 'manifest.json';
+
+const SIM_TILE_RE = /^sim_-?\d+_-?\d+\.bin$/;
+
+/** Whether the server loads `name` (relative to the world directory): index.json, the manifest and the sim tiles. */
+export function isServerWorldFile(name: string): boolean {
+  return name === WORLD_INDEX_FILE || name === MANIFEST_FILE || SIM_TILE_RE.test(name);
+}
 
 const HASH_RE = /^[0-9a-f]{32}$/;
 

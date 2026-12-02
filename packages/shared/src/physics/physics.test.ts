@@ -2,14 +2,20 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, test, vi } from 'vitest';
-import { decodeCollision, type CollisionAsset } from '../assets/collision';
-import { decodeTerrain, heightAt, type TerrainGrid } from '../assets/terrain';
+import type { CollisionAsset } from '../assets/collision';
+import { parseManifestV3 } from '../assets/manifest';
+import { heightAt, type TerrainGrid } from '../assets/terrain';
+import { MANIFEST_FILE } from '../assets/world-index';
+import { ChunkDirectory } from '../world/directory';
+import { fileSource } from '../world/source';
+import { TiledWorld } from '../world/tiled-world';
 import { Character, type CharacterInput } from './character';
 import { headingOf } from '../sim/rules';
 import { FixedStepper } from './step';
 import { TUNING } from './tuning';
 import { Vehicle, VEHICLE_REST_Y, type VehicleInput } from './vehicle';
 import { createPhysicsWorld, EXPECTED_RAPIER, initRapier, staticWorldFilter, type PhysicsWorld } from './world';
+import { testWorld } from './world.test-util';
 
 const DT = 1 / 60;
 const KMH = 3.6;
@@ -69,12 +75,12 @@ describe('rapier', () => {
     const pkg = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8'));
     expect(EXPECTED_RAPIER).toBe(pkg.dependencies['@dimforge/rapier3d-compat']);
     await initRapier();
-    const pw = await createPhysicsWorld(miniScene());
+    const pw = await testWorld(miniScene());
     expect(pw.rapier.version()).toBe(EXPECTED_RAPIER);
   });
 
   test('staticWorldFilter: a ray down from (0, 1, 0) hits the fixed ground, not a character standing there', async () => {
-    const pw = await createPhysicsWorld(miniScene());
+    const pw = await testWorld(miniScene());
     const c = new Character(pw, { x: 0, y: 0, z: 0 });
     runChar(pw, c, idle, 0.2);
     const R = pw.rapier;
@@ -84,7 +90,7 @@ describe('rapier', () => {
   });
 
   test('a step does not rescan every body and collider handle (rapier.js soft-body remap), and the wrappers stay valid', async () => {
-    const pw = await createPhysicsWorld(miniScene());
+    const pw = await testWorld(miniScene());
     const R = pw.rapier, w = pw.world;
     const scans = vi.spyOn(w.colliders, 'unmapRemovedColliders');
     const box = w.createRigidBody(R.RigidBodyDesc.dynamic().setTranslation(0, 2, 0));
@@ -121,7 +127,7 @@ describe('terrain', () => {
   test('heightfield matches heightAt (pins TERRAIN_DIAGONAL)', async () => {
     // Off-centre origin so a wrong collider translation shows up, and a hill so both diagonals give different heights.
     const t = grid(-7.5, 13, 21, 17, (x, z) => 3 * Math.sin(x / 4) * Math.cos(z / 5)); // non-square: catches swapped rows/cols
-    const pw = await createPhysicsWorld(noCity(), t);
+    const pw = await testWorld(noCity(), t);
     const R = pw.rapier;
     let seed = 12345;
     const rnd = () => ((seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648);
@@ -144,7 +150,7 @@ describe('terrain', () => {
 
   test('character stands still on a 5 % heightfield slope', async () => {
     const t = grid(0, 0, 200, 200, (x) => 0.05 * x);
-    const pw = await createPhysicsWorld(noCity(), t);
+    const pw = await testWorld(noCity(), t);
     const c = new Character(pw, { x: 50, y: heightAt(t, 50, 50) + 1, z: 50 });
     runChar(pw, c, idle, 2); // 120 steps
     const p = c.position();
@@ -158,7 +164,7 @@ describe('terrain', () => {
       return 3 * s * s * (3 - 2 * s); // smoothstep: no kinks at either end
     };
     const t = grid(0, -20, 300, 41, (x) => ramp(x));
-    const pw = await createPhysicsWorld(noCity(), t);
+    const pw = await testWorld(noCity(), t);
     const car = new Vehicle(pw, { x: 50, z: 0, heading: Math.PI / 2, y: heightAt(t, 50, 0) }); // facing east, up the ramp
     car.setOccupied(true);
     let minClearance = Infinity;
@@ -187,7 +193,7 @@ describe('terrain', () => {
     quad([x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1]);
     const asset = { vertices: new Float32Array(v), indices: new Uint32Array(idx), boundary: new Float32Array([-110, -50, 110, -50, 110, 50, -110, 50]) };
 
-    const pw = await createPhysicsWorld(asset, t);
+    const pw = await testWorld(asset, t);
     const c = new Character(pw, { x: 0, y: 2, z: 3 });
     runChar(pw, c, { forward: 1, right: 0, run: false, yaw: 0 }, 3);
     expect(c.position().z).toBeGreaterThan(7);
@@ -201,10 +207,10 @@ describe('terrain', () => {
     expect(car.speed()).toBeGreaterThan(2);
   });
 
-  test('boundary walls follow the terrain: at the high end (10 m up) they still stop the character', async () => {
+  test('reference test world (testWorld\'s whole-grid walls; the tiled walls: tiled-world.test): boundary walls follow the terrain, at the high end (10 m up) they still stop the character', async () => {
     // Rises 10 m from x = −20 to x = 20; the boundary square ±40 has its east wall on the high plateau.
     const t = grid(-60, -60, 121, 121, (x) => 10 * Math.min(1, Math.max(0, (x + 20) / 40)));
-    const pw = await createPhysicsWorld(noCity([-40, -40, 40, -40, 40, 40, -40, 40]), t);
+    const pw = await testWorld(noCity([-40, -40, 40, -40, 40, 40, -40, 40]), t);
     const c = new Character(pw, { x: 35, y: 10, z: 0 });
     runChar(pw, c, { forward: 1, right: 0, run: true, yaw: Math.PI / 2 }, 3); // east
     expect(c.position().x).toBeLessThan(40 - 0.25);
@@ -215,7 +221,7 @@ describe('terrain', () => {
 
 describe('collision mesh', () => {
   test('degenerate triangles (coincident or collinear corners) are dropped from the city trimesh', async () => {
-    const pw = await createPhysicsWorld({
+    const pw = await testWorld({
       vertices: new Float32Array([
         -5, 0, -5, -5, 0, 5, 5, 0, 5, // a real triangle (small enough not to be subdivided)
         1, 0, 1, 1, 0, 1, 2, 0, 3, // two coincident corners (distinct indices)
@@ -234,7 +240,7 @@ describe('collision mesh', () => {
 
 describe('character', () => {
   test('dispose removes its body, collider and controller from the world', async () => {
-    const pw = await createPhysicsWorld(miniScene());
+    const pw = await testWorld(miniScene());
     const bodies = pw.world.bodies.len(), colliders = pw.world.colliders.len();
     const c = new Character(pw, { x: 0, y: 0, z: -20 });
     expect(pw.world.bodies.len()).toBe(bodies + 1);
@@ -246,7 +252,7 @@ describe('character', () => {
   });
 
   test('spawned at y = 1 stands on the ground after 1 s', async () => {
-    const pw = await createPhysicsWorld(miniScene());
+    const pw = await testWorld(miniScene());
     const c = new Character(pw, { x: 0, y: 1, z: -20 });
     runChar(pw, c, idle, 1);
     expect(c.position().y).toBeGreaterThan(-0.05);
@@ -254,7 +260,7 @@ describe('character', () => {
   });
 
   test('walking into the wall for 5 s stays in front of it', async () => {
-    const pw = await createPhysicsWorld(miniScene());
+    const pw = await testWorld(miniScene());
     const c = new Character(pw, { x: 5, y: 0, z: -20 });
     runChar(pw, c, { forward: 1, right: 0, run: false, yaw: Math.PI / 2 }, 5);
     expect(c.position().x).toBeLessThan(10 - 0.3);
@@ -262,7 +268,7 @@ describe('character', () => {
   });
 
   test('walking speed is 1.6 m/s, running reaches 5.5 ± 0.3 m/s', async () => {
-    const pw = await createPhysicsWorld(miniScene());
+    const pw = await testWorld(miniScene());
     const c = new Character(pw, { x: -50, y: 0, z: -20 });
     runChar(pw, c, { forward: 1, right: 0, run: false, yaw: Math.PI }, 1);
     expect(Math.hypot(c.velocity().x, c.velocity().z)).toBeCloseTo(1.6, 1);
@@ -273,14 +279,14 @@ describe('character', () => {
   });
 
   test('right strafes to the right of the facing direction', async () => {
-    const pw = await createPhysicsWorld(miniScene());
+    const pw = await testWorld(miniScene());
     const c = new Character(pw, { x: -50, y: 0, z: -20 });
     runChar(pw, c, { forward: 0, right: 1, run: false, yaw: 0 }, 1);
     expect(c.position().x).toBeLessThan(-51); // facing south (+z), right is west (−x)
   });
 
   test('steps up the 0.12 m kerb', async () => {
-    const pw = await createPhysicsWorld(miniScene());
+    const pw = await testWorld(miniScene());
     const c = new Character(pw, { x: 0, y: 0, z: 3 });
     runChar(pw, c, { forward: 1, right: 0, run: false, yaw: 0 }, 3);
     expect(c.position().z).toBeGreaterThan(7);
@@ -289,7 +295,7 @@ describe('character', () => {
   });
 
   test('cannot walk through the boundary wall', async () => {
-    const pw = await createPhysicsWorld(miniScene());
+    const pw = await testWorld(miniScene());
     const c = new Character(pw, { x: -245, y: 0, z: -20 });
     runChar(pw, c, { forward: 1, right: 0, run: true, yaw: -Math.PI / 2 }, 3);
     expect(c.position().x).toBeGreaterThan(-250 + 0.25);
@@ -298,7 +304,7 @@ describe('character', () => {
 
   test('does not sink into a huge ground triangle (like the real 2.5 km ground rectangle)', async () => {
     const S = 1300;
-    const pw = await createPhysicsWorld({
+    const pw = await testWorld({
       vertices: new Float32Array([-S, 0, -S, -S, 0, S, S, 0, S, S, 0, -S]),
       indices: new Uint32Array([0, 1, 2, 0, 2, 3]),
       boundary: new Float32Array([-1200, -1200, 1200, -1200, 1200, 1200]),
@@ -314,7 +320,7 @@ describe('character', () => {
   });
 
   test('teleport moves the feet there at once; the character then stands and collides from there', async () => {
-    const pw = await createPhysicsWorld(miniScene());
+    const pw = await testWorld(miniScene());
     const c = new Character(pw, { x: 0, y: 0, z: -20 });
     runChar(pw, c, { forward: 1, right: 0, run: true, yaw: 0 }, 0.5);
     c.teleport({ x: 0, y: 0.12, z: 20 }); // onto the kerb slab
@@ -330,7 +336,7 @@ describe('character', () => {
   });
 
   test('jump: rises about 1 m, lands again, no second jump in the air', async () => {
-    const pw = await createPhysicsWorld(miniScene());
+    const pw = await testWorld(miniScene());
     const c = new Character(pw, { x: 0, y: 0, z: -20 });
     runChar(pw, c, idle, 0.5);
     c.applyInput({ ...idle, jump: true });
@@ -347,7 +353,7 @@ describe('character', () => {
   });
 
   test('jumping while running at a 1.4 m block climbs onto it; at a 4 m wall it is a plain jump', async () => {
-    const pw = await createPhysicsWorld(miniScene());
+    const pw = await testWorld(miniScene());
     const c = new Character(pw, { x: 198, y: 0, z: 192 });
     runChar(pw, c, idle, 0.3);
     const run = { forward: 1, right: 0, run: true, yaw: 0 };
@@ -371,7 +377,7 @@ describe('character', () => {
   });
 
   test('setEnabled(false) removes it from collision queries', async () => {
-    const pw = await createPhysicsWorld(miniScene());
+    const pw = await testWorld(miniScene());
     const a = new Character(pw, { x: 0, y: 0, z: -20 });
     const b = new Character(pw, { x: 2, y: 0, z: -20 });
     runChar(pw, b, idle, 0.2);
@@ -385,7 +391,7 @@ describe('vehicle', () => {
   const full: VehicleInput = { throttle: 1, steer: 0, brake: false };
 
   test('an occupied car on flat ground rests on all 4 wheels after 30 steps', async () => {
-    const pw = await createPhysicsWorld(miniScene());
+    const pw = await testWorld(miniScene());
     const car = new Vehicle(pw, { x: -150, z: 0, heading: 0 });
     car.setOccupied(true);
     for (let i = 0; i < 30; i++) {
@@ -397,7 +403,7 @@ describe('vehicle', () => {
   });
 
   test('brake alone wakes a sleeping occupied car', async () => {
-    const pw = await createPhysicsWorld(miniScene());
+    const pw = await testWorld(miniScene());
     const car = new Vehicle(pw, { x: -150, z: 0, heading: 0 });
     car.setOccupied(true);
     car.chassis.sleep();
@@ -407,7 +413,7 @@ describe('vehicle', () => {
   });
 
   test('full throttle for 10 s: 50 km/h < speed ≤ 61 km/h', async () => {
-    const pw = await createPhysicsWorld(miniScene());
+    const pw = await testWorld(miniScene());
     const car = new Vehicle(pw, { x: -150, z: 0, heading: Math.PI }); // heading north (−z)
     car.setOccupied(true);
     runCar(pw, car, full, 10);
@@ -417,7 +423,7 @@ describe('vehicle', () => {
   });
 
   test('full reverse is capped at 20 km/h', async () => {
-    const pw = await createPhysicsWorld(miniScene());
+    const pw = await testWorld(miniScene());
     const car = new Vehicle(pw, { x: -150, z: 0, heading: 0 });
     car.setOccupied(true);
     runCar(pw, car, { throttle: -1, steer: 0, brake: false }, 8);
@@ -428,7 +434,7 @@ describe('vehicle', () => {
 
   /** From top speed heading north: holds `input` until the car stands (or 6 s); returns the distance covered. */
   const stopWith = async (input: VehicleInput): Promise<{ dist: number; car: Vehicle }> => {
-    const pw = await createPhysicsWorld(miniScene());
+    const pw = await testWorld(miniScene());
     const car = new Vehicle(pw, { x: -150, z: 0, heading: Math.PI }); // heading north (−z)
     car.setOccupied(true);
     runCar(pw, car, full, 10);
@@ -459,7 +465,7 @@ describe('vehicle', () => {
 
   test('the handbrake in a bend lets the tail swing out: the car turns much further than by steering alone, sliding sideways', async () => {
     const turn = async (brake: boolean) => {
-      const pw = await createPhysicsWorld(miniScene());
+      const pw = await testWorld(miniScene());
       const car = new Vehicle(pw, { x: -150, z: 0, heading: Math.PI });
       car.setOccupied(true);
       runCar(pw, car, full, 6); // ~50 km/h
@@ -479,7 +485,7 @@ describe('vehicle', () => {
   });
 
   test('the handbrake holds a standing car on a throttle that is not given, and lets it go again', async () => {
-    const pw = await createPhysicsWorld(miniScene());
+    const pw = await testWorld(miniScene());
     const car = new Vehicle(pw, { x: -150, z: 0, heading: Math.PI });
     car.setOccupied(true);
     runCar(pw, car, { throttle: 0, steer: 0, brake: true }, 2);
@@ -489,7 +495,7 @@ describe('vehicle', () => {
   });
 
   test('steer > 0 turns right', async () => {
-    const pw = await createPhysicsWorld(miniScene());
+    const pw = await testWorld(miniScene());
     const car = new Vehicle(pw, { x: -150, z: -100, heading: 0 }); // facing south, right = west
     car.setOccupied(true);
     runCar(pw, car, { throttle: 0.6, steer: 1, brake: false }, 3);
@@ -497,7 +503,7 @@ describe('vehicle', () => {
   });
 
   test('hitting the wall at 50 km/h does not pass through it', async () => {
-    const pw = await createPhysicsWorld(miniScene());
+    const pw = await testWorld(miniScene());
     const car = new Vehicle(pw, { x: -15, z: -100, heading: Math.PI / 2 }); // facing east, wall at x = 10
     car.setOccupied(true);
     runCar(pw, car, full, 0.1);
@@ -509,7 +515,7 @@ describe('vehicle', () => {
   });
 
   test('drives over the 0.12 m kerb without getting stuck', async () => {
-    const pw = await createPhysicsWorld(miniScene());
+    const pw = await testWorld(miniScene());
     const car = new Vehicle(pw, { x: -30, z: -10, heading: 0 }); // facing south toward the kerb at z = 5
     car.setOccupied(true);
     runCar(pw, car, { throttle: 0.5, steer: 0, brake: false }, 6);
@@ -518,7 +524,7 @@ describe('vehicle', () => {
   });
 
   test('stays upright through a full-lock turn at speed', async () => {
-    const pw = await createPhysicsWorld(miniScene());
+    const pw = await testWorld(miniScene());
     const car = new Vehicle(pw, { x: -150, z: 0, heading: Math.PI });
     car.setOccupied(true);
     runCar(pw, car, full, 6);
@@ -529,7 +535,7 @@ describe('vehicle', () => {
   });
 
   test('a parked car starts asleep and, when hit, is pushed on its wheels', async () => {
-    const pw = await createPhysicsWorld(miniScene());
+    const pw = await testWorld(miniScene());
     const parked = new Vehicle(pw, { x: -100, z: -100, heading: Math.PI / 2 });
     runCar(pw, parked, { throttle: 0, steer: 0, brake: false }, 0.5);
     expect(parked.chassis.isSleeping()).toBe(true);
@@ -585,7 +591,7 @@ test('FixedStepper accumulates partial frames', () => {
 
 test('same inputs give bit-identical results in two worlds', async () => {
   const run = async () => {
-    const pw = await createPhysicsWorld(miniScene());
+    const pw = await testWorld(miniScene());
     const c = new Character(pw, { x: 0, y: 0.5, z: 0 });
     const car = new Vehicle(pw, { x: -60, z: -60, heading: 0.3 });
     car.setOccupied(true);
@@ -604,22 +610,28 @@ test('tuning holds the brief values', () => {
   expect(TUNING.vehicle).toMatchObject({ mass: 1200, maxForwardKmh: 60, maxReverseKmh: 20 });
 });
 
-const COLLISION_BIN = fileURLToPath(new URL('../../../../apps/client/public/world/collision.bin', import.meta.url));
-const MANIFEST = fileURLToPath(new URL('../../../../apps/client/public/world/manifest.json', import.meta.url));
-const TERRAIN_BIN = fileURLToPath(new URL('../../../../apps/client/public/world/terrain.bin', import.meta.url));
-const haveReal = existsSync(COLLISION_BIN) && existsSync(MANIFEST) && existsSync(TERRAIN_BIN);
+const WORLD = fileURLToPath(new URL('../../../../apps/client/public/world/', import.meta.url));
+const haveReal = existsSync(WORLD + MANIFEST_FILE) && (() => {
+  try {
+    return parseManifestV3(JSON.parse(readFileSync(WORLD + MANIFEST_FILE, 'utf8'))).version === 3;
+  } catch {
+    return false;
+  }
+})();
 
 test.skipIf(!haveReal)(
-  haveReal ? 'real collision.bin + terrain.bin: world builds, character stands at the spawn (y ≈ spawn.y) and walks up the Dom stairs' : 'real collision.bin smoke test [SKIPPED: apps/client/public/world/{collision,terrain}.bin not found — run the pipeline]',
+  haveReal ? 'real tiles: the chunks around the spawn build, a character stands at the spawn (y ≈ spawn.y) and walks up the Dom stairs' : 'real tiles smoke test [SKIPPED: apps/client/public/world holds no tiled world — run the pipeline]',
   async () => {
-    const file = readFileSync(COLLISION_BIN);
-    const asset = decodeCollision(file.buffer.slice(file.byteOffset, file.byteOffset + file.byteLength));
-    const tf = readFileSync(TERRAIN_BIN);
-    const terrain = decodeTerrain(tf.buffer.slice(tf.byteOffset, tf.byteOffset + tf.byteLength));
-    const spawn = JSON.parse(readFileSync(MANIFEST, 'utf8')).spawn as { x: number; y: number; z: number };
+    const manifest = parseManifestV3(JSON.parse(readFileSync(WORLD + MANIFEST_FILE, 'utf8')));
+    const read = async (f: string) => { const b = readFileSync(WORLD + f); return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength) as ArrayBuffer; };
+    const spawn = manifest.spawn;
     const t0 = performance.now();
-    // as the browser builds it: only the city around the spawn (both flights below are within CITY_NEED of it)
-    const pw = await createPhysicsWorld(asset, terrain, { stream: [spawn] });
+    // as the browser builds it: only the chunks around the spawn (both flights below are within the need distance of it)
+    const pw = await createPhysicsWorld();
+    const tw = TiledWorld.create(pw, manifest, fileSource(read, new ChunkDirectory(manifest.chunks)));
+    await tw.ensure([spawn], 0);
+    pw.step();
+    const terrain = { heightAt: (x: number, z: number) => tw.fields.heightAt(x, z) };
     // a generous bound: the budget (< 3 s) is measured in the browser; a loaded CI box must not flake here
     expect(performance.now() - t0).toBeLessThan(15_000);
     const c = new Character(pw, spawn);
@@ -633,7 +645,7 @@ test.skipIf(!haveReal)(
       { name: 'Kardinal-Höffner-Platz', from: { x: 228.5, z: 2420.8 }, yaw: Math.PI / 2, up: (p: { x: number; z: number }) => p.x > 243.5, top: 7.75 },
     ];
     for (const f of flights) {
-      const w = new Character(pw, { x: f.from.x, y: heightAt(terrain, f.from.x, f.from.z) + 0.05, z: f.from.z });
+      const w = new Character(pw, { x: f.from.x, y: terrain.heightAt(f.from.x, f.from.z) + 0.05, z: f.from.z });
       runChar(pw, w, idle, 0.5);
       runChar(pw, w, { forward: 1, right: 0, run: false, yaw: f.yaw }, 20); // walking pace: ~1.4 m/s up the flight
       const p = w.position();
@@ -641,13 +653,13 @@ test.skipIf(!haveReal)(
       w.dispose();
     }
   },
-  // decoding and building the city in a full parallel test run can take longer than the build bound alone
+  // decoding and building the chunks in a full parallel test run can take longer than the build bound alone
   30_000,
 );
 
 describe('multiplayer physics', () => {
   test('car passes a standing character without stopping', async () => {
-    const pw = await createPhysicsWorld(miniScene());
+    const pw = await testWorld(miniScene());
     const ch = new Character(pw, { x: 0, y: 0, z: 22 });
     const car = new Vehicle(pw, { x: 0, z: 0, heading: 0 });
     car.setOccupied(true);
@@ -663,7 +675,7 @@ describe('multiplayer physics', () => {
   });
 
   test('character cannot walk through a parked car', async () => {
-    const pw = await createPhysicsWorld(miniScene());
+    const pw = await testWorld(miniScene());
     const car = new Vehicle(pw, { x: 0, z: 0, heading: 0 });
     runCar(pw, car, { throttle: 0, steer: 0, brake: false }, 0.3);
     expect(car.chassis.isSleeping()).toBe(true);
@@ -674,7 +686,7 @@ describe('multiplayer physics', () => {
   });
 
   test('character save/restore round-trips mid-jump', async () => {
-    const pw = await createPhysicsWorld(miniScene());
+    const pw = await testWorld(miniScene());
     const ch = new Character(pw, { x: 0, y: 0, z: 0 });
     runChar(pw, ch, idle, 0.3);
     const inputs = (k: number): CharacterInput => ({ forward: 1, right: k % 7 < 3 ? 0.5 : -0.3, run: true, yaw: 0.1 * k, jump: k === 0 });
@@ -694,7 +706,7 @@ describe('multiplayer physics', () => {
   });
 
   test('knock: down for N ticks, no input effect, then walks again', async () => {
-    const pw = await createPhysicsWorld(miniScene());
+    const pw = await testWorld(miniScene());
     const ch = new Character(pw, { x: 0, y: 0, z: 0 });
     runChar(pw, ch, idle, 0.3);
     ch.knock({ x: 5, y: 3, z: 0 }, 60);
@@ -718,7 +730,7 @@ describe('multiplayer physics', () => {
   });
 
   test('push moves the character through the controller, not through walls', async () => {
-    const pw = await createPhysicsWorld(miniScene());
+    const pw = await testWorld(miniScene());
     const ch = new Character(pw, { x: 9, y: 0, z: 0 });
     runChar(pw, ch, idle, 0.3);
     ch.push(2, 0); // the wall face is at x = 10
@@ -731,7 +743,7 @@ describe('multiplayer physics', () => {
   });
 
   test('vehicle save/restore replays within 1 cm', async () => {
-    const pw = await createPhysicsWorld(miniScene());
+    const pw = await testWorld(miniScene());
     const car = new Vehicle(pw, { x: 0, z: 0, heading: 0 });
     car.setOccupied(true);
     const inp = (k: number): VehicleInput => ({ throttle: 1, steer: Math.sin(k / 20) * 0.6, brake: false });

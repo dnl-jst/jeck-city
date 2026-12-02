@@ -3,7 +3,7 @@ import { CloseCode, Room, ServerError, type AuthContext, type Client, type RoomE
 import {
   censorChat, CHARACTER_VARIANTS, CHAT_TEXTS, checkChat, checkName, decodeInputs, dedupeName, encodeSnapshot, fallOf, FixedStepper, Interest, MAX_MESSAGE_BYTES,
   parseChatSend, parseStationId, PROTOCOL_VERSION, SAY_RANGE_M, SNAPSHOT_EVERY, snapshotFor, snapshotRound, TICK_HZ, WorldSim,
-  type ChatLineMsg, type PlayerId, type PlayerInput, type PropPose, type SimEvent, type SnapshotRound, type Weather, type WorldAssets,
+  type ChatLineMsg, type PlayerId, type PlayerInput, type PropPose, type SimEvent, type SnapshotRound, type TiledWorldSource, type Weather,
 } from '@nn/shared';
 import { ChatThrottle } from './chat';
 import type { Config } from './config';
@@ -18,8 +18,8 @@ import { SERVER_VERSION } from './version';
 /** Metres a player moves before the coarse map position in the slow state is rewritten. */
 const MAP_POS_STEP = 4;
 
-/** What the room is built from; the world is loaded once at server start. */
-export type RoomDeps = { cfg: Config; assets: WorldAssets; worldHash: string };
+/** What the room is built from: the tile world (manifest and checked tile source), loaded whole when the room is created. */
+export type RoomDeps = { cfg: Config; world: TiledWorldSource; worldHash: string };
 
 /** Close code for a client that broke the protocol (unknown or oversized message). */
 export const CLOSE_PROTOCOL = 4400;
@@ -29,6 +29,8 @@ const MAX_CATCH_UP = 3;
 const OVERRUN_WARN_MS = 10_000;
 /** Longest name string looked at; longer ones are rejected without normalising them. */
 const MAX_RAW_NAME = 100;
+/** Building the world gives the event loop a turn whenever it has run this long (ms): /healthz and signals answer during the load. */
+const LOAD_SLICE_MS = 20;
 /** Messages per second before Colyseus drops a client: inputs come at 60 Hz, radio and pings rarely. */
 const MAX_MESSAGES_PER_S = 5 * TICK_HZ;
 
@@ -47,6 +49,8 @@ type Seat = {
   lagIn: LagLine | null;
   lagOut: LagLine | null;
   chat: ChatThrottle;
+  /** Dev teleports asked for so far: of two whose tiles are still loading, only the later one moves the figure. */
+  teleports: number;
 };
 
 /** Byte size of a raw ws 'message' payload (Buffer, ArrayBuffer or fragments). */
@@ -84,13 +88,18 @@ export abstract class NippesRoom extends Room<{ state: NippesState }> {
   private readonly recentEvents: SimEvent[][] = Array.from({ length: SNAPSHOT_EVERY }, () => []);
 
   async onCreate(): Promise<void> {
-    const { cfg, assets } = this.deps;
+    const { cfg, world } = this.deps;
     this.maxClients = cfg.maxPlayers;
     this.autoDispose = false;
     this.maxMessagesPerSecond = MAX_MESSAGES_PER_S;
     this.joins = new JoinLimiter(cfg.joinPerMin);
     this.setState(new NippesState());
-    this.sim = await WorldSim.create(assets);
+    const t0 = performance.now();
+    // every tile now, none dropped later: the server simulates the whole city, as before the tiles
+    this.sim = await WorldSim.create(world, { active: 'all', sliceMs: LOAD_SLICE_MS });
+    log('info', 'world loaded', {
+      tiles: this.sim.tiled!.keys().length, loadMs: Math.round(performance.now() - t0), rssMb: Math.round(process.memoryUsage.rss() / 2 ** 20),
+    });
 
     this.onMessageBytes('i', (client, bytes: Uint8Array) => {
       const seat = this.seatOf(client);
@@ -115,10 +124,8 @@ export abstract class NippesRoom extends Room<{ state: NippesState }> {
       // (a bike they rode rolls out there, a car they drove stays with the engine off)
       if (!finite(x) || !finite(z)) return;
       // a fresh figure at (x, z); a car they drove stays there with the engine off
-      this.inbound(seat, () => {
-        this.sim.removePlayer(seat.slot);
-        this.sim.addPlayer(seat.slot, { x, z });
-      });
+      // (teleport catches its own errors; the catch here only keeps any rejection from being unhandled)
+      this.inbound(seat, () => void this.teleport(seat, x, z).catch((e: unknown) => log('error', 'teleport failed', { slot: seat.slot, error: String(e) })));
     });
     this.onMessage('variant', (client, msg: unknown) => {
       const seat = this.seatOf(client);
@@ -155,7 +162,10 @@ export abstract class NippesRoom extends Room<{ state: NippesState }> {
     return { name: r.name, ipHash: hash, variant: parseVariant(o.variant) };
   }
 
-  onJoin(client: Client, _options: unknown, auth: Auth): void {
+  async onJoin(client: Client, _options: unknown, auth: Auth): Promise<void> {
+    // the ground around the spawn first (a no-op while every tile is loaded); slot and figure after it, in one go.
+    // Join order unchanged holds for active 'all' only: with 'players' a real load can be pending here.
+    await this.sim.ensureAround([this.sim.spawn]);
     const used = new Set([...this.seats.values()].map((s) => s.slot));
     let slot = 0;
     while (used.has(slot)) slot++;
@@ -167,7 +177,7 @@ export abstract class NippesRoom extends Room<{ state: NippesState }> {
     const seat: Seat = {
       slot, name, ipHash: auth.ipHash, queue: new InputQueue(this.sim.player(slot).yaw), kicked: false, client,
       interest: new Interest(), away: false, lagIn: lag && new LagLine(lag), lagOut: lag && new LagLine(lag),
-      chat: new ChatThrottle(),
+      chat: new ChatThrottle(), teleports: 0,
     };
     this.seats.set(client.sessionId, seat);
     const start = this.sim.player(slot).pos;
@@ -177,6 +187,41 @@ export abstract class NippesRoom extends Room<{ state: NippesState }> {
     this.watchMessageSize(client);
     client.send('welcome', { slot, name, devMode: this.deps.cfg.dev, tick: this.sim.tick, transitEpoch: this.sim.transitEpoch, version: SERVER_VERSION });
     log('info', 'join', { slot, name, ipHash: auth.ipHash, players: this.seats.size });
+  }
+
+  /**
+   * devTeleport: the chunks around (x, z) first, then a fresh figure there. While every tile is loaded the ensure
+   * resolves at once, so the move lands before the next tick, as before (active 'all' only: with 'players' a real load
+   * can be pending). A seat gone or kicked meanwhile is not moved, nor one that asked for a later teleport; a spot
+   * without terrain (WorldSim.canPlace) is ignored, logged. Never rejects, and never leaves the seat without a figure.
+   */
+  private async teleport(seat: Seat, x: number, z: number): Promise<void> {
+    const n = ++seat.teleports;
+    try {
+      await this.sim.ensureAround([{ x, z }]);
+    } catch (e) {
+      log('warn', 'teleport: tiles not loaded', { slot: seat.slot, error: String(e) });
+      return;
+    }
+    if (this.seats.get(seat.client.sessionId) !== seat || seat.kicked || seat.teleports !== n) return;
+    // decided before the figure leaves (addPlayer there would throw, and the seat would be left without a player)
+    if (!this.sim.canPlace(x, z)) {
+      log('warn', 'teleport: no ground there', { slot: seat.slot, x: Math.round(x), z: Math.round(z) });
+      return;
+    }
+    const back = this.sim.player(seat.slot).pos;
+    try {
+      this.sim.removePlayer(seat.slot);
+      this.sim.addPlayer(seat.slot, { x, z });
+    } catch (e) {
+      log('error', 'teleport failed', { slot: seat.slot, error: String(e) });
+      // never a seat without a figure (syncState and the snapshots ask for it every tick): back where it stood
+      try {
+        if (!this.sim.hasPlayer(seat.slot)) this.sim.addPlayer(seat.slot, back);
+      } catch (e2) {
+        log('error', 'teleport: could not put the figure back', { slot: seat.slot, error: String(e2) });
+      }
+    }
   }
 
   /** The connection broke without a goodbye: the figure (and car) stay for cfg.reconnectS, with neutral input. */
@@ -404,9 +449,11 @@ export abstract class NippesRoom extends Room<{ state: NippesState }> {
     }
 
     const cars = sim.cars;
-    for (let i = 0; i < cars.count; i++) {
+    // (the cars here: those of loaded chunks and the displaced ones; one that left goes from the state too)
+    for (const key of [...state.cars.keys()]) if (!cars.has(Number(key))) state.cars.delete(key);
+    for (const i of cars.ids()) {
       const key = String(i);
-      const driver = cars.driver[i] ?? null;
+      const driver = cars.driverOf(i);
       if (!cars.occupied(i) && !cars.isMoved(i)) {
         if (state.cars.has(key)) state.cars.delete(key);
         continue;
@@ -416,18 +463,19 @@ export abstract class NippesRoom extends Room<{ state: NippesState }> {
       const fresh = !e;
       if (!e) state.cars.set(key, (e = new CarState()));
       const ign = sim.ignition(i);
-      const d = driver ?? -1, engine = ENGINE[ign.state], lights = ign.lightLevel() > 0, radio = cars.radio[i] ?? '';
+      const d = driver ?? -1, engine = ENGINE[ign.state], lights = ign.lightLevel() > 0, radio = cars.radioOf(i) ?? '';
       if (e.driver !== d) e.driver = d;
       if (e.engine !== engine) e.engine = engine;
       if (e.lights !== lights) e.lights = lights;
       if (e.radio !== radio) e.radio = radio;
-      if (fresh || !v || v.chassis.isSleeping()) setPose(e, v ? v.pose() : cars.poses[i]!);
+      if (fresh || !v || v.chassis.isSleeping()) setPose(e, v ? v.pose() : cars.pose(i)!);
     }
 
     const bikes = sim.bikes, rolling = new Set(bikes.awake());
-    for (let i = 0; i < bikes.poses.length; i++) {
+    for (const key of [...state.bikes.keys()]) if (!bikes.has(Number(key))) state.bikes.delete(key);
+    for (const i of bikes.ids()) {
       const key = String(i);
-      const rider = bikes.rider[i] ?? null;
+      const rider = bikes.riderOf(i);
       if (rider === null && !bikes.isMoved(i)) {
         if (state.bikes.has(key)) state.bikes.delete(key);
         continue;
@@ -438,7 +486,7 @@ export abstract class NippesRoom extends Room<{ state: NippesState }> {
       const r = rider ?? -1;
       if (e.rider !== r) e.rider = r;
       if (fresh || (rider === null && !rolling.has(i))) {
-        const p = bikes.poses[i]!;
+        const p = bikes.pose(i)!;
         for (const k of ['x', 'y', 'z', 'heading'] as const) if (e[k] !== p[k]) e[k] = p[k];
         const fall = fallOf(p);
         if (e.fall !== fall) e.fall = fall;
@@ -452,7 +500,7 @@ export abstract class NippesRoom extends Room<{ state: NippesState }> {
       lying.add(key);
       let e = state.lamps.get(key);
       if (!e) state.lamps.set(key, (e = new LampState()));
-      setPose(e, sim.props.lampPose(i));
+      setPose(e, sim.props.lampPose(i)!);
     }
     for (const key of [...state.lamps.keys()]) if (!lying.has(key)) state.lamps.delete(key);
   }

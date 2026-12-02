@@ -95,7 +95,7 @@ export class RiddenBike {
       // First, and by the handle alone: inside the controller's query (it applies impulses, so it holds the collider
       // set) every Collider method throws "recursive use", and a throwing predicate counts as a hit.
       const t = this.pw.terrain;
-      if (t && c.handle === t.handle && t.open(this.s.x, this.s.z)) return false;
+      if (t?.isField(c.handle) && t.open(this.s.x, this.s.z)) return false;
       if (c.isSensor()) return false;
       if (c.collisionGroups() >>> 16 === CHARACTER_GROUPS >>> 16) {
         const feet = c.translation().y - CHARACTER_CENTRE, bottom = this.body.translation().y + this.frameY - hy;

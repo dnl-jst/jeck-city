@@ -1,7 +1,6 @@
-import type { MapData } from '@nn/shared';
-import type { MapGrid } from './grid';
 import { placeLabels } from './labels';
 import { MAP_STYLE, roadStyle } from './style';
+import type { MapLayers } from './tiles';
 import type { MapView } from './view';
 
 function tracePolyline(ctx: CanvasRenderingContext2D, pts: number[], close: boolean): void {
@@ -37,16 +36,13 @@ function fillTriangles(ctx: CanvasRenderingContext2D, tris: number[][], color: s
 
 /**
  * Draws the map into the whole view rectangle (CSS px; any base transform of ctx, e.g. devicePixelRatio, is kept).
- * World-space paths under one transform, batched per style. Labels only on the big map.
+ * World-space paths under one transform, batched per style. Labels only on the big map. `data`: what lies in the view
+ * (MapTiles.query of viewBox(v)).
  */
-export function drawMap(ctx: CanvasRenderingContext2D, data: MapData, grid: MapGrid, v: MapView, opts: { minimap: boolean }): void {
+export function drawMap(ctx: CanvasRenderingContext2D, data: MapLayers, v: MapView, opts: { minimap: boolean }): void {
   ctx.save();
   ctx.fillStyle = MAP_STYLE.bg;
   ctx.fillRect(0, 0, v.w, v.h);
-
-  // Axis-aligned box around the visible rectangle's circumcircle: valid for any rotation.
-  const r = Math.hypot(v.w, v.h) / 2 / v.scale;
-  const items = grid.query(v.cx - r, v.cz - r, v.cx + r, v.cz + r);
 
   const c = Math.cos(v.rot) * v.scale;
   const s = Math.sin(v.rot) * v.scale;
@@ -54,15 +50,14 @@ export function drawMap(ctx: CanvasRenderingContext2D, data: MapData, grid: MapG
   ctx.lineJoin = 'round';
   ctx.lineCap = 'round';
 
-  fillPolys(ctx, data.water, MAP_STYLE.water); // a few rings: drawn whole, not via the grid
-  fillPolys(ctx, items.greens.map((i) => data.greens[i]!), MAP_STYLE.green);
-  fillPolys(ctx, items.squares.map((i) => data.squares[i]!.pts), MAP_STYLE.square);
-  fillTriangles(ctx, items.buildings.map((i) => data.buildings[i]!), MAP_STYLE.building);
+  fillPolys(ctx, data.water, MAP_STYLE.water); // a few rings: drawn whole
+  fillPolys(ctx, data.greens, MAP_STYLE.green);
+  fillPolys(ctx, data.squares.map((s) => s.pts), MAP_STYLE.square);
+  fillTriangles(ctx, data.buildings, MAP_STYLE.building);
 
   // Roads: least important first so main roads end up on top.
   const byKind = new Map<string, number[][]>();
-  for (const i of items.roads) {
-    const road = data.roads[i]!;
+  for (const road of data.roads) {
     const list = byKind.get(road.kind);
     if (list) list.push(road.pts);
     else byKind.set(road.kind, [road.pts]);
@@ -76,9 +71,9 @@ export function drawMap(ctx: CanvasRenderingContext2D, data: MapData, grid: MapG
     ctx.stroke();
   }
 
-  if (items.tram.length > 0) {
+  if (data.tram.length > 0) {
     ctx.beginPath();
-    for (const i of items.tram) tracePolyline(ctx, data.tram[i]!, false);
+    for (const t of data.tram) tracePolyline(ctx, t, false);
     ctx.strokeStyle = MAP_STYLE.tram;
     ctx.lineWidth = 1.5 / v.scale;
     ctx.stroke();
@@ -101,7 +96,7 @@ export function drawMap(ctx: CanvasRenderingContext2D, data: MapData, grid: MapG
   ctx.textBaseline = 'middle';
   ctx.lineJoin = 'round';
   ctx.lineWidth = 3;
-  for (const l of placeLabels(data, items, v, (t) => ctx.measureText(t).width)) {
+  for (const l of placeLabels(data, v, (t) => ctx.measureText(t).width)) {
     ctx.save();
     ctx.translate(l.sx, l.sy);
     ctx.rotate(l.angle);

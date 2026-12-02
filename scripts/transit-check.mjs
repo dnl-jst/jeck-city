@@ -7,19 +7,52 @@
 // Saves stills into shotsDir when given.
 import { chromium } from 'playwright';
 import { browserArgs } from './browser-args.mjs';
+import { openWorld } from './world-read.mjs';
 
 const base = process.argv[2] ?? 'http://localhost:5173/';
 const shots = process.argv[3];
 const stationIndex = Number(process.argv[4] ?? 2);
 const DEG = 180 / Math.PI;
+/** The platform's top above the rail top (the pipeline's PLATFORM_H in packages/pipeline/src/transit.ts). */
+const PLATFORM_H = 0.35;
+
+/** Rail-top point of track `tr` at distance `s` along its points (3D arc length, as transitModel measures it). */
+function railAt(tr, s) {
+  const p = tr.pts;
+  let done = 0;
+  for (let i = 3; i < p.length; i += 3) {
+    const len = Math.hypot(p[i] - p[i - 3], p[i + 1] - p[i - 2], p[i + 2] - p[i - 1]);
+    if (done + len >= s || i + 3 >= p.length) {
+      const f = len > 0 ? Math.min(1, Math.max(0, (s - done) / len)) : 0;
+      return { x: p[i - 3] + (p[i] - p[i - 3]) * f, y: p[i - 2] + (p[i + 1] - p[i - 2]) * f, z: p[i - 1] + (p[i + 2] - p[i - 1]) * f };
+    }
+    done += len;
+  }
+  return { x: p[0], y: p[1], z: p[2] };
+}
+
+/**
+ * The height of station `index`'s platform nearest (x, z): the rail top at that stop + PLATFORM_H. under: only its
+ * underground stops (a station with a tunnel and a surface stop has `stations[i].y` from whichever came first, so that
+ * value is not the platform a stairwell leads to). null if the station has no such stop.
+ */
+function platformY(transit, index, x, z, under) {
+  let best = null;
+  for (const tr of transit.tracks) {
+    for (const st of tr.stops) {
+      if (st.station !== index || (under && !st.under)) continue;
+      const p = railAt(tr, st.s), d = Math.hypot(p.x - x, p.z - z);
+      if (!best || d < best.d) best = { d, y: p.y + PLATFORM_H };
+    }
+  }
+  return best && best.y;
+}
 
 const browser = await chromium.launch({ args: browserArgs });
 try {
   const page = await browser.newPage({ viewport: { width: 1280, height: 720 } });
   page.on('pageerror', (e) => console.error(`[page error] ${e.message}`));
-  const origin = new URL(base).origin;
-  const manifest = await (await fetch(`${origin}/world/manifest.json`)).json();
-  const transit = manifest.transit;
+  const transit = (await openWorld(base)).manifest.transit;
   if (!transit) throw new Error('the world has no transit');
   const station = transit.stations[stationIndex];
   // the stairwell nearest to the station: its ring runs up one side (bottom → top) and down the other
@@ -35,7 +68,9 @@ try {
   const down = { x: (stair.bottom.x - stair.top.x) / len, z: (stair.bottom.z - stair.top.z) / len };
   const start = { x: stair.top.x - down.x * 3, z: stair.top.z - down.z * 3 };
   const yaw = Math.atan2(down.x, down.z) * DEG;
-  console.log(`${station.name}: stair top (${stair.top.x.toFixed(1)}, ${stair.top.z.toFixed(1)}), ${len.toFixed(1)} m long; platform at y ${station.y}`);
+  const platform = platformY(transit, stationIndex, stair.bottom.x, stair.bottom.z, true);
+  if (platform === null) throw new Error(`${station.name} has no underground stop`);
+  console.log(`${station.name}: stair top (${stair.top.x.toFixed(1)}, ${stair.top.z.toFixed(1)}), ${len.toFixed(1)} m long; platform at y ${platform.toFixed(2)}`);
 
   const url = new URL(base);
   const online = process.env.NN_ONLINE === '1';
@@ -99,7 +134,7 @@ try {
   await shot('transit-2-stairs');
   const sBottom = await walkTo({ x: stair.bottom.x + down.x * 2.5, z: stair.bottom.z + down.z * 2.5 }, 1, 'reaching the platform');
   console.log(`down the stairs: y ${s0.y.toFixed(2)} → ${sBottom.y.toFixed(2)}`);
-  if (Math.abs(sBottom.y - station.y) > 0.3) throw new Error(`not on the platform (y ${sBottom.y.toFixed(2)}, platform ${station.y})`);
+  if (Math.abs(sBottom.y - platform) > 0.3) throw new Error(`not on the platform (y ${sBottom.y.toFixed(2)}, platform ${platform.toFixed(2)})`);
   await shot('transit-3-platform');
 
   // a train standing here with its doors open on this side
@@ -149,8 +184,9 @@ try {
   const out = { x: t.x + Math.cos(t.yaw) * side * 3.6, z: t.z - Math.sin(t.yaw) * side * 3.6 };
   await walkTo(t, 0.15, 'walking to the door', { seconds: 10 }); // (from wherever in the section: first abeam the door)
   const onPlatform = await walkTo(out, 0.8, 'walking out of the train', { seconds: 15 });
-  const there = transit.stations[t.station];
-  if (Math.abs(onPlatform.y - there.y) > 0.3) throw new Error(`not on the platform after getting out (y ${onPlatform.y.toFixed(2)}, platform ${there.y})`);
+  const there = transit.stations[t.station], thereY = platformY(transit, t.station, t.x, t.z, false);
+  if (thereY === null) throw new Error(`no platform of station ${t.station} (${there?.name ?? '?'}) in the manifest's tracks: cannot check where the figure got out`);
+  if (Math.abs(onPlatform.y - thereY) > 0.3) throw new Error(`not on the platform after getting out (y ${onPlatform.y.toFixed(2)}, platform ${thereY.toFixed(2)})`);
   await shot('transit-7-arrived');
   console.log(`out at ${there.name}: (${onPlatform.x.toFixed(1)}, ${onPlatform.y.toFixed(2)}, ${onPlatform.z.toFixed(1)})`);
   console.log('transit-check ok');

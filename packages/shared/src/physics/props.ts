@@ -1,7 +1,7 @@
 import type RAPIER from '@dimforge/rapier3d-compat';
-import { heightAt, type TerrainGrid } from '../assets/terrain';
+import type { TileObjects } from '../world/simtile';
 import { TUNING } from './tuning';
-import { LYING_PROP_GROUPS, onBeforeStep, PROP_GROUPS, type PhysicsWorld } from './world';
+import { LYING_PROP_GROUPS, onAfterStep, onBeforeStep, PROP_GROUPS, type PhysicsWorld } from './world';
 
 const T = TUNING.props;
 const KMH = 1 / 3.6;
@@ -28,65 +28,106 @@ type Vec3 = { x: number; y: number; z: number };
 export type PropPose = { x: number; y: number; z: number; qx: number; qy: number; qz: number; qw: number };
 
 /**
+ * One lamp: home = the foot of its post on the ground. Standing: `post` (its collider on the shared body). Not standing
+ * (knocked over or followed): `body` while it has one, else it lies at `rest` (its chunk is not loaded). loaded: its
+ * chunk is loaded. calm: consecutive calm ticks (see settle); age: ticks since knocked over.
+ */
+type Lamp = { readonly home: Vec3; post: RAPIER.Collider | null; body: RAPIER.RigidBody | null; rest: PropPose | null; loaded: boolean; calm: number; age: number };
+
+/**
  * Trees and street lamps as physics bodies. Trees are fixed trunks. Lamps are fixed posts until a car (a dynamic
  * body of at least breakerMinMass) is about to touch one faster than lampBreakKmh: then the lamp turns dynamic,
  * gets a forward kick and spin so it topples away from the car, and the car loses the momentum it handed over.
  * Slower cars stop at the post. A knocked-down lamp no longer collides with car bodies (a bumper pushing the foot
  * would hold the post upright and shove it down the road); the wheel rays roll over it. Lamp bodies have their origin
- * at the foot of the post. With `terrain`, trunks and posts stand on the terrain (heightAt), like the rendered props;
- * without it at y = 0.
+ * at the foot of the post; trunks and posts stand where their tile says (the terrain under them), like the rendered props.
  *
  * Every trunk and every standing post is a collider on one shared fixed body: a city's ~14k props as bodies of their
  * own made each step and each body scan (replay's save/restore, rapier.js bookkeeping) walk ~14k bodies. A lamp gets
  * a body of its own only when it leaves the post (knocked over, or followed): its collider moves from the shared body
  * to a new body at the same pose. standUp removes that body and puts a post collider back on the shared body.
+ *
+ * Lamps by id: those of the loaded chunks (addChunk, removeChunk) plus the ones not standing, which keep their pose,
+ * lying without a body, while their chunk is not loaded. Trees come and go with their chunk.
  */
 export class StreetProps {
+  /** Lamps in the world (ids 0 … count − 1). */
+  readonly count: number;
   /** The fixed body all trunks and standing posts belong to. */
   private readonly shared: RAPIER.RigidBody;
-  /** Per lamp: its post collider on the shared body while standing, else null. */
-  private readonly posts: (RAPIER.Collider | null)[] = [];
+  private readonly lamps = new Map<number, Lamp>();
   /** Lamps that left their post (knocked over or followed) → their own body (dynamic or kinematic). */
   private readonly bodies = new Map<number, RAPIER.RigidBody>();
-  /** Manifest spot of every lamp (the foot of the post, on the ground). */
-  private readonly home: Vec3[] = [];
+  /** Lamps not standing. */
+  private readonly down = new Set<number>();
   /** Collider handle → lamp index, for standing lamps only. */
   private readonly standing = new Map<number, number>();
   private readonly fallen: number[] = [];
-  /** Consecutive calm ticks of every knocked lamp (see settle). */
-  private readonly calm: number[] = [];
-  /** Ticks since each lamp was knocked over; damping starts after LAMP_DAMP_AFTER so the topple itself is undamped. */
-  private readonly age: number[] = [];
+  /** Per chunk key: its trunks, and its lamps' first id and number. */
+  private readonly chunks = new Map<string, { trees: RAPIER.Collider[]; firstId: number; lamps: number }>();
+  /** Lying lamps given a body again since the last step: Rapier wakes a body whose collider is new, so they go back to sleep after it. */
+  private readonly drowsy = new Set<RAPIER.RigidBody>();
   private readonly unsubscribe: () => void;
+  private readonly unsubscribeAfter: () => void;
 
-  constructor(
-    private readonly pw: PhysicsWorld, lamps: readonly (readonly [number, number])[], trees: readonly (readonly [number, number])[],
-    terrain?: TerrainGrid,
-  ) {
-    const { rapier: R, world } = pw;
-    const groundY = (x: number, z: number) => (terrain ? heightAt(terrain, x, z) : 0);
-    this.shared = world.createRigidBody(R.RigidBodyDesc.fixed());
-    for (const [x, z] of trees) {
-      const k = treeScale(x, z);
-      world.createCollider(
-        R.ColliderDesc.cylinder((T.trunkHeight * k) / 2, T.trunkRadius * k).setTranslation(x, groundY(x, z) + (T.trunkHeight * k) / 2, z)
-          .setCollisionGroups(PROP_GROUPS),
-        this.shared,
-      );
-    }
-    lamps.forEach(([x, z], i) => {
-      this.home.push({ x, y: groundY(x, z), z });
-      this.calm.push(0);
-      this.age.push(0);
-      this.posts.push(null);
-      this.placePost(i);
-    });
+  /** No lamps or trees yet, for a world of `count` lamps (ids 0 … count − 1): they come per chunk (addChunk). */
+  constructor(private readonly pw: PhysicsWorld, count = 0) {
+    this.count = count;
+    this.shared = pw.world.createRigidBody(pw.rapier.RigidBodyDesc.fixed());
     this.unsubscribe = onBeforeStep(pw, () => { this.checkHits(); this.settle(); });
+    this.unsubscribeAfter = onAfterStep(pw, () => {
+      for (const b of this.drowsy) if (b.isValid()) b.sleep();
+      this.drowsy.clear();
+    });
   }
 
-  /** Number of lamps. */
-  get count(): number {
-    return this.home.length;
+  /**
+   * Chunk `key`'s lamps (ids firstId …) and trees from its tile (y: the ground at the foot). A lamp still here (not
+   * standing) keeps its state, and gets a resting body again. Throws if the chunk is loaded.
+   */
+  addChunk(key: string, firstId: number, lamps: TileObjects['lamps'], trees: TileObjects['trees']): void {
+    if (this.chunks.has(key)) throw new Error(`street props: chunk ${key} is already loaded`);
+    this.chunks.set(key, { trees: trees.map((t) => this.trunk(t.x, t.y, t.z)), firstId, lamps: lamps.length });
+    lamps.forEach((l, k) => {
+      const had = this.lamps.get(firstId + k);
+      if (!had) return this.addLamp(firstId + k, { x: l.x, y: l.y, z: l.z });
+      had.loaded = true;
+      if (had.rest) {
+        // lying where it was left: asleep there, as it was when its chunk went
+        const desc = this.pw.rapier.RigidBodyDesc.dynamic().setSleeping(true).setLinearDamping(T.lampLinearDamping).setAngularDamping(T.lampAngularDamping);
+        this.drowsy.add(this.ownBody(firstId + k, desc, had.rest));
+        had.age = LAMP_DAMP_AFTER;
+        had.rest = null;
+      }
+    });
+  }
+
+  /** Chunk `key` unloads: its trunks and standing lamps go; lamps not standing keep their pose, without a body. */
+  removeChunk(key: string): void {
+    const c = this.chunks.get(key);
+    if (!c) return;
+    for (const t of c.trees) this.pw.world.removeCollider(t, false);
+    for (let id = c.firstId; id < c.firstId + c.lamps; id++) {
+      const l = this.lamps.get(id);
+      if (!l) continue;
+      l.loaded = false;
+      if (l.post) {
+        this.standing.delete(l.post.handle);
+        this.pw.world.removeCollider(l.post, false);
+        this.lamps.delete(id);
+      } else if (l.body) {
+        l.rest = this.lampPose(id)!;
+        this.pw.world.removeRigidBody(l.body);
+        this.bodies.delete(id);
+        l.body = null;
+      }
+    }
+    this.chunks.delete(key);
+  }
+
+  /** Ids of the lamps not standing (knocked over, followed, or lying in a chunk not loaded), ascending. */
+  downIds(): number[] {
+    return [...this.down].sort((a, b) => a - b);
   }
 
   /** Indices of lamps knocked over since the last call. */
@@ -94,37 +135,50 @@ export class StreetProps {
     return this.fallen.splice(0);
   }
 
-  /** Whether lamp i is still standing. */
+  /** Whether lamp i is still standing (a lamp not here stands at its tile's spot). */
   isStanding(i: number): boolean {
-    return this.posts[i] !== null;
+    return !this.down.has(i);
   }
 
-  /** Whether lamp i lies on the ground simulated (dynamic) and asleep: nothing more to stream. */
+  /** Whether lamp i lies on the ground simulated (dynamic) and asleep, or lies in a chunk not loaded: nothing more to stream. */
   isResting(i: number): boolean {
-    const b = this.bodies.get(i);
-    return b !== undefined && b.isDynamic() && b.isSleeping();
+    const l = this.lamps.get(i);
+    if (!l || l.post) return false;
+    return l.body ? l.body.isDynamic() && l.body.isSleeping() : true;
   }
 
-  /** Puts lamp i back on its manifest spot: fixed, upright, solid for cars again. */
+  /** Puts lamp i back on its home spot: fixed, upright, solid for cars again (forgotten if its chunk is not loaded). */
   standUp(i: number): void {
-    const b = this.bodies.get(i);
-    if (!b) return; // standing
-    this.bodies.delete(i);
-    // (rapier.js rescans every collider wrapper on removeRigidBody, ~15k here: about a millisecond, fine for a rare
-    // stand-up)
-    this.pw.world.removeRigidBody(b);
-    this.placePost(i);
+    const l = this.lamps.get(i);
+    if (!l || l.post) return; // standing, or not here
+    if (l.body) {
+      this.bodies.delete(i);
+      // (rapier.js rescans every collider wrapper on removeRigidBody, ~15k here: about a millisecond, fine for a rare
+      // stand-up)
+      this.pw.world.removeRigidBody(l.body);
+      l.body = null;
+    }
+    l.rest = null;
+    this.down.delete(i);
+    if (l.loaded) this.placePost(i);
+    else this.lamps.delete(i); // its tile has it standing
   }
 
-  /** Lamp i as a kinematic body on `pose` (a lamp the server streams); lying groups, never breaks by itself. */
+  /** Lamp i as a kinematic body on `pose` (a lamp the server streams); lying groups, never breaks by itself. Ignored for a lamp not here. */
   follow(i: number, pose: PropPose): void {
     const R = this.pw.rapier;
+    const l = this.lamps.get(i);
+    if (!l) return;
     const t = { x: pose.x, y: pose.y, z: pose.z }, q = { x: pose.qx, y: pose.qy, z: pose.qz, w: pose.qw };
     let b = this.bodies.get(i);
     if (b?.bodyType() === R.RigidBodyType.KinematicPositionBased) {
       b.setNextKinematicTranslation(t);
       b.setNextKinematicRotation(q);
       return;
+    }
+    if (!b && !l.post) {
+      b = this.ownBody(i, R.RigidBodyDesc.kinematicPositionBased(), pose);
+      l.rest = null;
     }
     b ??= this.leavePost(i, R.RigidBodyDesc.kinematicPositionBased());
     b.setBodyType(R.RigidBodyType.KinematicPositionBased, true);
@@ -134,43 +188,68 @@ export class StreetProps {
     b.setNextKinematicRotation(q);
   }
 
-  /** Pose of lamp i (origin at the foot of the post). */
-  lampPose(i: number): PropPose {
-    const b = this.bodies.get(i);
-    if (!b) {
-      const h = this.home[i]!;
-      return { x: h.x, y: h.y, z: h.z, qx: 0, qy: 0, qz: 0, qw: 1 };
+  /** Pose of lamp i (origin at the foot of the post); undefined if it is not here. */
+  lampPose(i: number): PropPose | undefined {
+    const l = this.lamps.get(i);
+    if (!l) return undefined;
+    if (l.body) {
+      const p = l.body.translation(), q = l.body.rotation();
+      return { x: p.x, y: p.y, z: p.z, qx: q.x, qy: q.y, qz: q.z, qw: q.w };
     }
-    const p = b.translation(), q = b.rotation();
-    return { x: p.x, y: p.y, z: p.z, qx: q.x, qy: q.y, qz: q.z, qw: q.w };
+    if (l.rest) return { ...l.rest };
+    return { x: l.home.x, y: l.home.y, z: l.home.z, qx: 0, qy: 0, qz: 0, qw: 1 };
   }
 
   dispose(): void {
     this.unsubscribe();
+    this.unsubscribeAfter();
   }
 
-  /** A post collider for lamp i on the shared body, at its manifest spot; the lamp counts as standing. */
+  /** A tree trunk at (x, y, z) (foot on the ground) on the shared body. */
+  private trunk(x: number, y: number, z: number): RAPIER.Collider {
+    const k = treeScale(x, z);
+    return this.pw.world.createCollider(
+      this.pw.rapier.ColliderDesc.cylinder((T.trunkHeight * k) / 2, T.trunkRadius * k).setTranslation(x, y + (T.trunkHeight * k) / 2, z)
+        .setCollisionGroups(PROP_GROUPS),
+      this.shared,
+    );
+  }
+
+  /** A new standing lamp i at `home`. */
+  private addLamp(i: number, home: Vec3): void {
+    this.lamps.set(i, { home, post: null, body: null, rest: null, loaded: true, calm: 0, age: 0 });
+    this.placePost(i);
+  }
+
+  /** A post collider for lamp i on the shared body, at its home spot; the lamp counts as standing. */
   private placePost(i: number): void {
-    const h = this.home[i]!;
+    const l = this.lamps.get(i)!, h = l.home;
     const c = this.pw.world.createCollider(this.lampCollider().setTranslation(h.x, h.y + T.lampHeight / 2, h.z).setCollisionGroups(PROP_GROUPS), this.shared);
-    this.posts[i] = c;
+    l.post = c;
     this.standing.set(c.handle, i);
   }
 
   /**
    * Lamp i leaves its post: the post collider leaves the shared body, and a body of `desc`'s type with the lamp's
-   * collider (lying groups) takes its place, upright on the manifest spot.
+   * collider (lying groups) takes its place, upright on the home spot.
    */
   private leavePost(i: number, desc: RAPIER.RigidBodyDesc): RAPIER.RigidBody {
-    const { world } = this.pw;
-    const post = this.posts[i]!;
+    const l = this.lamps.get(i)!, post = l.post!;
     this.standing.delete(post.handle);
-    world.removeCollider(post, false);
-    this.posts[i] = null;
-    const h = this.home[i]!;
-    const b = world.createRigidBody(desc.setTranslation(h.x, h.y, h.z).setCcdEnabled(true));
+    this.pw.world.removeCollider(post, false);
+    l.post = null;
+    const h = l.home;
+    return this.ownBody(i, desc, { x: h.x, y: h.y, z: h.z, qx: 0, qy: 0, qz: 0, qw: 1 });
+  }
+
+  /** Lamp i (not standing) gets a body of `desc`'s type at `pose`, with the lamp's collider (lying groups). */
+  private ownBody(i: number, desc: RAPIER.RigidBodyDesc, pose: PropPose): RAPIER.RigidBody {
+    const { world } = this.pw;
+    const b = world.createRigidBody(desc.setTranslation(pose.x, pose.y, pose.z).setRotation({ x: pose.qx, y: pose.qy, z: pose.qz, w: pose.qw }).setCcdEnabled(true));
     world.createCollider(this.lampCollider().setTranslation(0, T.lampHeight / 2, 0).setCollisionGroups(LYING_PROP_GROUPS), b);
     this.bodies.set(i, b);
+    this.lamps.get(i)!.body = b;
+    this.down.add(i);
     return b;
   }
 
@@ -206,15 +285,16 @@ export class StreetProps {
    */
   private settle(): void {
     for (const [i, b] of this.bodies) {
-      if (!b.isDynamic() || b.isSleeping()) { this.calm[i] = 0; continue; }
-      if (++this.age[i]! === LAMP_DAMP_AFTER) {
+      const lamp = this.lamps.get(i)!;
+      if (!b.isDynamic() || b.isSleeping()) { lamp.calm = 0; continue; }
+      if (++lamp.age === LAMP_DAMP_AFTER) {
         // a post on flat ground has no friction about its axis: undamped it rolls (and is streamed) for minutes
         b.setLinearDamping(T.lampLinearDamping);
         b.setAngularDamping(T.lampAngularDamping);
       }
       const l = b.linvel(), a = b.angvel();
-      this.calm[i] = Math.hypot(l.x, l.y, l.z) < LAMP_CALM_LINVEL && Math.hypot(a.x, a.y, a.z) < LAMP_CALM_ANGVEL ? this.calm[i]! + 1 : 0;
-      if (this.calm[i]! >= LAMP_CALM_TICKS) b.sleep();
+      lamp.calm = Math.hypot(l.x, l.y, l.z) < LAMP_CALM_LINVEL && Math.hypot(a.x, a.y, a.z) < LAMP_CALM_ANGVEL ? lamp.calm + 1 : 0;
+      if (lamp.calm >= LAMP_CALM_TICKS) b.sleep();
     }
   }
 
@@ -232,7 +312,7 @@ export class StreetProps {
     lamp.setLinvel({ x: v.x * T.lampKick, y: 0.5, z: v.z * T.lampKick }, true);
     const w = speed * T.lampSpin;
     lamp.setAngvel({ x: dz * w, y: 0, z: -dx * w }, true);
-    this.age[i] = 0;
+    this.lamps.get(i)!.age = 0;
     this.fallen.push(i);
   }
 }

@@ -14,9 +14,8 @@ const ROOT = join(import.meta.dirname, '..');
 
 /** (file, rule) pairs that may match, each with its reason. Paths relative to packages/pipeline/src. */
 const EXCEPTIONS: { file: string; rule: Rule; reason: string }[] = [
-  { file: 'compare/compare.ts', rule: 'decodeTerrain', reason: 'the world:compare tool, not the pipeline run: it decodes two terrain.bin files whole to explain a difference' },
-  { file: 'compare/compare.ts', rule: 'heights.length', reason: 'the world:compare tool (see above): loops over the two decoded grids' },
-  { file: 'terrain/file.ts', rule: 'decodeTerrain', reason: 'implements the terrain.bin format the decoder reads (byte-identical by construction)' },
+  { file: 'compare/compare.ts', rule: 'heights.length', reason: 'the world:compare tool, not the pipeline run: loops over the terrain sections of two sim tiles (217 × 217 each)' },
+  { file: 'terrain/file.ts', rule: 'decodeTerrain', reason: 'implements the terrain file format the shared decoder reads (byte-identical by construction)' },
 ];
 
 type Rule = 'grid-sized typed array' | 'grid-sized size variable' | 'decodeTerrain' | 'heights.length';

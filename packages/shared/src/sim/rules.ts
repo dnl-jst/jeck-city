@@ -6,6 +6,10 @@ import { staticWorldFilter, type PhysicsWorld } from '../physics/world';
 import { ENTER_MAX_DIST } from '../net/constants';
 
 type XZ = { x: number; z: number };
+/** The terrain height at (x, z): of the loaded tiles (TerrainFields.heightAt), or of one grid (tests, the pipeline). */
+export type HeightFn = (x: number, z: number) => number;
+/** `g` as a height function. */
+export const heightFn = (g: TerrainGrid | HeightFn): HeightFn => (typeof g === 'function' ? g : (x, z) => heightAt(g, x, z));
 export type CarPose = { x: number; y: number; z: number; qx: number; qy: number; qz: number; qw: number };
 
 /**
@@ -81,7 +85,7 @@ export function headingOf(q: { qx: number; qy: number; qz: number; qw: number })
  * stepping out through a wall into a building), and a standing capsule at the spot touches nothing.
  * `chassis` is the car being left (ignored by both tests).
  */
-export function exitFree(pw: PhysicsWorld, terrain: TerrainGrid, chassis: RAPIER.RigidBody, car: CarPose, x: number, z: number): boolean {
+export function exitFree(pw: PhysicsWorld, terrain: TerrainGrid | HeightFn, chassis: RAPIER.RigidBody, car: CarPose, x: number, z: number): boolean {
   const { rapier: R, world: w } = pw;
   const solid = staticWorldFilter(true, chassis, true); // city, other cars, trees and lamps; not this car or the player
   const dx = x - car.x, dz = z - car.z, d = Math.hypot(dx, dz);
@@ -92,7 +96,7 @@ export function exitFree(pw: PhysicsWorld, terrain: TerrainGrid, chassis: RAPIER
   const capsule = new R.Capsule(T.height / 2 - T.radius, T.radius);
   // bottom 0.3 m above the road: clears kerbs, touches walls, posts and other cars
   // (from the higher of the car's ground and the terrain at the spot, so cross-slopes don't block it)
-  const bottom = Math.max(car.y - VEHICLE_REST_Y, heightAt(terrain, x, z) + 0.12) + 0.3;
+  const bottom = Math.max(car.y - VEHICLE_REST_Y, heightFn(terrain)(x, z) + 0.12) + 0.3;
   const centre = { x, y: bottom + T.height / 2, z };
   return w.intersectionWithShape(centre, { x: 0, y: 0, z: 0, w: 1 }, capsule, undefined, undefined, undefined, undefined, solid) === null;
 }

@@ -1,6 +1,6 @@
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { CHARACTER_VARIANTS, type WorldManifest } from '@nn/shared';
+import { CHARACTER_VARIANTS, MANIFEST_FILE, parseManifestV3, type WorldManifestV3 } from '@nn/shared';
 import { prepareProp } from './models.js';
 import { writeWorldIndex } from './worldindex.js';
 
@@ -8,8 +8,8 @@ import { writeWorldIndex } from './worldindex.js';
 export const CHARACTER_MODELS = 'data/models/character';
 
 /** Re-encodes character_<variant>.glb (meshopt) into `outDir`; returns the manifest entries. */
-export async function shipCharacterModels(outDir: string, srcDir = CHARACTER_MODELS): Promise<WorldManifest['characterModels']> {
-  const out: WorldManifest['characterModels'] = [];
+export async function shipCharacterModels(outDir: string, srcDir = CHARACTER_MODELS): Promise<WorldManifestV3['characterModels']> {
+  const out: WorldManifestV3['characterModels'] = [];
   for (const variant of CHARACTER_VARIANTS) {
     const file = `character_${variant}.glb`;
     const glb = await prepareProp(await readFile(join(srcDir, file)));
@@ -25,8 +25,8 @@ export async function shipCharacterModels(outDir: string, srcDir = CHARACTER_MOD
  */
 if (import.meta.url === `file://${process.argv[1]}`) {
   const dir = process.argv[2] ?? 'apps/client/public/world';
-  const path = join(dir, 'manifest.json');
-  const manifest = JSON.parse(await readFile(path, 'utf8')) as WorldManifest;
+  const path = join(dir, MANIFEST_FILE);
+  const manifest = parseManifestV3(JSON.parse(await readFile(path, 'utf8')));
   manifest.characterModels = await shipCharacterModels(dir);
   await writeFile(path, JSON.stringify(manifest));
   await writeWorldIndex(dir); // (last write: the content hashes changed)

@@ -58,13 +58,13 @@ export function snapshotRound(sim: WorldSim, events: SimEvent[], slotOf: (id: Pl
   // (a body that just appeared settles for a moment at its spot: only bikes away from it count as moving)
   for (const i of sim.bikes.awake()) {
     if (!sim.bikes.isMoved(i)) continue;
-    const p = sim.bikes.poses[i]!;
+    const p = sim.bikes.pose(i)!;
     bikes.push({ key: `b${i}`, x: p.x, z: p.z, v: { id: i, x: p.x, y: p.y, z: p.z, heading: p.heading, fall: fallOf(p) } });
   }
 
   const cars: SnapshotRound['cars'] = [];
   const carIds = new Set(sim.cars.awake());
-  sim.cars.driver.forEach((_, i) => { if (sim.cars.occupied(i)) carIds.add(i); });
+  for (const i of sim.cars.occupiedWithBody()) carIds.add(i);
   for (const i of [...carIds].sort((a, b) => a - b)) {
     const v = sim.cars.vehicle(i);
     if (!v) continue;
@@ -73,7 +73,7 @@ export function snapshotRound(sim: WorldSim, events: SimEvent[], slotOf: (id: Pl
       key: `c${i}`, x: s.x, z: s.z,
       v: {
         id: i, x: s.x, y: s.y, z: s.z, qx: s.qx, qy: s.qy, qz: s.qz, qw: s.qw, vx: s.vx, vy: s.vy, vz: s.vz,
-        steer: s.steer, brakeLight: sim.braking(i), hasDriver: sim.cars.driver[i] !== null, horn: sim.horning(i),
+        steer: s.steer, brakeLight: sim.braking(i), hasDriver: sim.cars.driverOf(i) !== null, horn: sim.horning(i),
       },
     });
   }
@@ -81,7 +81,7 @@ export function snapshotRound(sim: WorldSim, events: SimEvent[], slotOf: (id: Pl
   const lamps: SnapshotRound['lamps'] = [];
   for (const i of sim.lampsDown()) {
     if (sim.lampState(i) !== 'tipping') continue;
-    const p = sim.props.lampPose(i);
+    const p = sim.props.lampPose(i)!;
     lamps.push({ key: `l${i}`, x: p.x, z: p.z, v: { i, ...p } });
   }
 
@@ -120,7 +120,7 @@ export function snapshotFor(round: SnapshotRound, sim: WorldSim, id: PlayerId, i
       if (near(e.x, e.z)) out.push({ t: 'impact', x: e.x, z: e.z, strength: e.strength });
     } else if (e.t === 'lamp') {
       const p = sim.props.lampPose(e.i);
-      if (near(p.x, p.z)) out.push({ t: 'lamp', i: e.i });
+      if (p && near(p.x, p.z)) out.push({ t: 'lamp', i: e.i });
     } else if (e.t === 'bell') {
       if (e.id !== id && near(e.x, e.z)) out.push({ t: 'bell', slot: slotOf(e.id), x: e.x, z: e.z });
     }

@@ -19,13 +19,16 @@
 // skipped because the prediction matched, set hard) and B's frame rate.
 import { chromium } from 'playwright';
 import { browserArgs } from './browser-args.mjs';
+import { openWorld } from './world-read.mjs';
 
 const args = process.argv.slice(2);
 const lag = args.includes('--lag');
 const base = args.find((a) => !a.startsWith('--')) ?? 'http://localhost:5173/';
 const HANG_MS = 15 * 60_000;
 const STALL_MS = 10_000;
-const STEPS = { enter: 300, engine: 300, drive: 1800, stop: 900, exit: 300, tele: 300, mount: 300, ride: 900, see: 300, join: 600 };
+// engine: the ignition needs about 242 client steps (84 ticks of starting plus the boarding walk); the server counts its own
+// ticks, so a busy machine can take more client steps than that
+const STEPS = { enter: 300, engine: 450, drive: 1800, stop: 900, exit: 300, tele: 300, mount: 300, ride: 900, see: 300, join: 600 };
 const LAG_STEPS = 1200; // 20 s
 const P95_MAX = 0.2;
 const JUMP_MAX = 1;
@@ -168,7 +171,9 @@ try {
   console.log('both see 2 players');
   await installRecorder(b.page, 'Check A');
   await installRecorder(a.page, 'Check B');
-  const { parked, bikes } = await a.page.evaluate(() => fetch('/world/manifest.json').then((r) => r.json()));
+  // the world's spawn and objects, from the version 3 manifest and the tiles (world-read.mjs)
+  const world = await openWorld(base);
+  const spawn = world.manifest.spawn;
 
   const results = {};
   if (lag) {
@@ -184,22 +189,13 @@ try {
     showStats('walk 20 s', results.walk);
   }
   // A to the parked car nearest the spawn that has no bike within 8 m (with a bike in reach, E enters the one the
-  // figure faces), standing 1.5 m beside it
-  const { spawn } = await a.page.evaluate(() => fetch('/world/manifest.json').then((r) => r.json()));
-  // and no other parked car in the 45 m ahead of it (driving W straight on must not end behind a bumper)
-  const clearAhead = (c) => parked.every((o) => {
-    if (o === c) return true;
-    const dx = o.x - c.x, dz = o.z - c.z;
-    const along = dx * Math.sin(c.heading) + dz * Math.cos(c.heading), side = dx * Math.cos(c.heading) - dz * Math.sin(c.heading);
-    return !(along > -3 && along < 45 && Math.abs(side) < 3);
-  });
+  // figure faces) and no other parked car in the 45 m ahead of it, standing 1.5 m beside it (world-read.mjs clearCar)
   // no dev hooks (production server): the spawn is where everything happens, see the header
   const canTeleport = await a.page.evaluate(() => typeof window.__nnConn === 'function');
   if (!canTeleport) console.log('production server (no teleport, no car at the spawn): drive phase skipped, B rides the Long John at the spawn');
   let s0 = null;
   if (canTeleport) {
-    const car = parked.filter((c) => bikes.every((k) => Math.hypot(k.x - c.x, k.z - c.z) > 8) && clearAhead(c))
-      .map((c) => ({ ...c, d: Math.hypot(c.x - spawn.x, c.z - spawn.z) })).sort((p, q) => p.d - q.d)[0];
+    const car = await world.clearCar();
     const sx = car.x + Math.cos(car.heading) * 1.5, sz = car.z - Math.sin(car.heading) * 1.5;
     await teleport(a.page, sx, sz);
     await a.until((s, [x, z]) => Math.hypot(s.x - x, s.z - z) < 1, [sx, sz], STEPS.tele, 'teleport next to the car did not arrive');
@@ -267,8 +263,8 @@ try {
   const [rider, watcher] = canTeleport ? [a, b] : [b, a];
   const rName = rider.name;
   const rOut = await rider.state();
-  const lone = bikes.filter((k, i) => (!canTeleport || Math.hypot(k.x - s0.x, k.z - s0.z) > 10) && bikes.every((o, j) => j === i || Math.hypot(o.x - k.x, o.z - k.z) >= 4));
-  const bike = lone.map((k) => ({ ...k, d: Math.hypot(k.x - rOut.x, k.z - rOut.z) })).sort((p, q) => p.d - q.d)[0];
+  const bike = await world.find('bike', (k, near) => (!canTeleport || Math.hypot(k.x - s0.x, k.z - s0.z) > 10)
+    && near.bikes.every((o) => o.id === k.id || Math.hypot(o.x - k.x, o.z - k.z) >= 4), { x: rOut.x, z: rOut.z, margin: 4 });
   if (canTeleport) {
     const bx = bike.x + Math.cos(bike.heading), bz = bike.z - Math.sin(bike.heading);
     console.log(`nearest lone bike (${bike.x.toFixed(1)}, ${bike.z.toFixed(1)}), ${bike.d.toFixed(0)} m away: teleporting beside it`);

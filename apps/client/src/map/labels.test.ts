@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest';
 import type { MapData } from '@nn/shared';
-import { MapGrid } from './grid';
 import { placeLabels, minScaleFor } from './labels';
 import type { MapView } from './view';
 
@@ -10,7 +9,7 @@ const data = (over: Partial<MapData>): MapData => ({
 });
 const view = (scale: number, over: Partial<MapView> = {}): MapView => ({ cx: 0, cz: 0, scale, rot: 0, w: 2400, h: 800, ...over });
 const measure = (t: string) => t.length * 7;
-const run = (d: MapData, v: MapView) => placeLabels(d, new MapGrid(d).query(-5000, -5000, 5000, 5000), v, measure);
+const run = (d: MapData, v: MapView) => placeLabels(d, v, measure);
 const road = (name: string, pts: number[], kind = 'primary') => ({ kind, name, width: 6, pts });
 
 describe('placeLabels', () => {

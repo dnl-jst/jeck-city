@@ -17,12 +17,12 @@ export const PlayerState = schema({
   slot: t.uint8(),
   name: t.string(),
   mode: t.uint8(),
-  carId: t.int16().default(-1),
+  carId: t.int32().default(-1),
   seat: t.int8().default(-1),
-  bikeId: t.int16().default(-1),
+  bikeId: t.int32().default(-1),
   variant: t.uint8(),
-  mapX: t.int16(),
-  mapZ: t.int16(),
+  mapX: t.int32(),
+  mapZ: t.int32(),
 }, 'PlayerState');
 export type PlayerState = SchemaType<typeof PlayerState>;
 

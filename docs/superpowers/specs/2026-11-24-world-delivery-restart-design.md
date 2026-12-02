@@ -170,6 +170,9 @@ die laufende Welt löschen.)*
     weiter wie im README beschrieben.
   - `server`: nur `index.json` und die Dateien, die der Server liest (`loadWorldAssets`: `manifest.json`,
     `collision.bin`, `terrain.bin`, `transit-collision.bin`). Das baut die CI. *(Mein Vorschlag, nicht besprochen.)*
+    *(Nachtrag 27.11.2026: Seit der kachelweisen Welt, Stufe 2, gibt es `loadWorldAssets` und diese drei Dateien
+    nicht mehr; der Server liest `index.json`, `manifest.json` (Version 3) und die `sim_*.bin`-Kacheln, siehe
+    `isServerWorldFile` und `docs/superpowers/specs/2026-11-24-tiled-world-design.md`.)*
 - `/world/index.json` wird in beiden Varianten vom Spielserver ausgeliefert.
 
 ## CI (`.github/workflows/docker-image.yml`)

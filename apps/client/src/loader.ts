@@ -1,8 +1,11 @@
-import { BufferAttribute, BufferGeometry, Mesh, MeshStandardMaterial, type Material, type Object3D, type Scene, type Texture } from 'three';
+import { BufferAttribute, BufferGeometry, Group, Mesh, MeshStandardMaterial, type Material, type Object3D, type Scene, type Texture } from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.js';
-import { CHUNK_SIZE, parseManifest, type BikeType, type CarType, type WorldManifest } from '@nn/shared';
+import {
+  CHUNK_SIZE, ChunkDirectory, parseManifestV3, MANIFEST_FILE, type BikeType, type CarType, type TileObjects, type WorldManifestV3,
+} from '@nn/shared';
 import { CharacterModels } from './characters';
+import type { ChunkIndex, DrawTiles } from './draw-tiles';
 import type { WorldFiles } from './world-files';
 import { addEaveAttribute, createFacadeMaterial, FLAG_SIGNED } from './materials/facade';
 import { createStreetMaterials, STREET_RENDER_ORDER } from './materials/street';
@@ -63,12 +66,15 @@ export function concurrentLoads(speed: number): number {
   return speed >= FAST_SPEED ? FAST_CONCURRENT : MAX_CONCURRENT;
 }
 
-const centreDistance = (c: WorldManifest['chunks'][number], p: XZ): number =>
-  Math.hypot(c.x + CHUNK_SIZE / 2 - p.x, c.z + CHUNK_SIZE / 2 - p.z);
+const centreDistance = (c: { ix: number; iz: number }, p: XZ): number =>
+  Math.hypot((c.ix + 0.5) * CHUNK_SIZE - p.x, (c.iz + 0.5) * CHUNK_SIZE - p.z);
 
-/** Keys of chunks whose centre is ≤ LOAD_RADIUS from `pos` and not in `loaded`, nearest first. */
-export function chunksToLoad(manifest: WorldManifest, pos: XZ, loaded: ReadonlySet<string>, radius = LOAD_RADIUS): string[] {
-  return manifest.chunks
+/**
+ * Keys of chunks whose centre is ≤ `radius` from `pos` and not in `loaded`, nearest first. One grid lookup in the
+ * directory (`near`): only the chunks around `pos` are looked at, never the whole world's.
+ */
+export function chunksToLoad(dir: Pick<ChunkIndex, 'near'>, pos: XZ, loaded: ReadonlySet<string>, radius = LOAD_RADIUS): string[] {
+  return dir.near(pos.x, pos.z, radius)
     .filter((c) => !loaded.has(c.key))
     .map((c) => ({ key: c.key, d: centreDistance(c, pos) }))
     .filter((c) => c.d <= radius)
@@ -76,14 +82,29 @@ export function chunksToLoad(manifest: WorldManifest, pos: XZ, loaded: ReadonlyS
     .map((c) => c.key);
 }
 
-/** Keys in `loaded` whose chunk centre is > `radius` from `pos`. */
-export function chunksToUnload(manifest: WorldManifest, pos: XZ, loaded: ReadonlySet<string>, radius = UNLOAD_RADIUS): string[] {
-  return manifest.chunks.filter((c) => loaded.has(c.key) && centreDistance(c, pos) > radius).map((c) => c.key);
+/** Keys in `loaded` (chunk keys 'ix_iz') whose chunk centre is > `radius` from `pos`. */
+export function chunksToUnload(pos: XZ, loaded: Iterable<string>, radius = UNLOAD_RADIUS): string[] {
+  const out: string[] = [];
+  for (const key of loaded) {
+    const [ix, iz] = key.split('_').map(Number) as [number, number];
+    if (centreDistance({ ix, iz }, pos) > radius) out.push(key);
+  }
+  return out;
 }
 
-/** Streams world chunks around the player into `scene`. */
+/** ms between two tries to get the objects of a drawn chunk whose tile failed (the tile source has its own backoff). */
+const OBJECTS_RETRY_MS = 1000;
+
+/**
+ * Streams world chunks around the player into `scene`: each chunk's GLB (none for a chunk without buildings or streets)
+ * and, through DrawTiles, the objects of its sim tile, which the views draw while the chunk is in the scene.
+ */
 export class WorldLoader {
-  private manifest: WorldManifest | null = null;
+  private manifest: WorldManifestV3 | null = null;
+  private dir: ChunkDirectory | null = null;
+  private tiles: DrawTiles | null = null;
+  /** Building models by chunk key (manifest.models). */
+  private models = new Map<string, string[]>();
   /** update() is a no-op until init() has finished. */
   private ready = false;
   private readonly gltf = new GLTFLoader().setMeshoptDecoder(MeshoptDecoder);
@@ -91,14 +112,16 @@ export class WorldLoader {
   private readonly pending = new Set<string>();
   /** Chunks whose download failed: how often, and when they may be retried (Infinity = given up). */
   private readonly failed = new Map<string, { count: number; retryAt: number }>();
+  /** Loaded chunks whose objects did not come (their tile failed): when to ask again (ms). */
+  private readonly noObjects = new Map<string, number>();
   private queue: string[] = [];
   /**
    * Downloads run side by side, but only one chunk at a time is decoded and put into the scene (both on the main
    * thread), DECODE_GAP_MS apart: several that arrive together would otherwise stall a single frame for all of them.
    */
   private decoding: Promise<void> = Promise.resolve();
-  /** Buildings that carry a real shop sign: their facade sign band gets no pseudo lettering. */
-  private signed = new Set<string>();
+  /** Per chunk whose objects are here: the buildings carrying a real shop sign (their facade band gets no pseudo lettering). */
+  private readonly signed = new Map<string, Set<string>>();
   /** The camera at the last update(), when that was (ms; NaN before the first) and its smoothed velocity (m/s). */
   private lastPos: XZ = { x: 0, z: 0 };
   private lastAt = Number.NaN;
@@ -122,20 +145,25 @@ export class WorldLoader {
   }
 
   /**
-   * Loads the manifest (unless given: already being loaded elsewhere) and every chunk within READY_RADIUS of `start`
-   * (default: the spawn); resolves when they are in the scene.
+   * Loads the version 3 manifest (unless given: already being loaded elsewhere) and every chunk within READY_RADIUS of
+   * `start` (default: the spawn); resolves when they are in the scene. tiles: where the chunks' objects come from (none:
+   * the chunks are drawn without them).
    */
   async init(
-    onProgress: (p: number) => void, start?: XZ, onStatus: (text: string) => void = () => {}, manifestLoad?: Promise<WorldManifest>,
-  ): Promise<WorldManifest> {
+    onProgress: (p: number) => void, start?: XZ, onStatus: (text: string) => void = () => {}, manifestLoad?: Promise<WorldManifestV3>,
+    tiles?: DrawTiles,
+  ): Promise<WorldManifestV3> {
     onStatus('Karte …');
-    const manifest = await (manifestLoad ?? this.files.fetch('manifest.json').then(async (r) => parseManifest(await r.json())));
+    const manifest = await (manifestLoad ?? this.files.fetch(MANIFEST_FILE).then(async (r) => parseManifestV3(await r.json())));
     this.manifest = manifest;
-    this.signed = new Set(manifest.shops.flatMap((s) => (s.sign && s.buildingId ? [s.buildingId] : [])));
+    this.dir = new ChunkDirectory(manifest.chunks);
+    this.tiles = tiles ?? null;
+    this.models = new Map();
+    for (const m of manifest.models) this.models.set(m.chunk, [...(this.models.get(m.chunk) ?? []), m.file]);
     const from = start ?? manifest.spawn;
     this.lastPos = { x: from.x, z: from.z };
     this.centre = { x: from.x, z: from.z };
-    const keys = chunksToLoad(manifest, from, new Set(this.loaded.keys()), READY_RADIUS);
+    const keys = chunksToLoad(this.dir, from, new Set(this.loaded.keys()), READY_RADIUS);
     let done = 0;
     onStatus(`Straßen und Häuser 0/${keys.length}`);
     onProgress(0);
@@ -161,17 +189,17 @@ export class WorldLoader {
    */
   update(cameraPos: { x: number; z: number }, now = performance.now()): void {
     for (const mat of this.glow) mat.emissiveIntensity = 0.12 + 1.4 * this.facade.userData.nightFactor.value;
-    const m = this.manifest;
-    if (!m || !this.ready) return;
+    const dir = this.dir;
+    if (!dir || !this.ready) return;
     const pos = { x: cameraPos.x, z: cameraPos.z };
     this.vel = trackVelocity(this.vel, this.lastPos, pos, (now - this.lastAt) / 1000);
     this.lastPos = pos;
     this.lastAt = now;
     const centre = this.centre = loadCentre(pos, this.vel);
-    for (const key of chunksToUnload(m, centre, new Set(this.loaded.keys()), this.radii.unload)) this.unload(key);
-    const waiting = [...this.failed].filter(([, f]) => f.retryAt > now).map(([key]) => key);
-    const busy = new Set([...this.loaded.keys(), ...this.pending, ...waiting]);
-    this.queue = chunksToLoad(m, centre, busy, this.radii.load);
+    for (const key of chunksToUnload(centre, this.loaded.keys(), this.radii.unload)) this.unload(key);
+    const busy = new Set([...this.loaded.keys(), ...this.pending]);
+    for (const [key, f] of this.failed) if (f.retryAt > now) busy.add(key);
+    this.queue = chunksToLoad(dir, centre, busy, this.radii.load);
     const atOnce = concurrentLoads(Math.hypot(this.vel.x, this.vel.z));
     while (this.pending.size < atOnce && this.queue.length > 0) {
       const key = this.queue.shift()!;
@@ -184,6 +212,12 @@ export class WorldLoader {
         },
       );
     }
+    for (const [key, at] of this.noObjects) {
+      if (at > now) continue;
+      this.noObjects.set(key, Infinity); // (asked: until it answers)
+      void this.objects(key, now);
+    }
+    this.tiles?.prune();
   }
 
   /** Resolves when it is this caller's turn to decode, with the function that passes the turn on. */
@@ -194,24 +228,52 @@ export class WorldLoader {
     return before.then(() => pass);
   }
 
+  /** The objects of loaded chunk `key` (again, after a failure): shown once they come, asked again later if they fail. */
+  private async objects(key: string, now = performance.now()): Promise<void> {
+    if (!this.tiles) return;
+    try {
+      const o = await this.tiles.load(key);
+      if (!this.loaded.has(key)) return;
+      this.noObjects.delete(key);
+      this.showObjects(key, o);
+    } catch {
+      // (the tile source logs and backs off; the chunk is drawn without its objects meanwhile)
+      if (this.loaded.has(key)) this.noObjects.set(key, Math.max(now, performance.now()) + OBJECTS_RETRY_MS);
+    }
+  }
+
+  /** Chunk `key`'s objects are here: drawn, and its signed buildings (and its neighbours', a shop may lie over the line) marked. */
+  private showObjects(key: string, o: TileObjects): void {
+    const ids = new Set(o.shops.flatMap((s) => (s.sign && s.buildingId ? [s.buildingId] : [])));
+    this.signed.set(key, ids);
+    if (ids.size > 0) for (const k of neighbours(key)) { const r = this.loaded.get(k); if (r) markRoot(r, ids); }
+    this.tiles!.show(key, o);
+  }
+
   private async load(key: string): Promise<void> {
-    const chunk = this.manifest!.chunks.find((c) => c.key === key);
+    const chunk = this.dir!.entry(key);
     if (!chunk) throw new Error(`unknown chunk ${key}`);
     this.pending.add(key);
     try {
-      const buf = await (await this.files.fetch(chunk.file)).arrayBuffer();
-      const decoded = await this.decodeTurn();
+      // the objects come with the GLB (the same tile the simulation may already have fetched)
+      const objects = this.tiles?.load(key).then((o) => o, (err: unknown) => err instanceof Error ? err : new Error(String(err)));
       let root: Object3D;
-      try {
-        root = (await this.gltf.parseAsync(buf, '')).scene; // self-contained GLBs: no resource path
-      } finally {
-        setTimeout(decoded, DECODE_GAP_MS);
-      }
+      if (chunk.glb) {
+        const buf = await (await this.files.fetch(chunk.glb.file)).arrayBuffer();
+        const decoded = await this.decodeTurn();
+        try {
+          root = (await this.gltf.parseAsync(buf, '')).scene; // self-contained GLBs: no resource path
+        } finally {
+          setTimeout(decoded, DECODE_GAP_MS);
+        }
+      } else root = new Group(); // (no buildings or streets here: only objects, e.g. lamps beyond the terrain)
       // the player may have moved away while this chunk was downloading
       if (centreDistance(chunk, this.centre) > this.radii.unload) {
         disposeGltf(root); // its own materials and textures were not swapped for the shared ones yet
         return;
       }
+      const signed = new Set<string>();
+      for (const k of neighbours(key)) for (const id of this.signed.get(k) ?? []) signed.add(id);
       root.traverse((o) => {
         const mesh = o as Mesh;
         if (!mesh.isMesh) return;
@@ -222,23 +284,29 @@ export class WorldLoader {
         mesh.receiveShadow = true; // ground and street meshes receive but do not cast (saves the shadow pass)
         if (mesh.name === 'buildings') {
           addEaveAttribute(mesh.geometry);
-          markSigned(mesh.geometry, root.userData.buildings, this.signed);
+          markSigned(mesh.geometry, root.userData.buildings, signed);
           mesh.castShadow = true;
         } else mesh.renderOrder = STREET_RENDER_ORDER[mesh.name] ?? 0;
       });
-      for (const model of this.manifest!.models.filter((x) => x.chunk === key)) root.add(await this.loadModel(model.file));
+      for (const file of this.models.get(key) ?? []) root.add(await this.loadModel(file));
       root.matrixAutoUpdate = false;
       root.updateMatrixWorld(true);
       this.scene.add(root);
       this.loaded.set(key, root);
       this.revision++;
+      // (not awaited: a slow tile holds no download slot; the chunk is drawn without its objects until they come)
+      void objects?.then((o) => {
+        if (this.loaded.get(key) !== root) return;
+        if (o instanceof Error) this.noObjects.set(key, performance.now() + OBJECTS_RETRY_MS);
+        else this.showObjects(key, o);
+      });
     } finally {
       this.pending.delete(key);
     }
   }
 
   /** Bike and rack models of the manifest (bike_<type>.glb, rack_*.glb), parsed once; templates to clone or instance. */
-  async loadBikeModels(m: WorldManifest): Promise<{ bikes: Map<BikeType, Object3D>; racks: Map<0 | 1, Object3D> }> {
+  async loadBikeModels(m: Pick<WorldManifestV3, 'bikeModels' | 'rackModels'>): Promise<{ bikes: Map<BikeType, Object3D>; racks: Map<0 | 1, Object3D> }> {
     const parse = (file: string): Promise<Object3D> => this.parseModel(file);
     const [bikes, racks] = await Promise.all([
       Promise.all(m.bikeModels.map(async (b) => [b.type, await parse(b.file)] as const)),
@@ -248,14 +316,14 @@ export class WorldLoader {
   }
 
   /** Car models of the manifest (car_<type>.glb + car_<type>_lod.glb), parsed once; templates to clone or instance. */
-  async loadCarModels(m: WorldManifest): Promise<Map<CarType, { full: Object3D; lod: Object3D }>> {
+  async loadCarModels(m: Pick<WorldManifestV3, 'carModels'>): Promise<Map<CarType, { full: Object3D; lod: Object3D }>> {
     const parse = (file: string): Promise<Object3D> => this.parseModel(file);
     const all = await Promise.all(m.carModels.map(async (c) => [c.type, { full: await parse(c.file), lod: await parse(c.lod) }] as const));
     return new Map(all);
   }
 
   /** Player character models of the manifest (character_<variant>.glb), each downloaded when first asked for. */
-  characterModels(m: WorldManifest): CharacterModels {
+  characterModels(m: Pick<WorldManifestV3, 'characterModels'>): CharacterModels {
     return new CharacterModels(new Map(m.characterModels.map((c) => [c.variant, c.file])), (file) => this.parseModel(file));
   }
 
@@ -290,6 +358,9 @@ export class WorldLoader {
     }
     disposeTree(root);
     this.loaded.delete(key);
+    this.noObjects.delete(key);
+    this.signed.delete(key);
+    this.tiles?.hide(key);
     this.revision++;
   }
 
@@ -297,6 +368,22 @@ export class WorldLoader {
   loadedKeys(): ReadonlySet<string> {
     return new Set(this.loaded.keys());
   }
+}
+
+/** Key `key` and its eight neighbours. */
+function neighbours(key: string): string[] {
+  const [ix, iz] = key.split('_').map(Number) as [number, number];
+  const out: string[] = [];
+  for (let dz = -1; dz <= 1; dz++) for (let dx = -1; dx <= 1; dx++) out.push(`${ix + dx}_${iz + dz}`);
+  return out;
+}
+
+/** markSigned on the buildings mesh of a loaded chunk root. */
+function markRoot(root: Object3D, signed: ReadonlySet<string>): void {
+  root.traverse((o) => {
+    const mesh = o as Mesh;
+    if (mesh.isMesh && mesh.name === 'buildings') markSigned(mesh.geometry, root.userData.buildings, signed);
+  });
 }
 
 /** Sets _flags bit 2 (FLAG_SIGNED) on the vertices of buildings that carry a shop sign board. */

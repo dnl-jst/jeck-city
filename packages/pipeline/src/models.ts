@@ -2,7 +2,7 @@ import { NodeIO, type Document, type Node } from '@gltf-transform/core';
 import { EXTMeshoptCompression, EXTTextureWebP, KHRMaterialsEmissiveStrength, KHRTextureTransform } from '@gltf-transform/extensions';
 import { MeshoptDecoder, MeshoptEncoder } from 'meshoptimizer';
 
-/** Nodes whose name ends in this suffix are collision-only: they go to collision.bin, not into the rendered model. */
+/** Nodes whose name ends in this suffix are collision-only: they go into the collision (the sim tiles), not into the rendered model. */
 export const COLLISION_SUFFIX = '_col';
 /** Nodes named *_cut only shape the terrain: it is lowered to just below them (see applyTerrainCuts). */
 export const CUT_SUFFIX = '_cut';

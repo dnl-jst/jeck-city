@@ -15,7 +15,8 @@ function hash(i: number): number {
 /**
  * The number plate of car `index` (its index in the manifest), the same on every client: a district, then only a
  * number. The number always starts with 0, which no real German plate does, so it can never be somebody's plate;
- * its other four digits are different for every car (up to 10 000 cars).
+ * its other four digits are different for every car up to 10 000 cars. Defined for any non-negative 32 bit index: above
+ * 9999 the digits repeat (index and index + 10 000 get the same number; the district, hashed from the whole index, may differ).
  */
 export function plateText(index: number): string {
   const h = hash(index);

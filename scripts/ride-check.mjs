@@ -1,11 +1,12 @@
 // Usage: node scripts/ride-check.mjs [baseUrl] [shotsDir]
 // Runs offline (?offline=1: local simulation, no server); further query parameters in baseUrl are kept.
 // Scripted bike ride in headless Chromium (host GPU; NN_SOFTWARE_GL=1: SwiftShader): spawn, turn towards the Long John
-// that always stands next to the spawn (bikes[0], type 3), press E and check that a Long John is ridden, pedal 6 s
+// that always stands next to the spawn (the manifest's spawnBike, type 3), press E and check that a Long John is ridden, pedal 6 s
 // (> 25 m, not inside a building), steer left towards the road, slow down and get off (on foot again, beside the
 // bike). Day and night run; saves ride-day.png / ride-night.png into shotsDir when given.
 import { chromium } from 'playwright';
 import { browserArgs } from './browser-args.mjs';
+import { openWorld } from './world-read.mjs';
 
 const base = process.argv[2] ?? 'http://localhost:5173/';
 const shots = process.argv[3];
@@ -42,8 +43,11 @@ async function ride(page, time, shot) {
     return s;
   };
 
-  const { spawn, bikes } = await page.evaluate(() => fetch('/world/manifest.json').then((r) => r.json()));
-  const lj = bikes[0];
+  // the spawn's Long John (manifest.json's spawnBike, from its tile: world-read.mjs)
+  const w = await openWorld(base);
+  const spawn = w.manifest.spawn;
+  if (w.manifest.spawnBike === null) throw new Error('the world has no spawn bike');
+  const lj = await w.bike(w.manifest.spawnBike);
   const d = Math.hypot(lj.x - spawn.x, lj.z - spawn.z);
   console.log(`${time}: spawn Long John (${lj.x}, ${lj.z}), type ${lj.type}, ${d.toFixed(2)} m from the spawn`);
   if (lj.type !== 3 || d > 3) throw new Error('no Long John within 3 m of the spawn');

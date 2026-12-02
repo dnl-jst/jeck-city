@@ -1,6 +1,6 @@
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { JOIN_PER_IP_PER_MIN, MAX_PLAYERS, RECONNECT_S, WEATHER_PRESETS, weatherPreset, type Weather } from '@nn/shared';
+import { JOIN_PER_IP_PER_MIN, MAX_PLAYERS, RECONNECT_S, MANIFEST_FILE, WEATHER_PRESETS, weatherPreset, type Weather } from '@nn/shared';
 
 export type LogLevel = 'debug' | 'info' | 'warn' | 'error';
 export const LOG_LEVELS: readonly LogLevel[] = ['debug', 'info', 'warn', 'error'];
@@ -23,7 +23,7 @@ export type Config = {
   logLevel: LogLevel;
   /** NODE_ENV !== 'production': dev hooks (devTeleport, fake lag, client fly mode) allowed. */
   dev: boolean;
-  /** Directory with index.json, manifest.json, collision.bin and terrain.bin. */
+  /** Directory with index.json, the version 3 manifest (MANIFEST_FILE) and the sim tiles (sim_<ix>_<iz>.bin); NN_WORLD_DIR. */
   worldDir: string;
   /** Built client to serve (apps/client/dist), or null when there is none. */
   clientDir: string | null;
@@ -49,10 +49,22 @@ export const PLAYER_LIMIT = 100;
 
 const repoPath = (p: string): string => fileURLToPath(new URL(`../../../${p}`, import.meta.url));
 
-/** apps/client/dist/world (built client) if it exists, else apps/client/public/world (pipeline output). */
+/**
+ * `dist` (the built client's world) if its manifest is a tile world (version 3), else `pub` (the pipeline output): a
+ * client built before the tiles has a version 2 manifest there, which the server cannot load.
+ */
+export function pickWorldDir(dist: string, pub: string): string {
+  try {
+    const m = JSON.parse(readFileSync(`${dist}/${MANIFEST_FILE}`, 'utf8')) as { version?: unknown };
+    return m.version === 3 ? dist : pub;
+  } catch {
+    return pub; // (none there, or unreadable)
+  }
+}
+
+/** apps/client/dist/world if it holds a tile world, else apps/client/public/world (see pickWorldDir). */
 function defaultWorldDir(): string {
-  const dist = repoPath('apps/client/dist/world');
-  return existsSync(`${dist}/manifest.json`) ? dist : repoPath('apps/client/public/world');
+  return pickWorldDir(repoPath('apps/client/dist/world'), repoPath('apps/client/public/world'));
 }
 
 /** apps/client/dist if it has been built. */

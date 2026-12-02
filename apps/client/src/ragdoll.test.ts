@@ -1,8 +1,9 @@
 import { describe, expect, test } from 'vitest';
 import { Euler, Quaternion, Scene, Vector3 } from 'three';
-import { CAR_GROUPS, createPhysicsWorld, type CollisionAsset, type TerrainGrid } from '@nn/shared';
+import { CAR_GROUPS, CHUNK_SIZE, TERRAIN_RING, TerrainFields, type CollisionAsset, type PhysicsWorld, type TerrainGrid } from '@nn/shared';
 import { PlayerFigure, RISE_S } from './player';
 import { RagdollWorld } from './ragdoll';
+import { testWorld } from '../../../packages/shared/src/physics/world.test-util';
 
 /** Ground at y = 0 (±200 m), a wall at x = 6..6.5 (3 m high). */
 function city(): CollisionAsset {
@@ -77,7 +78,7 @@ function follow(f: PlayerFigure, w: RagdollWorld, sim: (dt: number) => Vector3, 
 
 describe('ragdoll', () => {
   test('a rider thrown off at 25 km/h flies, comes to rest on the ground and gets up where the sim is', async () => {
-    const pw = await createPhysicsWorld(city());
+    const pw = await testWorld(city());
     const w = new RagdollWorld(pw);
     const scene = new Scene();
     const f = new PlayerFigure(scene);
@@ -115,7 +116,7 @@ describe('ragdoll', () => {
   });
 
   test('knees bend only forwards', async () => {
-    const pw = await createPhysicsWorld(city());
+    const pw = await testWorld(city());
     const w = new RagdollWorld(pw);
     const f = new PlayerFigure(new Scene());
     f.update(0, 0, 0, { x: 0, y: 0, z: 0 }, 1 / 60);
@@ -136,7 +137,7 @@ describe('ragdoll', () => {
   });
 
   test('stops at a wall instead of passing through it', async () => {
-    const pw = await createPhysicsWorld(city());
+    const pw = await testWorld(city());
     const w = new RagdollWorld(pw);
     const f = new PlayerFigure(new Scene());
     f.update(4, 0, 0, { x: 0, y: 0, z: 0 }, 1 / 60);
@@ -158,7 +159,7 @@ describe('ragdoll', () => {
     const heights = new Float32Array(cols * rows);
     for (let r = 0; r < rows; r++) for (let c = 0; c < cols; c++) heights[r * cols + c] = 2 + 0.1 * (c - 40);
     const terrain: TerrainGrid = { x0: -40, z0: -40, cols, rows, datum: 0, heights };
-    const pw = await createPhysicsWorld(far, terrain);
+    const pw = await testWorld(far, terrain);
     const w = new RagdollWorld(pw);
     const f = new PlayerFigure(new Scene());
     f.update(3, 2.3, 0, { x: 0, y: 0, z: 0 }, 1 / 60);
@@ -170,9 +171,43 @@ describe('ragdoll', () => {
     expect(hips.y).toBeLessThan(2.3 + 0.5);
   });
 
+  test('copies the terrain once where per-chunk fields overlap (each field only within its own chunk)', async () => {
+    // the city's mesh is far away; a terrain −40..40 sloping up along x, as one field and as four chunk fields (with ring)
+    const far: CollisionAsset = {
+      vertices: new Float32Array([500, 0, 500, 500, 0, 501, 501, 0, 500]), indices: new Uint32Array([0, 1, 2]),
+      boundary: new Float32Array([-190, -190, 190, -190, 190, 190, -190, 190]),
+    };
+    const cols = 81, rows = 81;
+    const heights = new Float32Array(cols * rows);
+    for (let r = 0; r < rows; r++) for (let c = 0; c < cols; c++) heights[r * cols + c] = 2 + 0.1 * (c - 40) + 0.05 * (r - 40);
+    const terrain: TerrainGrid = { x0: -40, z0: -40, cols, rows, datum: 0, heights };
+    const one = await testWorld(far, terrain);
+    const tiled = await testWorld(far);
+    const fields = new TerrainFields(tiled);
+    for (const iz of [-1, 0]) for (const ix of [-1, 0]) {
+      const c0 = Math.max(0, ix * CHUNK_SIZE - TERRAIN_RING + 40), c1 = Math.min(cols - 1, (ix + 1) * CHUNK_SIZE + TERRAIN_RING + 40);
+      const r0 = Math.max(0, iz * CHUNK_SIZE - TERRAIN_RING + 40), r1 = Math.min(rows - 1, (iz + 1) * CHUNK_SIZE + TERRAIN_RING + 40);
+      const h = new Float32Array((c1 - c0 + 1) * (r1 - r0 + 1));
+      for (let r = r0; r <= r1; r++) h.set(heights.subarray(r * cols + c0, r * cols + c1 + 1), (r - r0) * (c1 - c0 + 1));
+      fields.add(ix, iz, { x0: c0 - 40, z0: r0 - 40, cols: c1 - c0 + 1, rows: r1 - r0 + 1, datum: 0, heights: h });
+    }
+    tiled.step();
+    /** Triangles of the copied ground around the four chunks' corner. */
+    const triangles = (pw: PhysicsWorld) => {
+      const w = new RagdollWorld(pw);
+      w.cover(0, 0);
+      let n = 0;
+      w.world.forEachCollider((c) => { if (c.shapeType() === pw.rapier.ShapeType.TriMesh) n += (c.shape as unknown as { indices: Uint32Array }).indices.length / 3; });
+      w.dispose();
+      return n;
+    };
+    expect(triangles(one)).toBeGreaterThan(0);
+    expect(triangles(tiled)).toBe(triangles(one));
+  });
+
   for (const [name, spin] of [['face down', 4], ['face up', -4]] as const) {
     test(`gets up from lying ${name}: over the ground the whole way, standing at the sim's spot in the end`, async () => {
-      const pw = await createPhysicsWorld(city());
+      const pw = await testWorld(city());
       const w = new RagdollWorld(pw);
       const f = new PlayerFigure(new Scene());
       f.update(0, 0, 0, { x: 0, y: 0, z: 0 }, 1 / 60);
@@ -196,7 +231,7 @@ describe('ragdoll', () => {
   }
 
   test('a car driving into a standing ragdoll strikes it: thrown ahead of the car, not through it', async () => {
-    const pw = await createPhysicsWorld(city());
+    const pw = await testWorld(city());
     const { rapier: R, world } = pw;
     // a kinematic car box (as the client's stand-in for a streamed car) 4 m behind, driving +z at 10 m/s
     const car = world.createRigidBody(R.RigidBodyDesc.kinematicPositionBased().setTranslation(0, 0.75, -2.6));
@@ -226,7 +261,7 @@ describe('ragdoll', () => {
   });
 
   test('lying still after a tumble, the joints are within a body\'s range (not crumpled)', async () => {
-    const pw = await createPhysicsWorld(city());
+    const pw = await testWorld(city());
     const w = new RagdollWorld(pw);
     const throws = [[{ x: 0, y: 2.2, z: 7 }, 3.5], [{ x: 3, y: 3, z: -6 }, -2.5], [{ x: -8, y: 1, z: 2 }, 0], [{ x: 0, y: 4, z: 10 }, 6]] as const;
     for (const [v, spin] of throws) {
@@ -257,7 +292,7 @@ describe('ragdoll', () => {
   }, 20_000);
 
   test('the body flies along with the sim\'s position (the camera follows that), not on a course of its own', async () => {
-    const pw = await createPhysicsWorld(city());
+    const pw = await testWorld(city());
     const w = new RagdollWorld(pw);
     const f = new PlayerFigure(new Scene());
     f.ride(seat, grips, pedals, 'upright');

@@ -1,18 +1,21 @@
 import { Color } from 'three';
 import { describe, expect, it } from 'vitest';
-import { bodyDirection, moodAt, nearestLamps, skyClearness, weatherFog, weatherMood } from './lighting';
+import { bodyDirection, LAMP_SEARCH, moodAt, nearestLamps, skyClearness, weatherFog, weatherMood } from './lighting';
 
 describe('nearestLamps', () => {
-  it('returns the n nearest lamp indices, nearest first', () => {
-    const lamps: [number, number][] = [[100, 0], [3, 4], [0, 1], [-50, -50], [10, 0]];
-    expect(nearestLamps(lamps, 0, 0, 3)).toEqual([2, 1, 4]);
+  const lamps = [[100, 0], [3, 4], [0, 1], [-50, -50], [10, 0]].map(([x, z], i) => ({ id: 10 + i, x: x!, y: 0, z: z! }));
+  const near = (x: number, z: number, r: number) => lamps.filter((l) => Math.hypot(l.x - x, l.z - z) <= r);
+  const ids = (l: { id: number }[]) => l.map((e) => e.id);
+  it('returns the n nearest lamps, nearest first, asking for those within LAMP_SEARCH', () => {
+    let asked = 0;
+    expect(ids(nearestLamps((x, z, r) => { asked = r; return near(x, z, r); }, 0, 0, 3))).toEqual([12, 11, 14]);
+    expect(asked).toBe(LAMP_SEARCH);
   });
-  it('leaves out knocked-down lamps', () => {
-    const lamps: [number, number][] = [[100, 0], [3, 4], [0, 1], [-50, -50], [10, 0]];
-    expect(nearestLamps(lamps, 0, 0, 3, new Set([1]))).toEqual([2, 4, 3]);
+  it('leaves out knocked-down lamps (by id)', () => {
+    expect(ids(nearestLamps(near, 0, 0, 3, new Set([11])))).toEqual([12, 14, 13]);
   });
   it('returns fewer when there are fewer lamps', () => {
-    expect(nearestLamps([[1, 1]], 0, 0, 8)).toEqual([0]);
+    expect(ids(nearestLamps(near, 1000, 0, 8))).toEqual([]);
   });
 });
 

@@ -1,5 +1,4 @@
-import type { MapData } from '@nn/shared';
-import type { MapItems } from './grid';
+import type { MapLayers } from './tiles';
 import { worldToScreen, type MapView } from './view';
 
 export type Label = { text: string; sx: number; sy: number; angle: number; kind: 'road' | 'square' | 'stop' }; // angle in rad, centre of the text
@@ -111,7 +110,8 @@ function midpoint(pts: { sx: number; sy: number }[], segLen: number[], i: number
 
 type Candidate = { text: string; sx: number; sy: number; angle: number; w: number; kind: Label['kind']; rank: number; len: number };
 
-export function placeLabels(data: MapData, items: MapItems, v: MapView, measure: (text: string) => number): Label[] {
+/** Labels of the roads, squares and tram stops in `data` (what lies in the view), most important first, none overlapping. */
+export function placeLabels(data: Pick<MapLayers, 'roads' | 'squares' | 'tramStops'>, v: MapView, measure: (text: string) => number): Label[] {
   const onScreen = (sx: number, sy: number) => sx >= 0 && sy >= 0 && sx <= v.w && sy <= v.h;
   const cands: Candidate[] = [];
 
@@ -124,8 +124,7 @@ export function placeLabels(data: MapData, items: MapItems, v: MapView, measure:
   }
 
   if (v.scale >= minScaleFor('square')) {
-    for (const i of items.squares) {
-      const sq = data.squares[i]!;
+    for (const sq of data.squares) {
       if (!sq.name || sq.pts.length < 2) continue;
       let mx = 0, mz = 0;
       const n = sq.pts.length / 2;
@@ -135,8 +134,7 @@ export function placeLabels(data: MapData, items: MapItems, v: MapView, measure:
     }
   }
 
-  for (const i of items.roads) {
-    const r = data.roads[i]!;
+  for (const r of data.roads) {
     if (!r.name || r.pts.length < 4 || v.scale < minScaleFor(r.kind)) continue;
     const w = measure(r.name);
     const pts: { sx: number; sy: number }[] = [];

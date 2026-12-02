@@ -4,7 +4,8 @@
 #   docker run -p 127.0.0.1:2567:2567 -e MAX_PLAYERS=60 nippes-nights
 #
 # WORLD_FILES=full (default): the image serves the whole world under /world/ itself.
-# WORLD_FILES=server: the image keeps only the files the server loads (SERVER_WORLD_FILES in @nn/shared); browsers load
+# WORLD_FILES=server: the image keeps only the files the server loads (isServerWorldFile in @nn/shared: index.json, the
+#   version 3 manifest, the sim tiles); browsers load
 #   the world from object storage (WORLD_URL, published with `npm run world:publish`). Much smaller image.
 #   docker build -f apps/server/Dockerfile --build-arg WORLD_FILES=server -t nippes-nights .
 
@@ -25,15 +26,14 @@ RUN npm ci
 
 # The world is generated, not versioned; fail early with a clear message.
 COPY apps/client/public/ ./apps/client/public/
-RUN for f in index.json manifest.json collision.bin terrain.bin; do \
-      test -f "apps/client/public/world/$f" || { \
-        if [ "$f" = index.json ] && [ -f apps/client/public/world/manifest.json ]; then \
-          echo "ERROR: apps/client/public/world/index.json is missing in the build context. Run 'npm run world:index' in the repository root first." >&2; \
-        else \
-          echo "ERROR: apps/client/public/world/$f is missing in the build context. Run 'npm run pipeline' in the repository root first (and do not exclude the folder in .dockerignore)." >&2; \
-        fi; \
-        exit 1; }; \
-    done
+# The server needs index.json, the manifest (MANIFEST_FILE in @nn/shared: manifest.json, version 3) and the sim tiles.
+RUN w=apps/client/public/world; \
+    { test -f "$w/manifest.json" && ls "$w"/sim_*.bin >/dev/null 2>&1; } || { \
+      echo "ERROR: $w holds no tile world (manifest.json and sim_*.bin) in the build context. Run 'npm run pipeline' in the repository root first (and do not exclude the folder in .dockerignore)." >&2; \
+      exit 1; }; \
+    test -f "$w/index.json" || { \
+      echo "ERROR: $w/index.json is missing in the build context. Run 'npm run world:index' in the repository root first." >&2; \
+      exit 1; }
 
 COPY packages ./packages
 COPY apps ./apps
@@ -47,11 +47,11 @@ COPY .precompress-cache/ /precompress-cache/
 RUN npm run build -w @nn/client
 RUN if [ "$WORLD_FILES" = server ]; then \
       cd apps/server && node --import tsx -e " \
-        import('@nn/shared').then(async ({ SERVER_WORLD_FILES }) => { \
+        import('@nn/shared').then(async ({ isServerWorldFile }) => { \
           const { readdir, rm } = await import('node:fs/promises'); \
           const dir = '../client/dist/world'; \
           for (const f of await readdir(dir)) \
-            if (!SERVER_WORLD_FILES.includes(f)) await rm(dir + '/' + f, { recursive: true }); \
+            if (!isServerWorldFile(f)) await rm(dir + '/' + f, { recursive: true }); \
         })"; \
     fi
 RUN NN_PRECOMPRESS_CACHE=/precompress-cache node scripts/precompress.mjs

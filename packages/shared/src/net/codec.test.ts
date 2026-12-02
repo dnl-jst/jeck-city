@@ -185,6 +185,66 @@ describe('snapshot', () => {
   });
 });
 
+describe('wide ids', () => {
+  const ids = [70_000, 2_147_483_647, 4_294_967_295];
+
+  it('car, bike and lamp ids round-trip above 65 535 in every place an id occurs', () => {
+    for (const id of ids) {
+      const s = makeSnapshot(0, 1, 1, false, 1, 1);
+      s.own = { ...s.own, carId: id, bikeId: id };
+      s.cars[0]!.id = id;
+      s.riders[0]!.bikeId = id;
+      s.bikes[0]!.id = id;
+      s.lamps[0]!.i = id;
+      s.events = [{ t: 'lamp', i: id }];
+      const d = decodeSnapshot(encodeSnapshot(s))!;
+      expect(d.own.carId).toBe(id);
+      expect(d.own.bikeId).toBe(id);
+      expect(d.cars[0]!.id).toBe(id);
+      expect(d.riders[0]!.bikeId).toBe(id);
+      expect(d.bikes[0]!.id).toBe(id);
+      expect(d.lamps[0]!.i).toBe(id);
+      expect(d.events).toEqual([{ t: 'lamp', i: id }]);
+    }
+  });
+
+  it('lists of cars, bikes and lamps are not cut at 65 535', () => {
+    const s = makeSnapshot(0, 1, 1, false, 0, 1);
+    s.cars = Array.from({ length: 70_000 }, (_, i) => ({ ...s.cars[0]!, id: i }));
+    s.bikes = Array.from({ length: 70_000 }, (_, i) => ({ ...s.bikes[0]!, id: i }));
+    s.lamps = Array.from({ length: 70_000 }, (_, i) => ({ ...s.lamps[0]!, i }));
+    const d = decodeSnapshot(encodeSnapshot(s))!;
+    expect(d.cars).toHaveLength(70_000);
+    expect(d.bikes).toHaveLength(70_000);
+    expect(d.lamps).toHaveLength(70_000);
+    expect(d.lamps[69_999]!.i).toBe(69_999);
+    expect(d.cars[69_999]!.id).toBe(69_999);
+  });
+
+  it('an id outside 0..2^32-1 throws instead of clamping', () => {
+    for (const bad of [-1, 4_294_967_296, 1.5, NaN]) {
+      const mk = (f: (s: Snapshot) => void) => () => { const s = makeSnapshot(0, 1, 1, false, 1, 1); f(s); encodeSnapshot(s); };
+      expect(mk((s) => { s.own.carId = bad; })).toThrow();
+      expect(mk((s) => { s.own.bikeId = bad; })).toThrow();
+      expect(mk((s) => { s.cars[0]!.id = bad; })).toThrow();
+      expect(mk((s) => { s.riders[0]!.bikeId = bad; })).toThrow();
+      expect(mk((s) => { s.bikes[0]!.id = bad; })).toThrow();
+      expect(mk((s) => { s.lamps[0]!.i = bad; })).toThrow();
+      expect(mk((s) => { s.events = [{ t: 'lamp', i: bad }]; })).toThrow();
+    }
+  });
+
+  it('record sizes: a round of 20 cars, 10 bikes, 5 lamps with the own car is 883 bytes (803 with u16 ids)', () => {
+    expect(encodeSnapshot(makeSnapshot(0, 20, 5, false, 0, 10)).byteLength).toBe(883);
+  });
+
+  it('positions still clamp', () => {
+    const s = makeSnapshot(0, 1, 0, false);
+    s.cars[0]!.y = 1e9;
+    expect(() => encodeSnapshot(s)).not.toThrow();
+  });
+});
+
 describe('inputs', () => {
   const inp = (n: number) => ({ ...NEUTRAL_INPUT(1 + n), forward: 1, right: -0.5, run: true, jump: n === 1, brake: false, use: n === 2, horn: n === 0, bell: n === 1 });
 

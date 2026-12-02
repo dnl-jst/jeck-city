@@ -33,7 +33,7 @@ const MOVING = 0.5;
 /**
  * A Rapier world of its own for ragdolls, so the tumbling bodies never touch the predicted (server-replayed) sim world.
  * It holds only what lies around a ragdoll: cover(x, z) copies the static city of the cells there out of the sim's
- * world (trimesh tiles and the terrain heightfield cropped into one mesh per cell; street furniture as its own shapes),
+ * world (trimesh tiles and the terrain heightfields cropped into one mesh per cell; street furniture as its own shapes),
  * and drops cells nobody used for KEEP_S. Cars there (parked, driven, streamed) become kinematic bodies that follow
  * their source every step, so a car really strikes a ragdoll and a thrown body lands on a bonnet. Stepped at a fixed
  * 60 Hz from frame time.
@@ -137,8 +137,12 @@ export class RagdollWorld {
       const b = c.parent();
       if (b && b.isKinematic()) return true;
       const type = c.shapeType();
-      if (type === this.R.ShapeType.TriMesh || type === this.R.ShapeType.HeightField) {
+      if (type === this.R.ShapeType.TriMesh) {
         if (!have) cropMesh(c, x0, x1, z0, z1, verts, idx, this.R);
+      } else if (type === this.R.ShapeType.HeightField) {
+        // per-chunk fields overlap (see TerrainFields): each is copied only within its own chunk, so no triangle twice
+        const a = have ? undefined : this.src.terrain?.area?.(c.handle);
+        if (!have) cropMesh(c, Math.max(x0, a?.x0 ?? -Infinity), Math.min(x1, a?.x1 ?? Infinity), Math.max(z0, a?.z0 ?? -Infinity), Math.min(z1, a?.z1 ?? Infinity), verts, idx, this.R);
       } else this.copyShape(c);
       return true;
     });

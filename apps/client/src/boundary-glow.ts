@@ -17,46 +17,58 @@ const LOOP_S = 600;
 const DRIFT = (2 * Math.PI * 120) / LOOP_S; // rad/s, stripes along the wall
 const RISE = (2 * Math.PI * 210) / LOOP_S; // rad/s, bands up the wall
 
-/**
- * The curtain's geometry: one vertical quad strip along the closed ring `b` (x,z pairs), from `ground(x, z) - sink`
- * up to `ground + height`, with pieces at most `step` long. uv: u = metres along the ring, v = 0 at the ground, 1 on top.
- */
-export function boundaryCurtain(
-  b: Float32Array, ground: (x: number, z: number) => number, step = GLOW_STEP, height = GLOW_HEIGHT,
-): BufferGeometry {
-  const n = b.length / 2;
-  const xs: number[] = [], zs: number[] = [], us: number[] = [];
+/** One piece of the ring between two of its points: ends, the ring's own heights there, metres along the ring at its start. */
+export type RingSegment = { i: number; x0: number; z0: number; x1: number; z1: number; y0: number; y1: number; u0: number };
+
+/** The pieces of the closed ring `b` (x,z pairs; heights `ys`, one per point, 0 without), repeated points left out. */
+export function ringPieces(b: Float32Array, ys?: Float32Array): RingSegment[] {
+  const n = b.length / 2, out: RingSegment[] = [];
   let u = 0;
   for (let i = 0; i < n; i++) {
     const j = (i + 1) % n; // the ring is closed: the last point connects back to the first
     const x0 = b[2 * i]!, z0 = b[2 * i + 1]!, x1 = b[2 * j]!, z1 = b[2 * j + 1]!;
     const len = Math.hypot(x1 - x0, z1 - z0);
     if (len < 1e-6) continue; // repeated closing point
-    const k = Math.ceil(len / step);
-    for (let s = 0; s < k; s++) {
-      xs.push(x0 + ((x1 - x0) * s) / k);
-      zs.push(z0 + ((z1 - z0) * s) / k);
-      us.push(u + (len * s) / k);
-    }
+    out.push({ i, x0, z0, x1, z1, y0: ys?.[i] ?? 0, y1: ys?.[j] ?? 0, u0: u });
     u += len;
   }
-  // close the strip: the first column again, at the ring's full length (the stripes run on without a jump)
-  if (xs.length) {
-    xs.push(xs[0]!);
-    zs.push(zs[0]!);
-    us.push(u);
-  }
+  return out;
+}
+
+/**
+ * The curtain's geometry over `segs` (ring order): one vertical quad strip per run of consecutive pieces, from
+ * `ground(x, z) - sink` up to `ground + height`, cut every `step` m at most. uv: u = metres along the ring, v = 0 at the
+ * ground, 1 on top. Where ground is null (its tile is not loaded) the foot follows the ring's own heights (linear).
+ */
+export function curtainOf(segs: readonly RingSegment[], ground: (x: number, z: number) => number | null, step = GLOW_STEP, height = GLOW_HEIGHT): BufferGeometry {
+  const xs: number[] = [], zs: number[] = [], us: number[] = [], rys: number[] = [], index: number[] = [];
+  const close = (s: RingSegment): void => {
+    xs.push(s.x1);
+    zs.push(s.z1);
+    us.push(s.u0 + Math.hypot(s.x1 - s.x0, s.z1 - s.z0));
+    rys.push(s.y1);
+  };
+  segs.forEach((s, k) => {
+    const len = Math.hypot(s.x1 - s.x0, s.z1 - s.z0), pieces = Math.ceil(len / step);
+    for (let p = 0; p < pieces; p++) {
+      const c = xs.length;
+      xs.push(s.x0 + ((s.x1 - s.x0) * p) / pieces);
+      zs.push(s.z0 + ((s.z1 - s.z0) * p) / pieces);
+      us.push(s.u0 + (len * p) / pieces);
+      rys.push(s.y0 + ((s.y1 - s.y0) * p) / pieces);
+      const a = 2 * c, t = a + 1, a2 = a + 2, t2 = a + 3;
+      index.push(a, a2, t, t, a2, t2);
+    }
+    // the run ends here (the next piece is not the next of the ring): its last column
+    const next = segs[k + 1];
+    if (!next || next.u0 !== s.u0 + len) close(s);
+  });
   const cols = xs.length;
   const pos = new Float32Array(cols * 2 * 3), uv = new Float32Array(cols * 2 * 2);
   for (let c = 0; c < cols; c++) {
-    const y = ground(xs[c]!, zs[c]!);
+    const y = ground(xs[c]!, zs[c]!) ?? rys[c]!;
     pos.set([xs[c]!, y - GLOW_SINK, zs[c]!, xs[c]!, y + height, zs[c]!], c * 6);
     uv.set([us[c]!, -GLOW_SINK / height, us[c]!, 1], c * 4);
-  }
-  const index: number[] = [];
-  for (let c = 0; c + 1 < cols; c++) {
-    const a = 2 * c, t = a + 1, a2 = a + 2, t2 = a + 3;
-    index.push(a, a2, t, t, a2, t2);
   }
   const g = new BufferGeometry();
   g.setAttribute('position', new BufferAttribute(pos, 3));
@@ -64,6 +76,65 @@ export function boundaryCurtain(
   g.setIndex(index);
   g.computeBoundingSphere();
   return g;
+}
+
+/** The whole ring's curtain (see curtainOf): closed ring `b` (x,z pairs), heights `ys` where the ground is null. */
+export function boundaryCurtain(
+  b: Float32Array, ground: (x: number, z: number) => number | null, step = GLOW_STEP, height = GLOW_HEIGHT, ys?: Float32Array,
+): BufferGeometry {
+  return curtainOf(ringPieces(b, ys), ground, step, height);
+}
+
+/** m: the curtain is built for the ring within this distance of the focus (it shows within GLOW_FADE_FAR)… */
+export const GLOW_REACH = 120;
+/** …and built again when the focus moved this far, or the loaded ground changed (refresh). */
+export const GLOW_REBUILD_MOVE = 40;
+/** m: the cells the ring's pieces are sorted into. */
+const CELL = 100;
+
+/** Distance from (x, z) to the piece. */
+function segmentDistance(s: RingSegment, x: number, z: number): number {
+  const dx = s.x1 - s.x0, dz = s.z1 - s.z0, l2 = dx * dx + dz * dz;
+  const t = l2 > 0 ? Math.min(1, Math.max(0, ((x - s.x0) * dx + (z - s.z0) * dz) / l2)) : 0;
+  return Math.hypot(s.x0 + dx * t - x, s.z0 + dz * t - z);
+}
+
+/**
+ * The ring's pieces sorted into CELL-sized cells, so that the pieces near a point are found without looking at the
+ * others. visited: pieces looked at by the last `near` (tests).
+ */
+export class RingIndex {
+  private readonly cells = new Map<string, number[]>();
+  visited = 0;
+
+  constructor(readonly segs: readonly RingSegment[]) {
+    segs.forEach((s, k) => {
+      for (let cx = Math.floor(Math.min(s.x0, s.x1) / CELL); cx <= Math.floor(Math.max(s.x0, s.x1) / CELL); cx++) {
+        for (let cz = Math.floor(Math.min(s.z0, s.z1) / CELL); cz <= Math.floor(Math.max(s.z0, s.z1) / CELL); cz++) {
+          const key = `${cx}_${cz}`;
+          const list = this.cells.get(key);
+          if (list) list.push(k);
+          else this.cells.set(key, [k]);
+        }
+      }
+    });
+  }
+
+  /** The pieces within `r` of (x, z), in ring order. */
+  near(x: number, z: number, r: number): RingSegment[] {
+    const hit = new Set<number>();
+    this.visited = 0;
+    for (let cx = Math.floor((x - r) / CELL); cx <= Math.floor((x + r) / CELL); cx++) {
+      for (let cz = Math.floor((z - r) / CELL); cz <= Math.floor((z + r) / CELL); cz++) {
+        for (const k of this.cells.get(`${cx}_${cz}`) ?? []) {
+          if (hit.has(k)) continue;
+          this.visited++;
+          if (segmentDistance(this.segs[k]!, x, z) <= r) hit.add(k);
+        }
+      }
+    }
+    return [...hit].sort((a, b) => a - b).map((k) => this.segs[k]!);
+  }
 }
 
 /**
@@ -75,8 +146,17 @@ export function boundaryCurtain(
 export class BoundaryGlow {
   readonly mesh: Mesh;
   private readonly mat: ShaderMaterial;
+  private readonly index: RingIndex;
+  /** Where the curtain was last built around (null: build on the next update). */
+  private builtAt: { x: number; z: number } | null = null;
 
-  constructor(scene: Scene, boundary: Float32Array, ground: (x: number, z: number) => number) {
+  /**
+   * ring: the version 3 manifest's boundary ([x, y, z] per point, closed); ground: the loaded tiles' terrain (null where
+   * none is loaded: the ring's heights then). Only the ring near the focus is built (GLOW_REACH), again when the focus
+   * moved GLOW_REBUILD_MOVE or refresh() says the loaded ground changed.
+   */
+  constructor(scene: Scene, ring: readonly (readonly [number, number, number])[], private readonly ground: (x: number, z: number) => number | null) {
+    this.index = new RingIndex(ringPieces(new Float32Array(ring.flatMap(([x, , z]) => [x, z])), new Float32Array(ring.map(([, y]) => y))));
     this.mat = new ShaderMaterial({
       uniforms: {
         time: { value: 0 },
@@ -117,14 +197,38 @@ export class BoundaryGlow {
       side: DoubleSide,
       fog: false,
     });
-    this.mesh = new Mesh(boundaryCurtain(boundary, ground), this.mat);
-    this.mesh.frustumCulled = false; // one mesh around the whole city: its bounding sphere always meets the view
+    this.mesh = new Mesh(new BufferGeometry(), this.mat);
+    this.mesh.frustumCulled = false; // (rebuilt around the focus: small; culling it saves nothing)
     this.mesh.renderOrder = 2; // after the opaque city and the other transparent surfaces it overlaps
+    this.mesh.visible = false;
     scene.add(this.mesh);
+  }
+
+  /** The loaded ground changed: the curtain is built again on the next update. */
+  refresh(): void {
+    this.builtAt = null;
+  }
+
+  /** Ring pieces in the curtain now, and looked at by its last build (dev, tests). */
+  stats(): { pieces: number; visited: number; columns: number } {
+    return { pieces: this.pieces, visited: this.index.visited, columns: this.mesh.geometry.getAttribute('position')?.count / 2 || 0 };
+  }
+
+  private pieces = 0;
+
+  private build(x: number, z: number): void {
+    this.builtAt = { x, z };
+    const segs = this.index.near(x, z, GLOW_REACH);
+    this.pieces = segs.length;
+    const old = this.mesh.geometry;
+    this.mesh.geometry = segs.length > 0 ? curtainOf(segs, this.ground) : new BufferGeometry();
+    this.mesh.visible = segs.length > 0;
+    old.dispose();
   }
 
   /** dt: s; (x, z): where the player is; night 0..1: an additive glow needs more in the daylight to show. */
   update(dt: number, x: number, z: number, night: number): void {
+    if (!this.builtAt || Math.hypot(x - this.builtAt.x, z - this.builtAt.z) > GLOW_REBUILD_MOVE) this.build(x, z);
     const u = this.mat.uniforms;
     u.time!.value = (u.time!.value + dt) % LOOP_S; // wraps: stays precise in float32 on long sessions
     (u.focus!.value as Vector2).set(x, z);

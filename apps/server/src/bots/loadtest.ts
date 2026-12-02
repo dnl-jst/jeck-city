@@ -4,14 +4,18 @@
  * Bots: 50 % walk, 40 % drive, 10 % ride (per ten bots), all teleported within 300 m of the spawn. Every 10 s /healthz is polled.
  * At the end a table; the exit code is 1 when a criterion of spec 13.5 (as amended 2026-11-16: 60 players on 2 vCPU,
  * tick p95 within the 16.7 ms tick budget) is missed. The server needs NN_JOIN_PER_MIN
- * raised (all bots join from one address); it reads the world from the same files as the server (NN_WORLD_DIR).
+ * raised (all bots join from one address); it reads the world from the same files as the server (NN_WORLD_DIR): the
+ * version 3 manifest and the tiles around the spawn.
  */
 import { readFileSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { parseArgs } from 'node:util';
-import { parseManifest, WORLD_INDEX_FILE, worldHash, type WorldManifest } from '@nn/shared';
+import { ChunkDirectory, fileSource, parseManifestV3, MANIFEST_FILE, WORLD_INDEX_FILE, worldHash } from '@nn/shared';
 import { loadConfig } from '../config';
 import { connectBot, prng, type BotRole, type ConnectedBot, type VehicleSpot } from './bot';
+import { vehiclesNear } from './world';
 
 const AREA_RADIUS = 300;
 const POLL_S = 10;
@@ -61,12 +65,13 @@ async function health(): Promise<Health> {
   return (await r.json()) as Health;
 }
 
-/** Bot roles and starting points: walkers next to a parked car, drivers and riders each with their own vehicles. */
-function plan(m: WorldManifest, rng: () => number): { role: BotRole; start: { x: number; z: number }; vehicles: VehicleSpot[] }[] {
-  const home = m.spawn;
-  const near = <T extends { x: number; z: number }>(xs: T[]) => xs.filter((v) => Math.hypot(v.x - home.x, v.z - home.z) <= AREA_RADIUS);
-  const cars = shuffle(near(m.parked), rng);
-  const bikes = shuffle(near(m.bikes), rng);
+/**
+ * Bot roles and starting points: walkers next to a parked car, drivers and riders each with their own vehicles. `near`:
+ * the parked cars and bikes within AREA_RADIUS of the spawn.
+ */
+function plan(near: { cars: VehicleSpot[]; bikes: VehicleSpot[] }, rng: () => number): { role: BotRole; start: { x: number; z: number }; vehicles: VehicleSpot[] }[] {
+  const cars = shuffle(near.cars, rng);
+  const bikes = shuffle(near.bikes, rng);
   // interleaved, so no two bots of a kind aim for the same vehicle first
   const spots = (pool: { x: number; z: number; heading: number }[], k: number, n: number): VehicleSpot[] =>
     pool.filter((_, i) => i % n === k).map(({ x, z, heading }) => ({ x, z, heading }));
@@ -87,11 +92,16 @@ function plan(m: WorldManifest, rng: () => number): { role: BotRole; start: { x:
 
 async function main(): Promise<number> {
   const cfg = loadConfig(process.env);
-  const manifest = parseManifest(JSON.parse(readFileSync(`${cfg.worldDir}/manifest.json`, 'utf8')));
+  const manifest = parseManifestV3(JSON.parse(readFileSync(join(cfg.worldDir, MANIFEST_FILE), 'utf8')));
+  const read = async (f: string): Promise<ArrayBuffer> => {
+    const b = await readFile(join(cfg.worldDir, f));
+    return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength) as ArrayBuffer;
+  };
+  const near = await vehiclesNear(manifest, fileSource(read, new ChunkDirectory(manifest.chunks)), AREA_RADIUS);
   const index = readFileSync(`${cfg.worldDir}/${WORLD_INDEX_FILE}`);
   const hash = await worldHash(index.buffer.slice(index.byteOffset, index.byteOffset + index.byteLength) as ArrayBuffer);
   const rng = prng(seed);
-  const roles = plan(manifest, rng);
+  const roles = plan(near, rng);
   const home = { x: manifest.spawn.x, z: manifest.spawn.z };
   const count = (r: BotRole) => roles.filter((b) => b.role === r).length;
   console.log(`load test: ${nBots} bots (${count('walk')} walk, ${count('drive')} drive, ${count('ride')} ride) against ${url} for ${minutes} min`);

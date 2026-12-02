@@ -1,7 +1,8 @@
 import { describe, expect, test } from 'vitest';
 import type { CollisionAsset } from '../assets/collision';
 import { RiddenBike, type BikeInput } from './bike';
-import { createPhysicsWorld, type PhysicsWorld } from './world';
+import { type PhysicsWorld } from './world';
+import { testWorld } from './world.test-util';
 
 const DEG = Math.PI / 180;
 const KMH = 1 / 3.6;
@@ -37,7 +38,7 @@ const hold = (bike: RiddenBike, kmh: number, o: Partial<BikeInput> = {}) => () =
 
 describe('ridden bike', () => {
   test('reaches cruise and sprint speed', async () => {
-    const pw = await createPhysicsWorld(flat());
+    const pw = await testWorld(flat());
     const a = new RiddenBike(pw, 'road', { x: 0, y: 0, z: -200, heading: 0 });
     ride(pw, a, go(), 6);
     expect(a.state().speed / KMH).toBeGreaterThan(29);
@@ -49,7 +50,7 @@ describe('ridden bike', () => {
   });
 
   test('trike accelerates hard but caps low', async () => {
-    const pw = await createPhysicsWorld(flat());
+    const pw = await testWorld(flat());
     const trike = new RiddenBike(pw, 'trike', { x: 0, y: 0, z: -200, heading: 0 });
     const dutch = new RiddenBike(pw, 'dutch', { x: 10, y: 0, z: -200, heading: 0 });
     for (let i = 0; i < 60; i++) {
@@ -63,7 +64,7 @@ describe('ridden bike', () => {
   });
 
   test('turns tighter when slow', async () => {
-    const pw = await createPhysicsWorld(flat());
+    const pw = await testWorld(flat());
     const turnPerMetre = async (kmh: number) => {
       const b = new RiddenBike(pw, 'mtb', { x: kmh * 3, y: 0, z: -150, heading: 0 }, kmh * KMH);
       ride(pw, b, hold(b, kmh), 0.5);
@@ -76,7 +77,7 @@ describe('ridden bike', () => {
   });
 
   test('steering builds up gently and the turn rate is capped', async () => {
-    const pw = await createPhysicsWorld(flat());
+    const pw = await testWorld(flat());
     const b = new RiddenBike(pw, 'dutch', { x: 0, y: 0, z: -150, heading: 0 }, 20 * KMH);
     const h0 = b.state().heading;
     ride(pw, b, hold(b, 20, { steer: 1 }), 0.1);
@@ -90,7 +91,7 @@ describe('ridden bike', () => {
   });
 
   test('steer right turns right', async () => {
-    const pw = await createPhysicsWorld(flat());
+    const pw = await testWorld(flat());
     const b = new RiddenBike(pw, 'dutch', { x: 0, y: 0, z: 0, heading: 0 }, 15 * KMH);
     ride(pw, b, go({ steer: 1 }), 1);
     // heading 0 faces +z; right of it is −x
@@ -98,7 +99,7 @@ describe('ridden bike', () => {
   });
 
   test('climbs a kerb straight', async () => {
-    const pw = await createPhysicsWorld(flat());
+    const pw = await testWorld(flat());
     block(pw, 3, 60, 0.12);
     const b = new RiddenBike(pw, 'dutch', { x: 0, y: 0, z: 0, heading: 0 }, 15 * KMH);
     ride(pw, b, hold(b, 15), 2);
@@ -107,7 +108,7 @@ describe('ridden bike', () => {
   });
 
   test('climbs a kerb at 30° without jumps', async () => {
-    const pw = await createPhysicsWorld(flat());
+    const pw = await testWorld(flat());
     block(pw, 3, 60, 0.12);
     const b = new RiddenBike(pw, 'road', { x: 0, y: 0, z: 0, heading: 30 * DEG }, 15 * KMH);
     let prevY = b.state().y, maxJump = 0;
@@ -127,7 +128,7 @@ describe('ridden bike', () => {
       const g = flat();
       const v = [...g.vertices, -50, 0, 3, 50, 0, 3, 50, top, 23, -50, top, 23];
       const idx = [...g.indices, 4, 6, 5, 4, 7, 6];
-      const pw = await createPhysicsWorld({ vertices: new Float32Array(v), indices: new Uint32Array(idx), boundary: g.boundary });
+      const pw = await testWorld({ vertices: new Float32Array(v), indices: new Uint32Array(idx), boundary: g.boundary });
       const b = new RiddenBike(pw, type, { x: 0, y: 0, z: 0, heading: 0 }, 25 * KMH);
       let crashes = 0;
       ride(pw, b, go({ sprint: true }), 2, (c) => { if (c) crashes++; });
@@ -141,7 +142,7 @@ describe('ridden bike', () => {
     const g = flat();
     const v = [...g.vertices, -50, 0, 3, 50, 0, 3, 50, top, 23, -50, top, 23];
     const idx = [...g.indices, 4, 6, 5, 4, 7, 6];
-    const pw = await createPhysicsWorld({ vertices: new Float32Array(v), indices: new Uint32Array(idx), boundary: g.boundary });
+    const pw = await testWorld({ vertices: new Float32Array(v), indices: new Uint32Array(idx), boundary: g.boundary });
     const b = new RiddenBike(pw, 'dutch', { x: 0, y: 0, z: 0, heading: 0 }, 0);
     pw.step();
     expect(b.groundPose().pitch).toBeCloseTo(0, 3);
@@ -156,7 +157,7 @@ describe('ridden bike', () => {
     expect(foot.pitch).toBeGreaterThan(0.02);
     expect(foot.pitch).toBeLessThan(a);
 
-    const pk = await createPhysicsWorld(flat());
+    const pk = await testWorld(flat());
     block(pk, 3, 60, 0.12);
     const k = new RiddenBike(pk, 'dutch', { x: 0, y: 0, z: 3, heading: 0 }, 0);
     pk.step();
@@ -167,7 +168,7 @@ describe('ridden bike', () => {
   });
 
   test('stops at a 0.4 m step', async () => {
-    const pw = await createPhysicsWorld(flat());
+    const pw = await testWorld(flat());
     block(pw, 3, 60, 0.4);
     const b = new RiddenBike(pw, 'dutch', { x: 0, y: 0, z: 0, heading: 0 }, 12 * KMH);
     ride(pw, b, hold(b, 12), 2);
@@ -176,7 +177,7 @@ describe('ridden bike', () => {
   });
 
   test('hop clears 0.3 m', async () => {
-    const pw = await createPhysicsWorld(flat());
+    const pw = await testWorld(flat());
     block(pw, 3, 60, 0.3);
     const b = new RiddenBike(pw, 'mtb', { x: 0, y: 0, z: 0, heading: 0 }, 15 * KMH);
     // hop with the front wheel ~0.5 m before the edge (front of the frame is ~0.9 m ahead of the centre)
@@ -186,7 +187,7 @@ describe('ridden bike', () => {
   });
 
   test('crash into a wall at speed, no crash when slow', async () => {
-    const pw = await createPhysicsWorld(flat());
+    const pw = await testWorld(flat());
     block(pw, 8, 9, 3);
     const fast = new RiddenBike(pw, 'road', { x: 0, y: 0, z: 0, heading: 0 }, 30 * KMH);
     let crashes = 0;
@@ -194,7 +195,7 @@ describe('ridden bike', () => {
     expect(crashes).toBe(1);
     expect(fast.state().speed).toBeLessThan(0.1); // still pedalling into the wall
 
-    const pw2 = await createPhysicsWorld(flat());
+    const pw2 = await testWorld(flat());
     block(pw2, 8, 9, 3);
     const slow = new RiddenBike(pw2, 'road', { x: 0, y: 0, z: 0, heading: 0 }, 15 * KMH);
     crashes = 0;
@@ -205,7 +206,7 @@ describe('ridden bike', () => {
   });
 
   test('glances off a wall', async () => {
-    const pw = await createPhysicsWorld(flat());
+    const pw = await testWorld(flat());
     block(pw, 8, 9, 3);
     const b = new RiddenBike(pw, 'road', { x: 0, y: 0, z: 0, heading: 70 * DEG }, 30 * KMH); // 20° to the wall
     let crashes = 0;
@@ -215,7 +216,7 @@ describe('ridden bike', () => {
   });
 
   test('restore round trip', async () => {
-    const pw = await createPhysicsWorld(flat());
+    const pw = await testWorld(flat());
     const b = new RiddenBike(pw, 'dutch', { x: 0, y: 0, z: 0, heading: 0 });
     const inp = (i: number) => go({ steer: Math.sin(i / 10), sprint: i % 40 < 20 });
     ride(pw, b, inp, 1);
@@ -231,7 +232,7 @@ describe('ridden bike', () => {
   });
 
   test('lean: road bike leans into a fast turn, trike never', async () => {
-    const pw = await createPhysicsWorld(flat());
+    const pw = await testWorld(flat());
     const b = new RiddenBike(pw, 'road', { x: 0, y: 0, z: -100, heading: 0 }, 30 * KMH);
     ride(pw, b, hold(b, 30, { steer: 1 }), 0.5);
     expect(b.lean()).toBeGreaterThan(15 * DEG);

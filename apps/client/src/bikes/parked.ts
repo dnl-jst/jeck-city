@@ -1,14 +1,16 @@
-import { Color, InstancedMesh, Matrix4, MeshStandardMaterial, Quaternion, Vector3, type BufferGeometry, type Material, type Mesh, type Object3D, type Scene } from 'three';
-import type { BikePose, BikeType, WorldManifest } from '@nn/shared';
+import { Color, Matrix4, MeshStandardMaterial, Quaternion, Vector3, type BufferGeometry, type Material, type Mesh, type Object3D, type Scene } from 'three';
+import type { BikePose, BikeType, TileObjects } from '@nn/shared';
+import { InstanceBlock } from '../instance-block';
 import { visibleBikes } from './rig';
 
-/** What the view needs of ParkedBikes (shared). */
+/** What the view needs of ParkedBikes (shared): the bikes here are ids() (a tiled world: the loaded chunks' and displaced ones). */
 export type BikeSource = {
-  readonly poses: readonly BikePose[];
-  readonly types: readonly BikeType[];
-  readonly colors: readonly number[];
-  /** Who rides each bike (null: parked); ridden bikes are drawn by their rider's rig, not here. */
-  readonly rider: readonly (number | null)[];
+  ids(): readonly number[];
+  pose(id: number): BikePose | undefined;
+  typeOf(id: number): BikeType | undefined;
+  colorOf(id: number): number | undefined;
+  /** The bikes someone rides; ridden bikes are drawn by their rider's rig, not here. */
+  riddenIds(): number[];
   activeIds(): number[];
   /** The side a bike lies on (1 left, −1 right, 0 standing); optional for sources without any. */
   fallSide?(id: number): number;
@@ -77,15 +79,19 @@ function instanceMaterial(m: Material): Material {
   return c;
 }
 
+/** The racks of the drawn chunks within `radius` of (x, z), with their tiles' heights (DrawTiles.near). */
+export type RacksNear = (x: number, z: number, radius: number) => Iterable<TileObjects['racks'][number]>;
+
 /**
  * Parked bikes and rack hoops as instanced meshes: one per model part and type. Bikes within BIKE_RENDER_RADIUS of the
- * camera, without the ridden ones; bikes with a physics body (pushed around) are re-placed every update. Racks within
- * RACK_RENDER_RADIUS, rebuilt with the bikes.
+ * camera, without the ridden ones; bikes with a physics body (pushed around) are re-placed every update. Racks of the
+ * drawn chunks within RACK_RENDER_RADIUS, rebuilt with the bikes. The instance buffers follow what is drawn
+ * (InstanceBlock: doubled when full, halved when a quarter is used); nothing is sized by the world.
  */
 export class BikeView {
-  private readonly byType = new Map<BikeType, { parts: Part[]; meshes: InstancedMesh[]; paint: boolean[]; lift: { left: number; right: number } }>();
-  /** Instance slot of each bike in its type's meshes, −1 while not drawn. */
-  private readonly slots: Int32Array;
+  private readonly byType = new Map<BikeType, { parts: Part[]; blocks: InstanceBlock[]; lift: { left: number; right: number } }>();
+  /** Instance slot of each drawn bike in its type's meshes. */
+  private slots = new Map<number, number>();
   private last: { x: number; z: number } | null = null;
   /** The ridden set at the last rebuild ('1,7': ids). */
   private lastRidden = '';
@@ -96,50 +102,51 @@ export class BikeView {
   private readonly up = new Vector3(0, 1, 0);
   private readonly fwd = new Vector3(0, 0, 1);
   private readonly qr = new Quaternion();
-  private readonly rackMeshes: { im: InstancedMesh; list: { x: number; z: number; m: Matrix4 }[] }[] = [];
-  /** The side each bike was last drawn lying on (as fallSide), 2 before it was first drawn: a change starts a fall. */
-  private readonly shownFall: Int8Array;
+  /** Per rack kind: its model's parts, one block each. */
+  private readonly rackMeshes = new Map<number, { block: InstanceBlock; local: Matrix4 }[]>();
+  /** The side each drawn bike was last drawn lying on (as fallSide); a bike not in it was not drawn: a change starts a fall. */
+  private shownFall = new Map<number, number>();
   /** Bikes falling over now → seconds since they started. */
   private readonly falling = new Map<number, number>();
   /** Bikes that started to fall in this update (see update). */
   private fell: { x: number; z: number }[] = [];
 
+  /** racksNear: the racks of the drawn chunks (with their heights) around a point. */
   constructor(
     scene: Scene, models: ReadonlyMap<BikeType, Object3D>, racks: ReadonlyMap<0 | 1, Object3D>, private readonly src: BikeSource,
-    rackList: WorldManifest['bikeRacks'], rackYs: readonly number[],
+    private readonly racksNear: RacksNear,
   ) {
-    this.slots = new Int32Array(src.poses.length).fill(-1);
-    this.shownFall = new Int8Array(src.poses.length).fill(2);
     for (const [type, model] of models) {
       const ps = parts(model);
-      const n = src.types.filter((t) => t === type).length;
-      const meshes = ps.map((part) => {
-        const im = new InstancedMesh(part.geometry, instanceMaterial(part.material), Math.max(1, n));
+      const blocks = ps.map((part) => new InstanceBlock(scene, part.geometry, instanceMaterial(part.material), (im) => {
         im.name = `bike_${type}_${part.name}`;
-        im.count = 0;
         im.castShadow = im.receiveShadow = true;
-        scene.add(im);
-        return im;
-      });
-      const paint = ps.map((part) => part.material.name === 'paint');
-      meshes.forEach((im, k) => { if (paint[k]) im.setColorAt(0, new Color()); });
+      }, part.material.name === 'paint'));
       const lift = { left: Math.max(0, -lowest(ps, -LIE_ANGLE)), right: Math.max(0, -lowest(ps, LIE_ANGLE)) };
-      this.byType.set(type, { parts: ps, meshes, paint, lift });
+      this.byType.set(type, { parts: ps, blocks, lift });
     }
     for (const [kind, model] of racks) {
-      const list = rackList.map((r, i) => ({ r, y: rackYs[i]! })).filter(({ r }) => r.kind === kind);
-      for (const part of parts(model)) {
-        const im = new InstancedMesh(part.geometry, part.material, Math.max(1, list.length));
-        im.name = `rack_${kind}_${part.name}`;
-        im.count = 0;
-        im.castShadow = im.receiveShadow = true;
-        const placed = list.map(({ r, y }) => ({
-          x: r.x, z: r.z, m: new Matrix4().compose(this.p.set(r.x, y, r.z), this.q.setFromAxisAngle(this.up, r.heading), this.one).multiply(part.local),
-        }));
-        this.rackMeshes.push({ im, list: placed });
-        scene.add(im);
-      }
+      this.rackMeshes.set(kind, parts(model).map((part) => ({
+        block: new InstanceBlock(scene, part.geometry, part.material, (im) => {
+          im.name = `rack_${kind}_${part.name}`;
+          im.castShadow = im.receiveShadow = true;
+        }),
+        local: part.local,
+      })));
     }
+  }
+
+  /** Instances drawn and the capacity of their buffers, summed over the bike types (first part) and rack kinds (dev, tests). */
+  stats(): { bikes: number; bikeCapacity: number; racks: number; rackCapacity: number } {
+    let bikes = 0, bikeCapacity = 0, racks = 0, rackCapacity = 0;
+    for (const e of this.byType.values()) if (e.blocks[0]) { bikes += e.blocks[0].mesh.count; bikeCapacity += e.blocks[0].capacity; }
+    for (const ps of this.rackMeshes.values()) if (ps[0]) { racks += ps[0].block.mesh.count; rackCapacity += ps[0].block.capacity; }
+    return { bikes, bikeCapacity, racks, rackCapacity };
+  }
+
+  /** The drawn chunks changed: the racks and bikes are rebuilt on the next update. */
+  invalidate(): void {
+    this.last = null;
   }
 
   /**
@@ -153,73 +160,96 @@ export class BikeView {
       else this.falling.set(i, t + dt);
     }
     const ridden = new Set<number>();
-    this.src.rider.forEach((r, i) => { if (r !== null) ridden.add(i); });
+    for (const i of this.src.riddenIds()) ridden.add(i);
     const key = [...ridden].join();
     const moved = !this.last || Math.hypot(camX - this.last.x, camZ - this.last.z) > BIKE_REBUILD_MOVE;
-    if (moved || key !== this.lastRidden) {
+    // (a drawn bike can leave the source between rebuilds: the simulation dropped its chunk)
+    if (moved || key !== this.lastRidden || [...this.slots.keys()].some((i) => this.src.pose(i) === undefined)) {
       this.last = { x: camX, z: camZ };
       this.lastRidden = key;
       this.rebuild(camX, camZ, ridden);
     } else {
       const touched = new Set<BikeType>();
       for (const i of new Set([...this.src.activeIds(), ...this.falling.keys()])) {
-        if (this.slots[i]! < 0) continue;
+        const t = this.src.typeOf(i);
+        if (!this.slots.has(i) || t === undefined) continue;
         this.write(i);
-        touched.add(this.src.types[i]!);
+        touched.add(t);
       }
-      for (const t of touched) for (const im of this.byType.get(t)!.meshes) im.instanceMatrix.needsUpdate = true;
+      for (const t of touched) for (const b of this.byType.get(t)?.blocks ?? []) b.mesh.instanceMatrix.needsUpdate = true;
     }
     return this.fell;
   }
 
   private rebuild(x: number, z: number, ridden: ReadonlySet<number>): void {
     const r2 = RACK_RENDER_RADIUS * RACK_RENDER_RADIUS;
-    for (const { im, list } of this.rackMeshes) {
-      let k = 0;
-      for (const r of list) if ((r.x - x) ** 2 + (r.z - z) ** 2 <= r2) im.setMatrixAt(k++, r.m);
-      im.count = k;
-      im.instanceMatrix.needsUpdate = true;
-      im.computeBoundingSphere();
+    const byKind = new Map<number, TileObjects['racks'][number][]>();
+    for (const r of this.racksNear(x, z, RACK_RENDER_RADIUS)) {
+      if ((r.x - x) ** 2 + (r.z - z) ** 2 > r2 || !this.rackMeshes.has(r.kind)) continue;
+      const list = byKind.get(r.kind);
+      if (list) list.push(r);
+      else byKind.set(r.kind, [r]);
+    }
+    for (const [kind, ps] of this.rackMeshes) {
+      const list = byKind.get(kind) ?? [];
+      for (const { block, local } of ps) {
+        block.reserve(list.length);
+        list.forEach((r, k) => {
+          this.m.compose(this.p.set(r.x, r.y, r.z), this.q.setFromAxisAngle(this.up, r.heading), this.one).multiply(local);
+          block.mesh.setMatrixAt(k, this.m);
+        });
+        block.mesh.count = list.length;
+        block.mesh.instanceMatrix.needsUpdate = true;
+        block.mesh.computeBoundingSphere();
+      }
     }
     // (a bike not drawn until now shows its fall as it is: it fell, if at all, out of sight)
-    const before = this.slots.slice();
-    this.slots.fill(-1);
-    const shown = visibleBikes(this.src.poses, x, z, BIKE_RENDER_RADIUS, ridden);
-    const next = new Map<BikeType, number>();
-    const col = new Color();
+    const before = this.shownFall;
+    this.slots = new Map();
+    this.shownFall = new Map();
+    const ids = this.src.ids().filter((i) => this.src.pose(i) !== undefined);
+    const shown = visibleBikes(ids.map((i) => this.src.pose(i)!), x, z, BIKE_RENDER_RADIUS, ridden, ids);
+    const byType = new Map<BikeType, number[]>();
     for (const i of shown) {
-      const t = this.src.types[i]!;
-      const e = this.byType.get(t);
-      if (!e) continue;
-      const k = next.get(t) ?? 0;
-      next.set(t, k + 1);
-      this.slots[i] = k;
-      if (before[i]! < 0) this.shownFall[i] = 2;
-      e.meshes.forEach((im, j) => { if (e.paint[j]) im.setColorAt(k, col.setHex(this.src.colors[i]!)); });
-      this.write(i);
+      const t = this.src.typeOf(i);
+      if (t === undefined || !this.byType.has(t)) continue;
+      const list = byType.get(t);
+      if (list) list.push(i);
+      else byType.set(t, [i]);
     }
+    const col = this.colour;
     for (const [t, e] of this.byType) {
-      for (const im of e.meshes) {
-        im.count = next.get(t) ?? 0;
-        im.instanceMatrix.needsUpdate = true;
-        if (im.instanceColor) im.instanceColor.needsUpdate = true;
-        im.computeBoundingSphere();
+      const list = byType.get(t) ?? [];
+      for (const b of e.blocks) b.reserve(list.length);
+      list.forEach((i, k) => {
+        this.slots.set(i, k);
+        const side = before.get(i);
+        if (side !== undefined) this.shownFall.set(i, side);
+        e.blocks.forEach((b) => { if (b.mesh.instanceColor) b.mesh.setColorAt(k, col.setHex(this.src.colorOf(i)!)); });
+        this.write(i);
+      });
+      for (const b of e.blocks) {
+        b.mesh.count = list.length;
+        b.mesh.instanceMatrix.needsUpdate = true;
+        if (b.mesh.instanceColor) b.mesh.instanceColor.needsUpdate = true;
+        b.mesh.computeBoundingSphere();
       }
     }
   }
 
+  private readonly colour = new Color();
+
   private write(i: number): void {
-    const k = this.slots[i]!;
-    const e = this.byType.get(this.src.types[i]!);
-    if (k < 0 || !e) return;
-    const s = this.src.poses[i]!;
+    const k = this.slots.get(i), type = this.src.typeOf(i), s = this.src.pose(i);
+    const e = type === undefined ? undefined : this.byType.get(type);
+    if (k === undefined || !e || !s) return;
     const side = Math.sign(this.src.fallSide?.(i) ?? 0);
     // a bike lying since it was first drawn just lies; one that falls (or is set down) while drawn falls over
-    const shown = this.shownFall[i]!;
+    const shown = this.shownFall.get(i);
     if (shown !== side) {
-      this.shownFall[i] = side;
+      this.shownFall.set(i, side);
       this.falling.delete(i);
-      if (shown !== 2 && side !== 0) {
+      if (shown !== undefined && side !== 0) {
         this.falling.set(i, 0);
         this.fell.push({ x: s.x, z: s.z });
       }
@@ -234,6 +264,6 @@ export class BikeView {
       lift = (side > 0 ? e.lift.left : e.lift.right) * f ** 4;
     }
     const base = new Matrix4().compose(this.p.set(s.x, s.y + lift, s.z), this.q, this.one);
-    e.meshes.forEach((im, j) => im.setMatrixAt(k, this.m.copy(base).multiply(e.parts[j]!.local)));
+    e.blocks.forEach((b, j) => b.mesh.setMatrixAt(k, this.m.copy(base).multiply(e.parts[j]!.local)));
   }
 }

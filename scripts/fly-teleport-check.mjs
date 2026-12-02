@@ -5,8 +5,7 @@ import { chromium } from 'playwright';
 import { browserArgs } from './browser-args.mjs';
 
 const base = process.argv[2] ?? 'http://localhost:5173/';
-const args = process.env.NN_ANGLE ? [`--use-angle=${process.env.NN_ANGLE}`, '--enable-gpu', '--ignore-gpu-blocklist'] : browserArgs;
-const browser = await chromium.launch({ args });
+const browser = await chromium.launch({ args: browserArgs });
 const page = await browser.newPage({ viewport: { width: 1280, height: 720 } });
 page.on('pageerror', (e) => console.error('page error:', e.message));
 try {

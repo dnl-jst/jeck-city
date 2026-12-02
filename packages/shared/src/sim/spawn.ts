@@ -1,9 +1,10 @@
-import type { WorldManifest } from '../assets/manifest';
-import { heightAt, type TerrainGrid } from '../assets/terrain';
+import type { WorldManifestV3 } from '../assets/manifest';
+import type { TerrainGrid } from '../assets/terrain';
 import { surfaceY } from '../physics/surface';
 import { TUNING } from '../physics/tuning';
 import { staticWorldFilter, type PhysicsWorld } from '../physics/world';
 import { SPAWN_MAX_DIST, SPAWN_STEP } from '../net/constants';
+import { heightFn, type HeightFn } from './rules';
 
 type Vec3 = { x: number; y: number; z: number };
 
@@ -24,8 +25,8 @@ const SIDEWALK_TOL = 0.06;
 const LEVEL_TOL = 0.5;
 
 /** Height of the first surface below 3 m above the terrain at (x, z) (sidewalk, kerb or the ground itself). */
-export function standY(pw: PhysicsWorld, terrain: TerrainGrid, x: number, z: number): number {
-  const ground = heightAt(terrain, x, z);
+export function standY(pw: PhysicsWorld, terrain: TerrainGrid | HeightFn, x: number, z: number): number {
+  const ground = heightFn(terrain)(x, z);
   return surfaceY(pw, x, z, ground + 3) ?? ground;
 }
 
@@ -34,7 +35,7 @@ export function standY(pw: PhysicsWorld, terrain: TerrainGrid, x: number, z: num
  * heading (forward = (sin h, cos h); +k is to the left), up to SPAWN_MAX_DIST: on the Domplatte everyone stands in a
  * row facing the cathedral.
  */
-export function spawnCandidates(spawn: WorldManifest['spawn']): { x: number; z: number }[] {
+export function spawnCandidates(spawn: WorldManifestV3['spawn']): { x: number; z: number }[] {
   // the axis across the heading: forward turned 90°
   const s = Math.cos(spawn.heading), c = -Math.sin(spawn.heading);
   const out = [{ x: spawn.x, z: spawn.z }];
@@ -50,20 +51,23 @@ export function spawnCandidates(spawn: WorldManifest['spawn']): { x: number; z: 
  * things the physics queries cannot see yet) is false; the manifest spawn if all are taken. y is the surface the feet
  * stand on.
  */
-export function findSpawn(pw: PhysicsWorld, manifest: WorldManifest, terrain: TerrainGrid, occupied: (x: number, z: number) => boolean): Vec3 {
+export function findSpawn(
+  pw: PhysicsWorld, manifest: { spawn: WorldManifestV3['spawn'] }, terrain: TerrainGrid | HeightFn, occupied: (x: number, z: number) => boolean,
+): Vec3 {
   const { rapier: R, world } = pw;
   const T = TUNING.character;
   const capsule = new R.Capsule(T.height / 2 - T.radius, T.radius);
-  const kerb = manifest.spawn.y - heightAt(terrain, manifest.spawn.x, manifest.spawn.z);
+  const height = heightFn(terrain);
+  const kerb = manifest.spawn.y - height(manifest.spawn.x, manifest.spawn.z);
   for (const p of spawnCandidates(manifest.spawn)) {
     if (occupied(p.x, p.z)) continue;
-    const y = standY(pw, terrain, p.x, p.z);
-    if (Math.abs(y - heightAt(terrain, p.x, p.z) - kerb) > SIDEWALK_TOL || Math.abs(y - manifest.spawn.y) > LEVEL_TOL) continue;
+    const y = standY(pw, height, p.x, p.z);
+    if (Math.abs(y - height(p.x, p.z) - kerb) > SIDEWALK_TOL || Math.abs(y - manifest.spawn.y) > LEVEL_TOL) continue;
     const centre = { x: p.x, y: y + CLEARANCE + T.height / 2, z: p.z };
     if (world.intersectionWithShape(centre, { x: 0, y: 0, z: 0, w: 1 }, capsule, undefined, undefined, undefined, undefined, SOLID) === null) {
       return { x: p.x, y, z: p.z };
     }
   }
   const { x, z } = manifest.spawn;
-  return { x, y: standY(pw, terrain, x, z), z };
+  return { x, y: standY(pw, height, x, z), z };
 }

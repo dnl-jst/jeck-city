@@ -1,5 +1,6 @@
 /**
- * Static collision geometry for the whole world (Rapier trimesh on client and server).
+ * Static collision geometry (the pipeline's city and Stadtbahn collision before it is prepared and cut into the sim
+ * tiles; a sim tile stores its vertices in this codec's layout).
  * vertices: x,y,z triples in local world coordinates; indices: triangle list; boundary: x,z pairs of the play area.
  */
 export type CollisionAsset = { vertices: Float32Array; indices: Uint32Array; boundary: Float32Array };

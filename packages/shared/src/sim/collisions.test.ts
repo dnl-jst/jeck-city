@@ -2,26 +2,26 @@ import { describe, expect, test } from 'vitest';
 import { NEUTRAL_INPUT, type PlayerInput } from '../net/codec';
 import { TUNING } from '../physics/tuning';
 import { KNOCKDOWN_S } from '../net/constants';
-import { fixtureAssets } from './fixture.test-util';
+import { FIXTURE_WORLDS, idsOf, type SimWorld } from './fixture.test-util';
 import { WorldSim, type SimEvent } from './world-sim';
 
 const N = NEUTRAL_INPUT(0);
 const R = TUNING.character.radius;
 
-async function newSim(): Promise<WorldSim> {
-  return WorldSim.create(fixtureAssets());
+async function newSim(form: SimWorld): Promise<WorldSim> {
+  return form.sim();
 }
 
 /** Car 0 stands at (5, 0) facing +z; give it speed `v` m/s along +z. */
 function launch(sim: WorldSim, v: number): void {
-  sim.cars.vehicle(0)!.chassis.setLinvel({ x: 0, y: 0, z: v }, true);
+  sim.cars.vehicle(idsOf(sim).car(0))!.chassis.setLinvel({ x: 0, y: 0, z: v }, true);
 }
 
 const kmh = (v: number) => v / 3.6;
 
-describe('people and cars', () => {
+for (const form of FIXTURE_WORLDS) describe(`people and cars (${form.name})`, () => {
   test('car at 30 km/h knocks a walker down for KNOCKDOWN_S', async () => {
-    const sim = await newSim();
+    const sim = await newSim(form);
     sim.addPlayer(1, { x: 5, z: 10 });
     sim.step(new Map());
     sim.step(new Map());
@@ -33,7 +33,7 @@ describe('people and cars', () => {
       ev.push(...sim.step(new Map()));
       if (sim.player(1).mode === 'down') downTicks++;
     }
-    expect(ev.filter((e) => e.t === 'knock')).toEqual([{ t: 'knock', id: 1, by: 0 }]);
+    expect(ev.filter((e) => e.t === 'knock')).toEqual([{ t: 'knock', id: 1, by: idsOf(sim).car(0) }]);
     expect(ev.filter((e) => e.t === 'impact')).toHaveLength(1);
     expect(Math.abs(downTicks - KNOCKDOWN_S * 60)).toBeLessThanOrEqual(1);
     expect(sim.player(1).mode).toBe('walk');
@@ -41,7 +41,7 @@ describe('people and cars', () => {
   }, 30_000);
 
   test('the car keeps its speed through a knockdown', async () => {
-    const sim = await newSim();
+    const sim = await newSim(form);
     sim.addPlayer(1, { x: 5, z: 10 });
     sim.step(new Map());
     let hit = false;
@@ -50,12 +50,12 @@ describe('people and cars', () => {
       hit = sim.step(new Map()).some((e) => e.t === 'knock');
     }
     expect(hit).toBe(true);
-    const v = sim.cars.vehicle(0)!.chassis.linvel();
+    const v = sim.cars.vehicle(idsOf(sim).car(0))!.chassis.linvel();
     expect(Math.hypot(v.x, v.z) * 3.6).toBeGreaterThanOrEqual(25);
   }, 30_000);
 
   test('car at 5 km/h pushes without knockdown', async () => {
-    const sim = await newSim();
+    const sim = await newSim(form);
     sim.addPlayer(1, { x: 5, z: 4 });
     sim.step(new Map());
     const ev: SimEvent[] = [];
@@ -66,12 +66,12 @@ describe('people and cars', () => {
     expect(ev.filter((e) => e.t === 'knock')).toEqual([]);
     expect(sim.player(1).mode).toBe('walk');
     // ahead of the bumper, outside the chassis
-    const c = sim.cars.poses[0]!, p = sim.player(1).pos;
+    const c = sim.cars.pose(idsOf(sim).car(0))!, p = sim.player(1).pos;
     expect(p.z).toBeGreaterThan(c.z + TUNING.vehicle.length / 2 - 0.1);
   }, 30_000);
 
   test.each([['behind', 5, -2.45], ['beside', 6.35, 0.5]])('a person %s a creeping car is never shoved into it', async (_n, x, z) => {
-    const sim = await newSim();
+    const sim = await newSim(form);
     sim.addPlayer(1, { x, z });
     sim.step(new Map());
     let prev = sim.player(1).pos;
@@ -79,7 +79,7 @@ describe('people and cars', () => {
     for (let t = 0; t < 150; t++) {
       launch(sim, kmh(5));
       sim.step(new Map());
-      const p = sim.player(1).pos, c = sim.cars.poses[0]!;
+      const p = sim.player(1).pos, c = sim.cars.pose(idsOf(sim).car(0))!;
       expect(Math.hypot(p.x - prev.x, p.z - prev.z)).toBeLessThan(0.55);
       const inside = Math.abs(p.x - c.x) < V.width / 2 && Math.abs(p.z - c.z) < V.length / 2;
       expect(inside).toBe(false);
@@ -88,7 +88,7 @@ describe('people and cars', () => {
   }, 30_000);
 
   test('walkers do not overlap', async () => {
-    const sim = await newSim();
+    const sim = await newSim(form);
     sim.addPlayer(1, { x: -40, z: -4 });
     sim.addPlayer(2, { x: -40, z: 4 });
     sim.step(new Map());
@@ -102,7 +102,7 @@ describe('people and cars', () => {
   }, 30_000);
 
   test('down player ignores input', async () => {
-    const sim = await newSim();
+    const sim = await newSim(form);
     sim.addPlayer(1, { x: -40, z: 0 });
     sim.step(new Map());
     sim.onFoot()[0]!.char.knock({ x: 0, y: 0, z: 0 }, 60);
@@ -119,7 +119,7 @@ describe('people and cars', () => {
   }, 30_000);
 
   test('a down player cannot get into a car', async () => {
-    const sim = await newSim();
+    const sim = await newSim(form);
     sim.addPlayer(1, { x: 2.5, z: 0 });
     sim.step(new Map());
     sim.onFoot()[0]!.char.knock({ x: 0, y: 0, z: 0 }, 60);
@@ -127,10 +127,10 @@ describe('people and cars', () => {
     const ev = sim.step(new Map([[1, { ...N, use: true }]]));
     expect(ev.some((e) => e.t === 'enter')).toBe(false);
     expect(sim.player(1).mode).toBe('down');
-    expect(sim.cars.driver[0]).toBeNull();
+    expect(sim.cars.driverOf(idsOf(sim).car(0))).toBeNull();
     sim.step(new Map()); // E released
     for (let t = 0; t < 70; t++) sim.step(new Map());
     // (whichever seat is behind the door they lie at)
-    expect(sim.step(new Map([[1, { ...N, use: true }]]))).toContainEqual(expect.objectContaining({ t: 'enter', id: 1, car: 0 }));
+    expect(sim.step(new Map([[1, { ...N, use: true }]]))).toContainEqual(expect.objectContaining({ t: 'enter', id: 1, car: idsOf(sim).car(0) }));
   }, 30_000);
 });

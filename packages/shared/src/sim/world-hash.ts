@@ -1,32 +1,11 @@
-import { decodeCollision, mergeCollision, type CollisionAsset } from '../assets/collision';
-import { parseManifest, type WorldManifest } from '../assets/manifest';
-import { decodeTerrain, type TerrainGrid } from '../assets/terrain';
-
-/** TextDecoder exists in Node 24 and every browser; declared here because the shared lib is ES-only. */
-declare const TextDecoder: new () => { decode(input: ArrayBuffer): string };
-
-/** The three files both server and client build the simulated world from. */
-export type WorldAssets = { manifest: WorldManifest; collision: CollisionAsset; terrain: TerrainGrid };
-
-/** Reads manifest.json, collision.bin and terrain.bin through `read` (fetch in the browser, fs on the server). */
-export async function loadWorldAssets(read: (file: string) => Promise<ArrayBuffer>): Promise<WorldAssets> {
-  const [m, c, t] = await Promise.all([read('manifest.json'), read('collision.bin'), read('terrain.bin')]);
-  const manifest = parseManifest(JSON.parse(new TextDecoder().decode(m)));
-  return { manifest, collision: await withTransitCollision(manifest, decodeCollision(c), read), terrain: decodeTerrain(t) };
-}
-
-/** The city's collision with the Stadtbahn's own file added (manifest.transitCollision), if the world has one. */
-export async function withTransitCollision(manifest: WorldManifest, city: CollisionAsset, read: (file: string) => Promise<ArrayBuffer>): Promise<CollisionAsset> {
-  return manifest.transitCollision ? mergeCollision(city, decodeCollision(await read(manifest.transitCollision.file))) : city;
-}
-
 /**
- * First 12 hex digits of the SHA-256 of manifest.json: client and server must have built the same world.
+ * First 12 hex digits of the SHA-256 of index.json (the world's file list with every file's content hash): client and
+ * server must have built the same world.
  * Plain JS instead of Web Crypto: crypto.subtle only exists in secure contexts, so a page opened over plain http on
  * the LAN (http://192.168.…) could not start.
  */
-export async function worldHash(manifestBytes: ArrayBuffer): Promise<string> {
-  const d = sha256(new Uint8Array(manifestBytes));
+export async function worldHash(indexBytes: ArrayBuffer): Promise<string> {
+  const d = sha256(new Uint8Array(indexBytes));
   let hex = '';
   for (const b of d.subarray(0, 6)) hex += b.toString(16).padStart(2, '0');
   return hex;
