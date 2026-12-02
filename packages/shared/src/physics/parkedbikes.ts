@@ -365,11 +365,10 @@ export class ParkedBikes {
     return b && b.rider === null ? fallOf(b.pose) : 0;
   }
 
-  /** Ids of the bikes with an awake dynamic body (pushed, rolling; not one at rest), ascending. */
+  /** Ids of the bikes with an awake dynamic body (pushed, rolling), ascending. */
   awake(): number[] {
     const out: number[] = [];
-    // (a bike at rest is locked: awake or not, it does not move)
-    for (const [id, b] of this.bodies) if (!this.followed.has(id) && !this.resting.has(id) && !b.isSleeping()) out.push(id);
+    for (const [id, b] of this.bodies) if (!this.followed.has(id) && !b.isSleeping()) out.push(id);
     return out.sort((a, b) => a - b);
   }
 

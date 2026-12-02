@@ -102,8 +102,6 @@ describe('parked bikes', () => {
     const bikes = parked(pw, [bike(0, 10, Math.PI / 2), bike(0, 10.3, Math.PI / 2), bike(0, 10.6, Math.PI / 2)], t);
     bikes.updatePhysics(0, 30); // (someone 20 m away)
     expect(bikes.activeIds()).toEqual([0, 1, 2]);
-    steps(pw, 2, () => bikes.sync());
-    expect(bikes.awake()).toEqual([]); // (nothing to stream: they do not move)
     steps(pw, 300, () => bikes.sync());
     for (const i of [0, 1, 2]) expect(bikes.isMoved(i), `bike ${i}`).toBe(false);
     expect(bikes.displaced()).toEqual([]);
