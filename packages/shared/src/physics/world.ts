@@ -56,8 +56,6 @@ export function initRapier(): Promise<void> {
  *   bit 2  0x04 car chassis
  *   bit 3  0x08 people (walking capsules and their kinematic stand-ins)
  *   bit 4  0x10 bikes (ridden and parked)
- *   bit 8 0x100 parked bikes whose body was made at rest, locked until something moving touches them; they ignore each
- *               other (RESTING_BIKE_GROUPS, see ParkedBikes)
  * Cars ignore people in the solver (carHitsPeople handles that contact); everything else collides. A knocked-down
  * lamp only collides with the city and furniture (filter bits 0–1): no car body bulldozes it along, and no bike or
  * person is stopped by it; the wheel rays still roll over it.
