@@ -19,6 +19,7 @@ import { parseArgs } from 'node:util';
 import { ChunkDirectory, fileSource, parseManifestV3, MANIFEST_FILE, WORLD_INDEX_FILE, worldHash } from '@nn/shared';
 import { loadConfig } from '../config';
 import { connectBot, prng, type BotRole, type ConnectedBot } from './bot';
+import { criteria, exitCode } from './criteria';
 import { AREA_RADIUS, pickCentres, planBots } from './plan';
 import { helicopters, vehiclesNear } from './world';
 const POLL_S = 10;
@@ -26,8 +27,6 @@ const POLL_S = 10;
 const BYTES_SKIP_S = 5;
 /** Seconds after the last join before tick times count. */
 const SETTLE_S = 20;
-/** Spec 13.5 as amended 2026-11-16: the tick p95 must fit the 60 Hz budget (1000/60 ms). */
-const LIMITS = { tickP95Ms: 1000 / 60, droppedPct: 1, kbPerS: 50, rssGrowthPct: 10 };
 
 /** chunks, needLoads, tickMaxMs: only from a server that loads by players (stage 3). */
 type Health = {
@@ -56,11 +55,6 @@ if (!(nBots >= 1) || !(minutes > 0) || !(spread >= 0) || !(heliShare >= 0 && hel
 const httpUrl = url.replace(/^ws/, 'http');
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-const p95 = (xs: number[]): number => {
-  if (xs.length === 0) return 0;
-  const s = [...xs].sort((a, b) => a - b);
-  return s[Math.min(s.length - 1, Math.ceil(s.length * 0.95) - 1)]!;
-};
 const fmt = (v: number, d = 2) => v.toFixed(d);
 
 async function health(): Promise<Health> {
@@ -142,7 +136,6 @@ async function main(): Promise<number> {
   const last = samples.at(-1)!.h;
   const ticks = last.ticks - start.ticks;
   const dropped = last.droppedTotal - start.droppedTotal;
-  const droppedPct = (100 * dropped) / Math.max(1, ticks + dropped);
   const tickP95s = samples.map((s) => s.h.tickP95Ms);
   const sorted = [...tickP95s].sort((a, b) => a - b);
   const pct = (q: number) => sorted[Math.min(sorted.length - 1, Math.ceil(sorted.length * q) - 1)]!;
@@ -155,29 +148,17 @@ async function main(): Promise<number> {
   const needLoads = last.needLoads === undefined || start.needLoads === undefined ? null : last.needLoads - start.needLoads;
   const flew = bots.filter((b) => b.bot.flew).length;
   // per bot and second, from BYTES_SKIP_S after its join to the end of the measurement
-  const perSecond: number[] = [];
-  const perBotP95: number[] = [];
-  for (const b of bots) {
-    const secs = b.bot.bytesPerSecond().slice(BYTES_SKIP_S);
-    perSecond.push(...secs);
-    perBotP95.push(p95(secs));
-  }
-  const kbP95 = p95(perSecond) / 1024;
+  const perClientBytesPerS = bots.map((b) => b.bot.bytesPerSecond().slice(BYTES_SKIP_S));
   // baseline minute 3: the heap has settled by then (a large GC around 75 s, regrowth until ~150 s)
   const at3 = samples.find((s) => s.t >= 180);
-  const rssGrowthPct = at3 && minutes >= 4 ? (100 * (last.rssMb - at3.h.rssMb)) / at3.h.rssMb : null;
   const disconnected = bots.filter((b) => b.leftCode !== null).length;
   const sentPerS = bots.reduce((a, b) => a + b.bot.inputsSent, 0) / bots.length / ((performance.now() - t0) / 1000);
 
-  const rows: [string, string, string, boolean][] = [
-    ['tick p95 (p95 of 10 s windows)', `${fmt(p95(tickP95s))} ms (max ${fmt(Math.max(...tickP95s))})`, `< ${fmt(LIMITS.tickP95Ms, 1)} ms`, p95(tickP95s) < LIMITS.tickP95Ms],
-    ['dropped ticks', `${dropped} of ${ticks + dropped} (${fmt(droppedPct, 3)} %)`, `< ${LIMITS.droppedPct} %`, droppedPct < LIMITS.droppedPct],
-    ['bandwidth p95 per client', `${fmt(kbP95, 1)} KB/s (worst client p95 ${fmt(Math.max(...perBotP95) / 1024, 1)})`, `< ${LIMITS.kbPerS} KB/s`, kbP95 < LIMITS.kbPerS],
-    ['RSS minute 3 → end', rssGrowthPct === null ? `n/a (run ≥ 4 min), end ${last.rssMb} MB` : `${at3!.h.rssMb} → ${last.rssMb} MB (${fmt(rssGrowthPct, 1)} %)`, `< ${LIMITS.rssGrowthPct} %`, rssGrowthPct === null || rssGrowthPct < LIMITS.rssGrowthPct],
-    ['bots still connected', `${bots.length - disconnected} of ${bots.length}`, 'all', disconnected === 0],
-  ];
-  // (a server that loads by players: no tick may have had to load a player's need ring itself)
-  if (needLoads !== null) rows.push(['need rings loaded inside a tick (needLoads)', `${needLoads} (total ${last.needLoads})`, '0', needLoads === 0]);
+  const rows = criteria({
+    tickP95s, dropped, ticks, perClientBytesPerS, rss: { at3: at3 && minutes >= 4 ? at3.h.rssMb : null, end: last.rssMb },
+    connected: bots.length - disconnected, bots: bots.length,
+    needLoads: needLoads === null ? null : { delta: needLoads, total: last.needLoads! },
+  });
   console.log('\n| criterion | measured | limit | ok |\n|---|---|---|---|');
   for (const [name, v, lim, ok] of rows) console.log(`| ${name} | ${v} | ${lim} | ${ok ? 'yes' : 'NO'} |`);
   console.log(`\ntick windows (p95 of each 10 s window): median ${fmt(median)} ms, p95 ${fmt(pct(0.95))}, p99 ${fmt(pct(0.99))}, max ${fmt(sorted.at(-1)!)}`);
@@ -190,7 +171,7 @@ async function main(): Promise<number> {
   console.log(`\nbot process: ${fmt(sentPerS, 1)} inputs/s per bot sent, event loop delay p99 ${fmt(loop.percentile(99) / 1e6, 1)} ms`);
 
   await Promise.all(bots.map((b) => b.room.leave().catch(() => 0)));
-  return rows.every((r) => r[3]) ? 0 : 1;
+  return exitCode(rows);
 }
 
 main().then((code) => process.exit(code), (e) => {

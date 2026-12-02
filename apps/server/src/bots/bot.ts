@@ -206,7 +206,10 @@ export class Bot {
     // (right after a teleport the last snapshot still shows the old state)
     const aboard = this.mode === (this.o.role === 'ride' ? MODE.ride : MODE.drive) && t - this.teleportedAt > 0.5;
     if (!aboard) {
+      // (a pilot who lost the seat measures its height from where it boards next)
       this.airborne = false;
+      this.boardY = null;
+      this.lastAir = null;
       return this.board(t);
     }
     return this.o.role === 'heli' ? this.fly(t) : this.move(t);

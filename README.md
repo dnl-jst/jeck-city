@@ -164,9 +164,10 @@ npm run loadtest -- --url ws://localhost:2567 --bots 60 --minutes 4 --seed 1 [--
 - `--heli <Anteil>`: dieser Anteil der Bots steigt in einen Hubschrauber, steigt auf und fliegt gerade Linien über die
   Karte, an der Weltgrenze kehrt er um. Es gibt nur so viele Flieger wie geparkte Hubschrauber (in der Welt einer);
   die übrigen fahren Auto. Die Auswertung sagt, wie viele wirklich geflogen sind.
-- Die Auswertung nennt neben den Kriterien (Tick-p95, verworfene Ticks, Bandbreite, RSS-Wachstum, alle verbunden und
-  `needLoads` = 0) den Median und p99 der 10-s-Fenster, den längsten Tick (`tickMaxMs`), die meisten geladenen Chunks
-  und den höchsten RSS.
+- Die Auswertung nennt neben den Kriterien (Tick-p95, verworfene Ticks, Bandbreite – p95 über die Sekunden aller
+  Clients zusammen und p95 des schlechtesten Clients, beide unter 50 KB/s –, RSS-Wachstum, alle verbunden und
+  `needLoads` = 0 ab dem Ende der Beitritte; „n/a“ gegen einen Server ohne dieses Feld) den Median und p99 der
+  10-s-Fenster, den längsten Tick (`tickMaxMs`), die meisten geladenen Chunks und den höchsten RSS.
 
 Logs enthalten keine Klartext-IP, sondern einen gesalzenen SHA-256-Präfix.
 

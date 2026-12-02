@@ -164,6 +164,28 @@ describe('Bot', () => {
       expect(h.bot.turns).toBe(0);
     });
 
+    it('a pilot who lost the seat climbs again from where it boards next', () => {
+      const h = heli();
+      const walking = (y: number) => encodeSnapshot({
+        serverTick: 1, ackSeq: 0,
+        own: { mode: 0, engine: 0, carId: 0, seat: 0, char: { x: 0, y, z: 0, vx: 0, vy: 0, vz: 0, grounded: true, downTicks: 0 }, car: null, bikeId: 0, fallTicks: 0, bike: null },
+        walkers: [], cars: [], riders: [], bikes: [], lamps: [], events: [],
+      });
+      h.bot.start();
+      h.feed(0, 10, 0, 0);
+      vi.advanceTimersByTime(1000);
+      h.feed(0, 150, 0, 0); // cruising, 140 m above where it boarded
+      vi.advanceTimersByTime(500);
+      h.handlers.get('s')!(walking(200)); // out of its seat (on a roof, say)
+      vi.advanceTimersByTime(500);
+      h.feed(0, 200, 0, 0); // aboard again, 190 m above the first boarding
+      vi.advanceTimersByTime(1000);
+      const n = h.inputs().length;
+      vi.advanceTimersByTime(500);
+      expect(h.inputs().slice(n).every((i) => i.brake && i.forward === 0)).toBe(true); // climbing from 200 m
+      expect(h.bot.airborne).toBe(false);
+    });
+
     it('steers towards its course (right > 0 turns the heading down) and turns back at the boundary', () => {
       const h = heli();
       h.bot.start();
@@ -171,11 +193,9 @@ describe('Bot', () => {
       vi.advanceTimersByTime(500);
       h.feed(0, 150, 0, 0);
       vi.advanceTimersByTime(500);
-      const c0 = h.bot.course!;
       // near the north edge, its course out of the boundary: a new course pointing inwards
       h.feed(0, 150, 900, 0);
-      const course = (h.bot.course = 0.1); // (heading to the edge)
-      expect(course).toBe(0.1);
+      h.bot.course = 0.1; // (a course towards the edge)
       vi.advanceTimersByTime(500);
       const c1 = h.bot.course!;
       expect(Math.cos(c1) * (0 - 900)).toBeGreaterThan(0); // points back towards the centre (−z)
@@ -185,7 +205,6 @@ describe('Bot', () => {
       vi.advanceTimersByTime(500);
       const err = wrap(c1 - 0);
       for (const i of h.inputs().slice(n)) expect(Math.sign(i.right)).toBe(-Math.sign(err));
-      expect(c0).not.toBeNull();
     });
   });
 });
