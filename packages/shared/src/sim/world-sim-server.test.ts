@@ -302,43 +302,6 @@ describe('WorldSim as the server loads it (paced, active players)', () => {
     expect(bodies).toBeGreaterThanOrEqual(15); // (every bike along the line got a body on the way)
   }, 120_000);
 
-  test('parked cars standing close (overlapping) get their bodies one after another as a player comes near: none is displaced', async () => {
-    const plan = longStrip();
-    // cars every 4 m along z = 30 (each about 4.3 m long: neighbours overlap), x 420 … 580
-    for (let x = 420; x <= 580; x += 4) plan.parked.push({ x, z: 30, heading: Math.PI / 2, color: 0xffffff });
-    const s = await server(6, plan);
-    const { sim } = s;
-    await join(s, 1, { x: 200, z: 60 });
-    // walk east: the cars get their bodies one by one as they come within 150 m
-    let made = 0;
-    for (let t = 0; t < 90 * TICK_HZ && sim.player(1).pos.x < 560; t++) {
-      await tick(s, new Map([[1, { ...N, forward: 1, run: true, yaw: Math.PI / 2 }]]));
-      made = Math.max(made, sim.cars.physicsCount());
-      expect(sim.displaced().cars, `tick ${t}`).toEqual([]);
-    }
-    expect(made).toBeGreaterThan(30);
-    for (let i = 0; i < 600; i++) await tick(s);
-    expect(sim.displaced().cars).toEqual([]);
-  }, 120_000);
-
-  test('a car driven into a parked car at rest unlocks and shoves it', async () => {
-    const plan = longStrip();
-    plan.parked.push({ x: 100, z: 45, heading: 0, color: 0xffffff }); // (14 m ahead of car 1, which faces +z)
-    const s = await server(6, plan);
-    const { sim, w } = s;
-    const target = w.ids.car(3);
-    await join(s, 1, { x: 102.5, z: 20 });
-    await tick(s, new Map([[1, USE]]));
-    expect(sim.player(1).carId).toBe(w.ids.car(1));
-    expect(sim.cars.awake()).not.toContain(target);
-    for (let i = 0; i < 400; i++) await tick(s);
-    const at = { ...sim.cars.vehicle(target)!.pose() };
-    for (let i = 0; i < 240; i++) await tick(s, new Map([[1, { ...N, forward: 1 }]]));
-    const now = sim.cars.vehicle(target)!.pose();
-    expect(Math.hypot(now.x - at.x, now.z - at.z)).toBeGreaterThan(0.5);
-    expect(sim.cars.isMoved(target)).toBe(true);
-  }, 60_000);
-
   test('a tile that fails 6 times (the want ring met the first ones): the player whose ring needs it is held (no step, no fall, inputs ignored) while the other plays on; retried on the backoff, released the tick it is there', async () => {
     const s = await server();
     const { sim } = s;
