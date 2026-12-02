@@ -19,7 +19,7 @@ import { SERVER_VERSION } from './version';
 /** Metres a player moves before the coarse map position in the slow state is rewritten. */
 const MAP_POS_STEP = 4;
 
-/** What the room is built from: the tile world (manifest and checked tile source), loaded whole when the room is created. */
+/** What the room is built from: the tile world (manifest and checked tile source). */
 export type RoomDeps = { cfg: Config; world: TiledWorldSource; worldHash: string };
 
 /** Close code for a client that broke the protocol (unknown or oversized message). */
@@ -30,8 +30,14 @@ const MAX_CATCH_UP = 3;
 const OVERRUN_WARN_MS = 10_000;
 /** Longest name string looked at; longer ones are rejected without normalising them. */
 const MAX_RAW_NAME = 100;
-/** Building the world gives the event loop a turn whenever it has run this long (ms): /healthz and signals answer during the load. */
+/** Building the world gives the event loop a turn whenever it has run this long (ms): /healthz and signals answer during the load (NN_ACTIVE=all). */
 const LOAD_SLICE_MS = 20;
+/**
+ * ms per tick for loading chunks nobody stands in yet (the want ring, a join or teleport target) and dropping those
+ * nobody is near: built a collision piece at a time (each ≤ 1 ms on world-s2), so a tick spends at most this plus one
+ * piece or one chunk's completion on it. The need ring of every player is loaded at once regardless (TiledWorld's Pace).
+ */
+export const LOAD_BUDGET_MS = 3;
 /** Messages per second before Colyseus drops a client: inputs come at 60 Hz, radio and pings rarely. */
 const MAX_MESSAGES_PER_S = 5 * TICK_HZ;
 
@@ -81,6 +87,8 @@ export abstract class NippesRoom extends Room<{ state: NippesState }> {
   private readonly stats = new TickStats();
   /** Sim events of the last SNAPSHOT_EVERY ticks, by tick % SNAPSHOT_EVERY: a client's snapshot gets all of them. */
   private readonly recentEvents: SimEvent[][] = Array.from({ length: SNAPSHOT_EVERY }, () => []);
+  /** Where a join or teleport waits for the ground (kept loaded with the players' surroundings until placed there). */
+  private readonly pending = new Set<{ x: number; z: number }>();
 
   async onCreate(): Promise<void> {
     const { cfg, world } = this.deps;
@@ -90,10 +98,13 @@ export abstract class NippesRoom extends Room<{ state: NippesState }> {
     this.joins = new JoinLimiter(cfg.joinPerMin);
     this.setState(new NippesState());
     const t0 = performance.now();
-    // every tile now, none dropped later: the server simulates the whole city, as before the tiles
-    this.sim = await WorldSim.create(world, { active: 'all', sliceMs: LOAD_SLICE_MS });
+    // 'players': no tile now, the chunks come and go with the players (every tick, see stepOnce); 'all': every tile
+    // now, none dropped later (as before the server loaded by players)
+    this.sim = await WorldSim.create(world, { active: cfg.active, sliceMs: LOAD_SLICE_MS, startEmpty: true });
+    this.sim.tiled.onFail = (key, err) => log('warn', 'tile failed', { key, error: String(err) });
     log('info', 'world loaded', {
-      tiles: this.sim.tiled!.keys().length, loadMs: Math.round(performance.now() - t0), rssMb: Math.round(process.memoryUsage.rss() / 2 ** 20),
+      active: cfg.active, chunks: this.sim.tiled.dir.chunks.length, tiles: this.sim.tiled.keys().length,
+      loadMs: Math.round(performance.now() - t0), rssMb: Math.round(process.memoryUsage.rss() / 2 ** 20),
     });
 
     this.onMessageBytes('i', (client, bytes: Uint8Array) => {
@@ -158,9 +169,31 @@ export abstract class NippesRoom extends Room<{ state: NippesState }> {
   }
 
   async onJoin(client: Client, _options: unknown, auth: Auth): Promise<void> {
-    // the ground around the spawn first (a no-op while every tile is loaded); slot and figure after it, in one go.
-    // Join order unchanged holds for active 'all' only: with 'players' a real load can be pending here.
-    await this.sim.ensureAround([this.sim.spawn]);
+    // the ground around the spawn first (the ticks load it; at once while every tile is loaded); slot and figure after
+    // it, in one go. A client that went away meanwhile is removed again by Colyseus (onDrop after this resolves).
+    const release = await this.holdGround(this.sim.spawn);
+    try {
+      this.seatAt(client, auth);
+    } finally {
+      release();
+    }
+  }
+
+  /** Waits (through the ticks' loading) until the need ring around `p` is there; keeps it loaded until release() is called. */
+  private async holdGround(p: { x: number; z: number }): Promise<() => void> {
+    const held = { x: p.x, z: p.z };
+    this.pending.add(held);
+    try {
+      await this.sim.readyAround([held]);
+    } catch (e) {
+      this.pending.delete(held);
+      throw e;
+    }
+    return () => this.pending.delete(held);
+  }
+
+  /** A slot, a figure at the spawn and the seat for a client that joined (the ground there is loaded). */
+  private seatAt(client: Client, auth: Auth): void {
     const used = new Set([...this.seats.values()].map((s) => s.slot));
     let slot = 0;
     while (used.has(slot)) slot++;
@@ -185,19 +218,29 @@ export abstract class NippesRoom extends Room<{ state: NippesState }> {
   }
 
   /**
-   * devTeleport: the chunks around (x, z) first, then a fresh figure there. While every tile is loaded the ensure
-   * resolves at once, so the move lands before the next tick, as before (active 'all' only: with 'players' a real load
-   * can be pending). A seat gone or kicked meanwhile is not moved, nor one that asked for a later teleport; a spot
-   * without terrain (WorldSim.canPlace) is ignored, logged. Never rejects, and never leaves the seat without a figure.
+   * devTeleport: the chunks around (x, z) first (loaded by the ticks; at once while every tile is loaded), then a fresh
+   * figure there. A seat gone or kicked meanwhile is not moved, nor one that asked for a later teleport; a spot without
+   * terrain (WorldSim.canPlace, asked once the chunks are there) is ignored, logged. Never rejects, and never leaves the
+   * seat without a figure.
    */
   private async teleport(seat: Seat, x: number, z: number): Promise<void> {
     const n = ++seat.teleports;
+    let release: () => void;
     try {
-      await this.sim.ensureAround([{ x, z }]);
+      release = await this.holdGround({ x, z });
     } catch (e) {
       log('warn', 'teleport: tiles not loaded', { slot: seat.slot, error: String(e) });
       return;
     }
+    try {
+      this.moveTo(seat, n, x, z);
+    } finally {
+      release();
+    }
+  }
+
+  /** The teleport's move, once the ground at (x, z) is there (see teleport). */
+  private moveTo(seat: Seat, n: number, x: number, z: number): void {
     if (this.seats.get(seat.client.sessionId) !== seat || seat.kicked || seat.teleports !== n) return;
     // decided before the figure leaves (addPlayer there would throw, and the seat would be left without a player)
     if (!this.sim.canPlace(x, z)) {
@@ -289,13 +332,15 @@ export abstract class NippesRoom extends Room<{ state: NippesState }> {
 
   /**
    * /healthz: connected players, p95 tick time and dropped steps over the last 600 ticks, plus the totals since start
-   * (ticks run, steps dropped) and the process' resident memory.
+   * (ticks run, steps dropped), the process' resident memory and the loaded chunks.
    */
-  health(): Health & { ticks: number; droppedTotal: number; rssMb: number; version: string; worldHash: string } {
+  health(): Health & { ticks: number; droppedTotal: number; rssMb: number; version: string; worldHash: string; chunks: number; needLoads: number } {
     return {
       version: SERVER_VERSION, worldHash: this.deps.worldHash,
       ...this.stats.health(this.seats.size), ticks: this.sim.tick, droppedTotal: this.droppedSteps,
       rssMb: Math.round(process.memoryUsage.rss() / 2 ** 20),
+      // loaded chunks, and the chunks of a player's need ring that a tick had to load itself (0 while the want ring keeps ahead)
+      chunks: this.sim.tiled.keys().length, needLoads: this.sim.tiled.stats.needBuilds,
     };
   }
 
@@ -392,6 +437,8 @@ export abstract class NippesRoom extends Room<{ state: NippesState }> {
     const inputs = new Map<PlayerId, PlayerInput>();
     for (const s of seats) inputs.set(s.slot, s.queue.next());
     const t0 = performance.now();
+    // the chunks around the players (their need rings now, the rest within the budget), joins' and teleports' targets
+    this.sim.updateAround([...this.pending], LOAD_BUDGET_MS, true);
     const events = this.sim.step(inputs);
     const phase = this.sim.tick % SNAPSHOT_EVERY;
     this.recentEvents[phase] = events;

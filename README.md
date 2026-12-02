@@ -47,7 +47,7 @@ Die Stadt ist in Chunks von 200 × 200 m geteilt. Ein voller Lauf schreibt in de
   und das Chunk-Verzeichnis: je Chunk seine Dateien und die Zahl seiner Autos, Räder und Laternen (daraus die IDs);
 - `sim_<ix>_<iz>.bin`: je Chunk die Kachel der Simulation – Gelände (mit 8 m Rand), Kollision (Stadt und Stadtbahn,
   fertig zerlegt), Laternen, Bäume, Autos, Räder, Ständer, Läden und Haltestellen mit ihrer fertigen Lage. Server und
-  Client lesen dieselben Kacheln; der Server alle beim Start, der Client die um den Spieler;
+  Client lesen dieselben Kacheln, beide nur die um die Spieler (der Server die um alle verbundenen Spieler);
 - `chunk_<ix>_<iz>.glb`, `model_*.glb`, `transit_<ix>_<iz>.glb`: was gezeichnet wird;
 - `map_<kx>_<kz>.json` (1 km) und `map_overview.json`: die Karte (Minikarte, Straßenname, große Karte);
 - die Fahrzeug-, Ständer- und Figurenmodelle, `roadgraph.json` und zuletzt `index.json` (Hash jeder Datei).
@@ -124,8 +124,10 @@ docker run -d --name nippes --restart unless-stopped -p 127.0.0.1:2567:2567 -e M
 curl localhost:2567/healthz
 ```
 
-Solange der Server die Welt lädt (einige Sekunden nach dem Start), antwortet `/healthz` mit HTTP 503 und
-`"loading": true`; danach mit 200.
+Solange der Server die Welt lädt, antwortet `/healthz` mit HTTP 503 und `"loading": true`; danach mit 200. Beim Start
+liest er nur `index.json` und `manifest.json` (unter einer Sekunde); die Kacheln lädt er erst, wenn Spieler in der Nähe
+sind, und gibt sie wieder frei, wenn niemand mehr dort ist. `chunks` in `/healthz` ist die Zahl der gerade geladenen
+Chunks, `needLoads` die Zahl der Chunks, die ein Tick für einen Spieler sofort selbst laden musste (sollte 0 bleiben).
 
 Umgebungsvariablen:
 
@@ -137,6 +139,7 @@ Umgebungsvariablen:
 | `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error` |
 | `WORLD_URL` | – | öffentliche Adresse der Welt im Objektspeicher (z. B. `https://jeck-city.nbg1.your-objectstorage.com/`); die Browser laden die Welt dann von dort, der Server prüft beim Start im Hintergrund, ob sie dort liegt (`worldPublished` in `/healthz`). Ohne Angabe liefert der Server die Welt selbst aus (Image mit `WORLD_FILES=full`) |
 | `RESTART_NOTICE_S` | 60 (Entwicklung: 0) | Sekunden Countdown, den Spieler vor einem Neustart sehen (0–600). Bei `SIGTERM` (`docker stop`) kündigt der Server den Neustart an und beendet sich erst danach; ohne Spieler sofort |
+| `NN_ACTIVE` | `players` | `players`: nur die Chunks um die verbundenen Spieler; `all`: alle Chunks ab dem Start, wie vor dem Laden nach Spielern (Vergleiche, Notausgang; braucht etwa 1,7 GB und einige Sekunden Start) |
 | `NN_WEATHER` | `live` | `live`: alle 15 min von Open-Meteo; `off`: kein Abruf, klares Wetter; im Entwicklungsmodus auch ein festes Wetter: `clear`, `cloudy`, `mist`, `fog`, `drizzle`, `rain`, `heavyrain`, `snow` |
 
 Ohne Docker: ein bloßes `npm start` ohne `NODE_ENV=production` startet den Server im Entwicklungsmodus (Teleport, Fliegen, Schreib-Hooks für Tests). In Produktion immer `NODE_ENV=production` setzen; das Docker-Image tut das.

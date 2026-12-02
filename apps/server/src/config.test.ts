@@ -28,6 +28,13 @@ describe('loadConfig', () => {
     expect(() => loadConfig({ NN_JOIN_PER_MIN: 'x' })).toThrow();
   });
 
+  it('NN_ACTIVE: players by default, all as the way back, junk throws', () => {
+    expect(loadConfig({}).active).toBe('players');
+    expect(loadConfig({ NN_ACTIVE: 'players', NODE_ENV: 'production' }).active).toBe('players');
+    expect(loadConfig({ NN_ACTIVE: 'all', NODE_ENV: 'production' }).active).toBe('all');
+    expect(() => loadConfig({ NN_ACTIVE: 'some' })).toThrow(/NN_ACTIVE.*players.*all/);
+  });
+
   it('NN_WEATHER: live by default, off anywhere, presets in dev only, junk throws', () => {
     expect(loadConfig({}).weather).toBe('live');
     expect(loadConfig({ NN_WEATHER: 'off' }).weather).toBe('off');

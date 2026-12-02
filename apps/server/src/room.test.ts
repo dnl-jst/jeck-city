@@ -245,9 +245,22 @@ describe.skipIf(!haveAssets)(haveAssets ? 'nippes room' : `nippes room [SKIPPED:
     (srv.room.clients.find((c) => c.sessionId === r.sessionId)!.ref as unknown as { terminate(): void }).terminate();
   const slotOf = (r: Room) => srv.room.slotOf(r.sessionId)!;
   const teleport = (r: Room, x: number, z: number) => r.send('devTeleport', { x, z });
-  /** Position beside car 0 (right side, 2 m) so that `use` enters it. */
+  /**
+   * The car the tests use: the one nearest the spawn that is not the helicopter, chosen once a player has joined (the
+   * server holds only the chunks around its players).
+   */
+  let car = -1;
+  const testCar = (): number => {
+    if (car >= 0) return car;
+    const sim = srv.room.sim, sp = sim.spawn;
+    const d = (i: number) => Math.hypot(sim.cars.pose(i)!.x - sp.x, sim.cars.pose(i)!.z - sp.z);
+    car = [...sim.cars.ids()].filter((i) => sim.cars.typeOf(i) !== 'heli').sort((a, b) => d(a) - d(b))[0]!;
+    return car;
+  };
+  /** Position beside the test car (right side, 2 m) so that `use` enters it. */
   const besideCar = (side: number) => {
-    const pose = srv.room.sim.cars.vehicle(0)?.pose() ?? srv.room.sim.cars.pose(0)!;
+    const c = testCar();
+    const pose = srv.room.sim.cars.vehicle(c)?.pose() ?? srv.room.sim.cars.pose(c)!;
     const h = headingOf(pose);
     return { pose, h, x: pose.x + Math.cos(h) * side, z: pose.z - Math.sin(h) * side };
   };
@@ -266,27 +279,49 @@ describe.skipIf(!haveAssets)(haveAssets ? 'nippes room' : `nippes room [SKIPPED:
     await leaveAll();
   });
 
-  it('the server holds every tile of the directory', () => {
-    const tiled = srv.room.sim.tiled!;
-    expect(tiled.keys().length).toBe(tiled.dir.chunks.length);
-    expect(tiled.keys().length).toBeGreaterThan(100);
+  /** Whether chunk e's tile has terrain under (x, z) (read from its file; the chunk need not be loaded). */
+  const terrainAt = async (e: { key: string }, x: number, z: number): Promise<boolean> => {
+    const g = (await srv.room.sim.tiled.tile(e.key)).terrain;
+    return g.cols >= 2 && g.rows >= 2 && x >= g.x0 && x <= g.x0 + g.cols - 1 && z >= g.z0 && z <= g.z0 + g.rows - 1;
+  };
+
+  it('the server holds the chunks around its players only, and none once they have gone', async () => {
+    const tiled = srv.room.sim.tiled;
+    const a = await join('Anna');
+    const sp = srv.room.sim.spawn;
+    expect(tiled.ready([sp])).toBe(true);
+    const near = new Set(tiled.dir.near(sp.x, sp.z, 400).map((e) => e.key));
+    expect(tiled.keys().every((k) => near.has(k))).toBe(true);
+    expect(tiled.keys().length).toBeLessThan(40);
+    expect(((await (await fetch(`http://127.0.0.1:${srv.port}/healthz`)).json()) as { chunks: number }).chunks).toBe(tiled.keys().length);
+    void a;
+    await leaveAll();
+    await until(() => tiled.keys().length === 0, 5000);
   });
 
   it('devTeleport to a far chunk puts the figure there on the ground, and its snapshot says so', async () => {
     const a = await join('Anna');
     const wa = watch(a);
     await until(() => !!wa.last);
-    const sp = srv.room.sim.spawn;
+    const sp = srv.room.sim.spawn, tw = srv.room.sim.tiled;
     // a chunk about 2 km from the spawn, with terrain: its middle
-    const far = srv.room.sim.tiled!.dir.chunks.find((e) => Math.hypot(e.ix * 200 + 100 - sp.x, e.iz * 200 + 100 - sp.z) > 2000 && srv.room.sim.tiled!.fields.covers(e.ix * 200 + 100, e.iz * 200 + 100))!;
-    const x = far.ix * 200 + 100, z = far.iz * 200 + 100;
+    let far: { key: string; ix: number; iz: number } | undefined;
+    for (const e of tw.dir.chunks) {
+      if (Math.hypot(e.ix * 200 + 100 - sp.x, e.iz * 200 + 100 - sp.z) > 2000 && (await terrainAt(e, e.ix * 200 + 100, e.iz * 200 + 100))) {
+        far = e;
+        break;
+      }
+    }
+    const x = far!.ix * 200 + 100, z = far!.iz * 200 + 100;
     teleport(a, x, z);
-    await until(() => !!wa.last && Math.hypot(wa.last.own.char.x - x, wa.last.own.char.z - z) < 2, 3000);
+    await until(() => !!wa.last && Math.hypot(wa.last.own.char.x - x, wa.last.own.char.z - z) < 2, 5000);
     await sleep(500);
     const p = srv.room.sim.player(slotOf(a)).pos;
     expect(Math.hypot(p.x - x, p.z - z)).toBeLessThan(2);
-    expect(Math.abs(p.y - srv.room.sim.tiled!.fields.heightAt(x, z))).toBeLessThan(5);
+    expect(Math.abs(p.y - tw.fields.heightAt(x, z))).toBeLessThan(5);
     expect(wa.last!.own.char.grounded).toBe(true);
+    // the spawn's chunks went (2 km away, nobody there)
+    await until(() => !tw.loaded(`${Math.floor(sp.x / 200)}_${Math.floor(sp.z / 200)}`));
     await leaveAll();
   });
 
@@ -294,23 +329,27 @@ describe.skipIf(!haveAssets)(haveAssets ? 'nippes room' : `nippes room [SKIPPED:
     const a = await join('Anna');
     const wa = watch(a);
     await until(() => !!wa.last);
-    const sim = srv.room.sim, tw = sim.tiled!, slot = slotOf(a);
+    const sim = srv.room.sim, tw = sim.tiled, slot = slotOf(a);
     /** Points every 10 m inside a chunk's square. */
     const inside = (e: { ix: number; iz: number }) => {
       const out: { x: number; z: number }[] = [];
       for (let u = 5; u < 200; u += 10) for (let v = 5; v < 200; v += 10) out.push({ x: e.ix * 200 + u, z: e.iz * 200 + v });
       return out;
     };
-    const covered = (p: { x: number; z: number }) => tw.fields.covers(p.x, p.z);
-    const empty = tw.dir.chunks.find((e) => inside(e).every((p) => !covered(p)))!;
-    const clipped = tw.dir.chunks.map(inside).find((ps) => ps.some(covered) && ps.some((p) => !covered(p)))!;
-    expect(empty).toBeDefined();
-    expect(clipped).toBeDefined();
-    const targets = [{ x: 1e6, z: -1e6 }, inside(empty)[200]!, clipped.find((p) => !covered(p))!];
+    let empty: { x: number; z: number }[] | null = null, clippedOut: { x: number; z: number } | null = null;
+    for (const e of tw.dir.chunks) {
+      if (empty && clippedOut) break;
+      const ps = inside(e), cov = await Promise.all(ps.map((p) => terrainAt(e, p.x, p.z)));
+      if (!empty && cov.every((c) => !c)) empty = ps;
+      else if (!clippedOut && cov.some((c) => c) && cov.some((c) => !c)) clippedOut = ps[cov.indexOf(false)]!;
+    }
+    expect(empty).not.toBeNull();
+    expect(clippedOut).not.toBeNull();
+    const targets = [{ x: 1e6, z: -1e6 }, empty![200]!, clippedOut!];
     for (const p of targets) {
       const before = sim.player(slot).pos;
       teleport(a, p.x, p.z);
-      await sleep(150);
+      await sleep(800); // (the target's chunks are loaded first, then the spot is checked)
       expect(sim.hasPlayer(slot)).toBe(true);
       const now = sim.player(slot).pos;
       expect(Math.hypot(now.x - before.x, now.z - before.z)).toBeLessThan(0.5);
@@ -323,7 +362,7 @@ describe.skipIf(!haveAssets)(haveAssets ? 'nippes room' : `nippes room [SKIPPED:
     teleport(a, sp.x + 3, sp.z);
     await until(() => Math.hypot(sim.player(slot).pos.x - sp.x - 3, sim.player(slot).pos.z - sp.z) < 1);
     await leaveAll();
-  });
+  }, 30_000);
 
   it('enter is exclusive', async () => {
     const a = await join('Anna'), b = await join('Bert');
@@ -339,7 +378,7 @@ describe.skipIf(!haveAssets)(haveAssets ? 'nippes room' : `nippes room [SKIPPED:
     pb.stop();
     const modes = [slotOf(a), slotOf(b)].map((s) => srv.room.sim.player(s).mode);
     expect(modes.filter((m) => m === 'drive')).toHaveLength(1);
-    expect(srv.room.sim.cars.driverOf(0)).not.toBeNull();
+    expect(srv.room.sim.cars.driverOf(testCar())).not.toBeNull();
     await leaveAll();
   });
 
@@ -348,7 +387,7 @@ describe.skipIf(!haveAssets)(haveAssets ? 'nippes room' : `nippes room [SKIPPED:
    * and the points 1 m left/right of it.
    */
   const lonelyBike = () => {
-    const sim = srv.room.sim, sp = sim.bikes.pose(0)!;
+    const sim = srv.room.sim, sp = sim.spawn;
     let best = -1, bestD = Infinity;
     for (const i of sim.bikes.ids()) {
       const b = sim.bikes.pose(i)!;
@@ -421,8 +460,8 @@ describe.skipIf(!haveAssets)(haveAssets ? 'nippes room' : `nippes room [SKIPPED:
     pa.press();
     await until(() => srv.room.sim.player(slotOf(a)).mode === 'drive');
     // B stands 12 m ahead of the car
-    const car = srv.room.sim.cars.vehicle(0)!.pose();
-    teleport(b, car.x + Math.sin(h) * 12, car.z + Math.cos(h) * 12);
+    const carPose = srv.room.sim.cars.vehicle(testCar())!.pose();
+    teleport(b, carPose.x + Math.sin(h) * 12, carPose.z + Math.cos(h) * 12);
     pa.input = { ...NEUTRAL_INPUT(0), forward: 1 };
     await until(() => wb.events.some((e) => e.t === 'knock'), 8000);
     pa.input = { ...NEUTRAL_INPUT(0), brake: true }; // stop before running him over again
@@ -449,15 +488,15 @@ describe.skipIf(!haveAssets)(haveAssets ? 'nippes room' : `nippes room [SKIPPED:
     hardClose(a);
     await sleep(1200);
     expect(srv.room.sim.player(slot).mode).toBe('drive');
-    expect(srv.room.sim.cars.driverOf(0)).toBe(slot);
+    expect(srv.room.sim.cars.driverOf(testCar())).toBe(slot);
     const a2 = await client().reconnect(token);
     open.push(a2);
     const w = watch(a2);
     await until(() => !!w.last);
     expect(slotOf(a2)).toBe(slot);
     expect(w.last!.own.mode).toBe(1);
-    expect(w.last!.own.carId).toBe(0);
-    expect(srv.room.sim.cars.driverOf(0)).toBe(slot);
+    expect(w.last!.own.carId).toBe(testCar());
+    expect(srv.room.sim.cars.driverOf(testCar())).toBe(slot);
     await leaveAll();
   }, 20_000);
 
@@ -476,7 +515,7 @@ describe.skipIf(!haveAssets)(haveAssets ? 'nippes room' : `nippes room [SKIPPED:
     await sleep(1500);
     expect(srv.room.sim.hasPlayer(slot)).toBe(true);
     await until(() => !srv.room.sim.hasPlayer(slot), 5000);
-    expect(srv.room.sim.cars.driverOf(0)).toBeNull();
+    expect(srv.room.sim.cars.driverOf(testCar())).toBeNull();
     await until(() => srv.room.clients.length === 0);
   }, 20_000);
 
@@ -536,11 +575,11 @@ describe.skipIf(!haveAssets)(haveAssets ? 'nippes room' : `nippes room [SKIPPED:
       return got;
     };
     const slotOf = (r: Room) => srv.room.slotOf(r.sessionId)!;
-    /** Moves B to `dx` metres east of A; returns the real distance between the two. */
-    const placeB = (a: Room, b: Room, dx: number): number => {
+    /** Moves B to `dx` metres east of A (a dev teleport: the ground there is loaded first); returns the real distance between the two. */
+    const placeB = async (a: Room, b: Room, dx: number): Promise<number> => {
       const pa = srv.room.sim.player(slotOf(a)).pos;
-      srv.room.sim.removePlayer(slotOf(b));
-      srv.room.sim.addPlayer(slotOf(b), { x: pa.x + dx, z: pa.z });
+      b.send('devTeleport', { x: pa.x + dx, z: pa.z });
+      await until(() => Math.hypot(srv.room.sim.player(slotOf(b)).pos.x - pa.x - dx, srv.room.sim.player(slotOf(b)).pos.z - pa.z) < 1);
       const pb = srv.room.sim.player(slotOf(b)).pos;
       return Math.hypot(pb.x - pa.x, pb.z - pa.z);
     };
@@ -561,7 +600,7 @@ describe.skipIf(!haveAssets)(haveAssets ? 'nippes room' : `nippes room [SKIPPED:
       const a = await join('Anna');
       const b = await join('Bert');
       const ga = collect(a), gb = collect(b);
-      expect(placeB(a, b, 200)).toBeGreaterThan(100);
+      expect(await placeB(a, b, 200)).toBeGreaterThan(100);
       a.send('chat', { c: 's', t: 'psst' });
       await until(() => ga.length === 2);
       expect(ga[0]).toMatchObject({ c: 's', t: 'psst' });
@@ -569,7 +608,7 @@ describe.skipIf(!haveAssets)(haveAssets ? 'nippes room' : `nippes room [SKIPPED:
       await sleep(200);
       expect(gb).toEqual([]);
 
-      expect(placeB(a, b, 10)).toBeLessThan(50);
+      expect(await placeB(a, b, 10)).toBeLessThan(50);
       a.send('chat', { c: 's', t: 'hi' });
       await until(() => gb.length === 1 && ga.length === 3);
       expect(gb[0]).toMatchObject({ c: 's', name: 'Anna', t: 'hi' });
@@ -582,7 +621,7 @@ describe.skipIf(!haveAssets)(haveAssets ? 'nippes room' : `nippes room [SKIPPED:
       const a = await join('Anna');
       const b = await join('Bert');
       const ga = collect(a);
-      expect(placeB(a, b, 10)).toBeLessThan(50);
+      expect(await placeB(a, b, 10)).toBeLessThan(50);
       // B's seat is away (as after a dropped connection, inside the reconnect window)
       (srv.room as unknown as { seats: Map<string, { away: boolean }> }).seats.get(b.sessionId)!.away = true;
       a.send('chat', { c: 's', t: 'hallo?' });

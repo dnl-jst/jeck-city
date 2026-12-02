@@ -40,6 +40,11 @@ export type Config = {
   worldUrl: string | null;
   /** Seconds between the restart notice to the players and the shutdown; RESTART_NOTICE_S, 60 in production, 0 in dev. */
   restartNoticeS: number;
+  /**
+   * Which chunks the server holds: 'players' (default) those around the connected players, loaded as they move;
+   * 'all' every chunk from the start, as before (comparisons, and a way back); NN_ACTIVE.
+   */
+  active: 'players' | 'all';
 };
 
 type Env = Record<string, string | undefined>;
@@ -108,6 +113,13 @@ function parseWorldUrl(raw: string | undefined): string | null {
   return `${url.replace(/\/+$/, '')}/`;
 }
 
+/** NN_ACTIVE = players (default) | all. */
+function parseActive(raw: string | undefined): 'players' | 'all' {
+  if (!raw || raw === 'players') return 'players';
+  if (raw === 'all') return 'all';
+  throw new Error(`NN_ACTIVE must be players or all, got "${raw}"`);
+}
+
 /** Server configuration from environment variables; `overrides` (tests) win over the environment. */
 export function loadConfig(env: Env = process.env, overrides: Partial<Config> = {}): Config {
   const logLevel = (env.LOG_LEVEL || 'info') as LogLevel;
@@ -127,6 +139,7 @@ export function loadConfig(env: Env = process.env, overrides: Partial<Config> = 
     weather: parseWeather(env.NN_WEATHER, dev),
     worldUrl: parseWorldUrl(env.WORLD_URL),
     restartNoticeS: intEnv(env, 'RESTART_NOTICE_S', dev ? 0 : 60, 0, 600),
+    active: parseActive(env.NN_ACTIVE),
     ...overrides,
   };
 }

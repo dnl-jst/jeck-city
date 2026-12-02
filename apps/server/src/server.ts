@@ -19,8 +19,9 @@ export type RunningServer = { port: number; room: NippesRoom; stop(): Promise<vo
 
 /**
  * Checks the tile world against index.json, starts Colyseus on cfg.port (0 = any free port) and creates the one
- * 'nippes' room, which loads every tile (in time slices: /healthz answers meanwhile). A start that fails while loading
- * shuts the server down again. Until the room exists /healthz answers 503 with `loading: true`.
+ * 'nippes' room, which loads the tiles around its players as they come (cfg.active 'players'), or every tile now ('all',
+ * in time slices: /healthz answers meanwhile). A start that fails while loading shuts the server down again. Until the
+ * room exists /healthz answers 503 with `loading: true`.
  * `wrapTiles` (tests): wraps the checked tile source (a slow disk).
  * `exitOnShutdown` (main): SIGINT/SIGTERM announce a restart (cfg.restartNoticeS ahead), then shut the server down
  * gracefully and end the process; a second signal shuts down at once (see restartOnSignal).
@@ -71,7 +72,7 @@ export async function startServer(cfg: Config, opts: { exitOnShutdown?: boolean;
       // while the world loads (no room yet) 503: listening, but nobody can join
       app.get('/healthz', (_req: unknown, res: { status(code: number): { json(b: unknown): void }; json(b: unknown): void }) => {
         if (room) return res.json({ ...room.health(), worldPublished });
-        res.status(503).json({ players: 0, tickP95Ms: 0, dropped: 0, version: SERVER_VERSION, worldHash: hash, worldPublished, loading: true });
+        res.status(503).json({ players: 0, tickP95Ms: 0, dropped: 0, chunks: 0, version: SERVER_VERSION, worldHash: hash, worldPublished, loading: true });
       });
       app.get('/config.json', (_req: unknown, res: { setHeader(k: string, v: string): void; json(b: unknown): void }) => {
         res.setHeader('Cache-Control', 'no-cache');
