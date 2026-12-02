@@ -24,6 +24,8 @@ class Disk implements TileSource {
   reads: string[] = [];
   readsNow: string[] = [];
   readonly hold = new Set<string>();
+  /** Keys whose reads (load or loadNow) fail this many more times (Infinity: never load). */
+  readonly failing = new Map<string, number>();
   private queue: { key: string; due: number; done: (t: SimTile) => void }[] = [];
   private ticks = 0;
   private readonly byKey: Map<string, SimTile>;
@@ -32,11 +34,19 @@ class Disk implements TileSource {
   }
   load(key: string): Promise<SimTile> {
     this.reads.push(key);
+    if (this.fails(key)) return Promise.reject(new Error(`EIO ${key}`));
     return new Promise((done) => this.queue.push({ key, due: this.ticks + this.delay, done }));
   }
   loadNow(key: string): SimTile {
     this.readsNow.push(key);
+    if (this.fails(key)) throw new Error(`EIO ${key}`);
     return this.byKey.get(key)!;
+  }
+  private fails(key: string): boolean {
+    const n = this.failing.get(key) ?? 0;
+    if (n <= 0) return false;
+    this.failing.set(key, n - 1);
+    return true;
   }
   /** One tick passed: answers what is due and not held. */
   tick(): void {
@@ -203,6 +213,37 @@ describe('WorldSim as the server loads it (paced, active players)', () => {
     expect(sim.cars.pose(car)).toEqual(sim.cars.homePose(car));
   }, 60_000);
 
+  test('reset timers: a car displaced across an unload and a reload of its chunk keeps its timer; one that went home and is displaced anew starts fresh', async () => {
+    const s = await server();
+    const { sim, w } = s;
+    const car = w.ids.car(2), by = { x: 1380, z: 10 };
+    await join(s, 1);
+    const visit = async (act: () => void = () => {}) => {
+      await join(s, 2, by);
+      act();
+      for (let i = 0; i < 30; i++) await tick(s);
+      sim.removePlayer(2);
+      for (let i = 0; i < 120; i++) await tick(s); // (7_0 dropped)
+      expect(sim.tiled.loaded('7_0')).toBe(false);
+    };
+    const moved = () => { const c = sim.cars.pose(car) ?? sim.cars.homePose(car)!; sim.cars.place(car, { ...c, x: c.x - 3 }); };
+    const wait = async (s0: number) => { sim.advanceIdleTicks(s0 * TICK_HZ); for (let i = 0; i < 2 * TICK_HZ; i++) await tick(s); };
+    await visit(moved); // t = 0: displaced
+    await wait(300);
+    await visit(); // t ≈ 300 s: its chunk loaded and dropped again, the car still displaced
+    expect(sim.cars.isMoved(car)).toBe(true);
+    await wait(250); // t ≈ 550 s: not yet
+    expect(sim.cars.has(car)).toBe(true);
+    await wait(60); // t ≈ 610 s: 600 s after it was displaced, not after the reload
+    expect(sim.cars.has(car)).toBe(false);
+    // home now; displaced anew: a fresh 600 s
+    await visit(moved);
+    await wait(500);
+    expect(sim.cars.has(car)).toBe(true);
+    await wait(110);
+    expect(sim.cars.has(car)).toBe(false);
+  }, 60_000);
+
   test('a helicopter at 38 m/s for 60 s never flies over ground that is not loaded, and its need ring is never loaded inside a tick', async () => {
     const s = await server(30); // a slow disk: half a second per tile
     const { sim, w } = s;
@@ -259,6 +300,77 @@ describe('WorldSim as the server loads it (paced, active players)', () => {
     }
     expect(sim.player(1).pos.x).toBeGreaterThan(1650);
     expect(bodies).toBeGreaterThanOrEqual(15); // (every bike along the line got a body on the way)
+  }, 120_000);
+
+  test('a tile that fails 6 times (the want ring met the first ones): the player whose ring needs it is held (no step, no fall, inputs ignored) while the other plays on; retried on the backoff, released the tick it is there', async () => {
+    const s = await server();
+    const { sim } = s;
+    sim.tiled.now = () => (sim.tick * 1000) / TICK_HZ; // (the backoff in simulated time)
+    for (const k of ['2_0', '2_-1']) s.disk.failing.set(k, 6); // (at 0, 1, 4, 14, 24, 34 s; loads at 44 s)
+    await join(s, 1);
+    await join(s, 2, { x: 150, z: 0 });
+    const east = { ...N, forward: 1, run: true, yaw: Math.PI / 2 };
+    const failed: string[] = [];
+    sim.tiled.onFail = (k) => failed.push(k);
+    let heldAt: { x: number; y: number; z: number } | null = null, heldTicks = 0, released = -1;
+    const p1 = sim.player(1).pos;
+    for (let t = 0; t < 60 * TICK_HZ && released < 0; t++) {
+      await tick(s, new Map([[1, { ...N, forward: 1 }], [2, { ...east, use: t % 30 === 0, jump: t % 45 === 0 }]]));
+      const p = sim.player(2).pos;
+      if (sim.isHeld(2)) {
+        heldAt ??= p;
+        heldTicks++;
+        expect(Math.hypot(p.x - heldAt.x, p.y - heldAt.y, p.z - heldAt.z), `tick ${t}`).toBeLessThan(1e-6);
+        expect(sim.player(2).mode).toBe('walk');
+        expect(sim.tiled.failing()).toBeGreaterThan(0);
+      } else if (heldAt) released = t;
+      expect(sim.tiled.fields.covers(p.x, p.z)).toBe(true);
+    }
+    expect(heldAt).not.toBeNull();
+    expect(heldAt!.x).toBeGreaterThan(230); // (at the edge of its ring: 160 m short of the missing chunk)
+    expect(released).toBeGreaterThan(0);
+    expect(sim.tiled.loaded('2_0') && sim.tiled.loaded('2_-1')).toBe(true);
+    expect(sim.tiled.failing()).toBe(0);
+    // the backoff (1, 3, 10, 10 … s), not a read per tick: 6 failures and the read that worked
+    expect(heldTicks / TICK_HZ).toBeGreaterThan(10);
+    expect(s.disk.readsNow.filter((k) => k === '2_0').length + s.disk.reads.filter((k) => k === '2_0').length).toBe(7);
+    expect(failed.sort()).toEqual(['2_-1', '2_0']); // (once per failure period)
+    // player 1 played on meanwhile
+    expect(Math.hypot(sim.player(1).pos.x - p1.x, sim.player(1).pos.z - p1.z)).toBeGreaterThan(20);
+    // and player 2 walks on
+    const x = sim.player(2).pos.x;
+    for (let t = 0; t < 60; t++) await tick(s, new Map([[2, east]]));
+    expect(sim.player(2).pos.x).toBeGreaterThan(x + 2);
+  }, 120_000);
+
+  test('a tile that never loads: the player stays held and safe; a driver\'s car is held too and runs on afterwards', async () => {
+    const s = await server();
+    const { sim, w } = s;
+    sim.tiled.now = () => (sim.tick * 1000) / TICK_HZ;
+    s.disk.failing.set('5_0', Infinity); // (x 1000 … 1200: needed once the car is west of x = 1360)
+    await join(s, 1, { x: 1400, z: 2.5 }); // (beside car 2, which faces −x)
+    await tick(s, new Map([[1, USE]]));
+    expect(sim.player(1).carId).toBe(w.ids.car(2));
+    for (let i = 0; i < 400; i++) await tick(s); // (engine)
+    let heldAt: { x: number; y: number; z: number } | null = null;
+    for (let t = 0; t < 40 * TICK_HZ; t++) {
+      await tick(s, new Map([[1, { ...N, forward: 1 }]]));
+      const p = sim.player(1).pos;
+      if (sim.isHeld(1)) {
+        heldAt ??= p;
+        expect(Math.hypot(p.x - heldAt.x, p.y - heldAt.y, p.z - heldAt.z), `tick ${t}`).toBeLessThan(1e-3);
+      } else expect(heldAt, `released at tick ${t}`).toBeNull();
+    }
+    expect(heldAt).not.toBeNull();
+    expect(sim.tiled.failing()).toBe(1);
+    expect(sim.player(1).mode).toBe('drive');
+    // the ground comes: the car drives on
+    s.disk.failing.delete('5_0');
+    for (let t = 0; t < 20 * TICK_HZ && sim.isHeld(1); t++) await tick(s, new Map([[1, { ...N, forward: 1 }]]));
+    expect(sim.isHeld(1)).toBe(false);
+    const x = sim.player(1).pos.x;
+    for (let t = 0; t < 120; t++) await tick(s, new Map([[1, { ...N, forward: 1 }]]));
+    expect(Math.abs(sim.player(1).pos.x - x) + Math.abs(sim.player(1).pos.z - heldAt!.z)).toBeGreaterThan(1);
   }, 120_000);
 
   test('a player whose need ring is not there (no want ring ahead: a disk that never answers) gets it inside the tick, read at once', async () => {

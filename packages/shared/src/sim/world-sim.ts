@@ -160,6 +160,11 @@ export class WorldSim {
    * tick its next input will be applied in (setTransitTick), so the train a player stands in is where the server has it.
    */
   private transitAt: number | null = null;
+  /**
+   * Players held (paced updateAround): their need ring misses a chunk that failed to load. They are not stepped
+   * (inputs ignored, figure and vehicle frozen) until it is there; they stay in the game and in the snapshots.
+   */
+  private readonly held = new Set<PlayerId>();
   /** The cars and bikes the last correction (replay) needed but this sim does not hold (see missing). */
   private lacking: { cars: number[]; bikes: number[] } = { cars: [], bikes: [] };
 
@@ -292,6 +297,37 @@ export class WorldSim {
     const foci = this.foci === 'players' ? [] : this.foci, players = this.playerPoints();
     // paced (the server, every tick): the players' need rings complete now, the rest within budgetMs (TiledWorld's Pace)
     this.tiled.update([...players, ...foci, ...points], budgetMs, paced ? { urgent: players } : undefined);
+    if (paced) this.holdUnready();
+  }
+
+  /** Whether player `id` is held: its surroundings are not complete (a tile failed), so it is not stepped (see held). */
+  isHeld(id: PlayerId): boolean {
+    return this.held.has(id);
+  }
+
+  /** Holds the players whose need ring misses one of TiledWorld.unready()'s chunks, releases the others. */
+  private holdUnready(): void {
+    const missing = this.tiled.unready(), now = new Set<PlayerId>();
+    if (missing.length > 0) {
+      const gone = new Set(missing);
+      for (const [id, pl] of this.list) if (this.tiled.active.plan([this.whereIs(pl)]).need.some((k) => gone.has(k))) now.add(id);
+    }
+    for (const id of [...this.held]) if (!now.has(id)) this.freeze(id, false);
+    for (const id of now) if (!this.held.has(id)) this.freeze(id, true);
+  }
+
+  /** Holds (on) or releases player `id`; a car they drive is locked where it is meanwhile (no gravity into missing ground). */
+  private freeze(id: PlayerId, on: boolean): void {
+    if (on) this.held.add(id);
+    else this.held.delete(id);
+    const pl = this.list.get(id), v = pl && pl.car !== null ? this.cars.vehicle(pl.car) : null;
+    if (!v) return;
+    v.chassis.lockTranslations(on, true);
+    v.chassis.lockRotations(on, true);
+    if (on) {
+      v.chassis.setLinvel({ x: 0, y: 0, z: 0 }, true);
+      v.chassis.setAngvel({ x: 0, y: 0, z: 0 }, true);
+    }
   }
 
   /**
@@ -332,6 +368,16 @@ export class WorldSim {
   }
 
   /**
+   * Where addPlayer(id) without a spot would put a figure now: the first free spot near the manifest spawn (up to
+   * SPAWN_MAX_DIST from it, see findSpawn). The ground around the manifest spawn must be loaded; the ring around the spot
+   * may need more (the server waits for it before it adds the player).
+   */
+  spawnSpot(): XZ {
+    const p = findSpawn(this.pw, { spawn: this.spawn }, this.ground, (x, z) => this.spawnTaken(x, z));
+    return { x: p.x, z: p.z };
+  }
+
+  /**
    * Whether addPlayer(id, {x, z}) can put a figure there: the chunks around it are loaded and terrain lies under it
    * (outside the directory, in a chunk beyond the terrain (0 × 0) or on a clipped tile's missing part there is none).
    */
@@ -343,6 +389,7 @@ export class WorldSim {
   removePlayer(id: PlayerId): void {
     const pl = this.list.get(id);
     if (!pl) return;
+    if (this.held.has(id)) this.freeze(id, false); // (its car is not left locked)
     if (pl.car !== null) this.leaveCar(pl.car);
     if (pl.pass) this.cars.stand(pl.pass.car, pl.pass.seat);
     if (pl.bike !== null) this.bikes.dismount(pl.bike, pl.ridden!); // the bike rolls out where it is
@@ -401,14 +448,14 @@ export class WorldSim {
     separatePeople(this);
     if (this.tick % RESET_CHECK_EVERY === 0) this.resets.update(this);
 
-    for (const [id, pl, input] of order) this.useEdge(id, pl, input, ev);
+    for (const [id, pl, input] of order) if (!this.held.has(id)) this.useEdge(id, pl, input, ev);
     for (const i of [...this.ignitions.keys()].sort((a, b) => a - b)) {
       const ign = this.ignitions.get(i)!;
       for (const e of ign.update()) ev.push({ t: 'ignition', car: i, e });
       // (an ignition that is off holds nothing: the car gets a fresh one when asked for again)
       if (ign.state === 'off' && !this.cars.occupied(i)) this.ignitions.delete(i);
     }
-    for (const [id, pl, input] of order) this.applyInput(id, pl, input, ev);
+    for (const [id, pl, input] of order) if (!this.held.has(id)) this.applyInput(id, pl, input, ev);
 
     if (this.tick % PROXIMITY_EVERY === 0) {
       const foci = this.focusPoints();
@@ -420,7 +467,7 @@ export class WorldSim {
     if (this.transitAt !== null) this.transitAt++;
     this.cars.sync();
     this.bikes.sync();
-    for (const pl of this.list.values()) if (pl.car === null && pl.bike === null && !pl.pass) this.turnFacing(pl);
+    for (const [id, pl] of this.list) if (pl.car === null && pl.bike === null && !pl.pass && !this.held.has(id)) this.turnFacing(pl);
     for (const i of this.props.takeFallen()) ev.push({ t: 'lamp', i });
     this.tick++;
     return ev;
