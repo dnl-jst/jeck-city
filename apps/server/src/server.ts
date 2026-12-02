@@ -72,7 +72,7 @@ export async function startServer(cfg: Config, opts: { exitOnShutdown?: boolean;
       // while the world loads (no room yet) 503: listening, but nobody can join
       app.get('/healthz', (_req: unknown, res: { status(code: number): { json(b: unknown): void }; json(b: unknown): void }) => {
         if (room) return res.json({ ...room.health(), worldPublished });
-        res.status(503).json({ players: 0, tickP95Ms: 0, dropped: 0, chunks: 0, version: SERVER_VERSION, worldHash: hash, worldPublished, loading: true });
+        res.status(503).json({ players: 0, tickP95Ms: 0, tickMaxMs: 0, dropped: 0, chunks: 0, version: SERVER_VERSION, worldHash: hash, worldPublished, loading: true });
       });
       app.get('/config.json', (_req: unknown, res: { setHeader(k: string, v: string): void; json(b: unknown): void }) => {
         res.setHeader('Cache-Control', 'no-cache');
