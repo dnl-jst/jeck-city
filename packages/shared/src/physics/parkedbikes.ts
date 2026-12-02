@@ -601,7 +601,7 @@ export class ParkedBikes {
       this.resting.add(id);
     } else this.resting.delete(id);
     const b = world.createRigidBody(desc);
-    if (rest) restAt(this.pw, b.handle, () => { if (this.resting.has(id) && this.bodies.get(id) === b) this.wake(id, b); });
+    if (rest) restAt(this.pw, b.handle, () => { if (this.resting.has(id) && this.bodies.get(id) === b) this.wake(id, b); }, p);
     world.createCollider(this.collider(id), b);
     this.bodies.set(id, b);
     this.byHandle.set(b.handle, id);
