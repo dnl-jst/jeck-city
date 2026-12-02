@@ -288,7 +288,7 @@ export class CarPool {
       v.chassis.lockRotations(true, false);
       this.resting.add(i);
       const h = v.chassis.handle;
-      restAt(this.pw, h, () => { if (this.resting.has(i) && this.vehicles.get(i)?.chassis.handle === h) this.wake(i); }, s);
+      restAt(this.pw, h, () => { if (this.resting.has(i) && this.vehicles.get(i)?.chassis.handle === h) this.wake(i); });
     }
     return v;
   }

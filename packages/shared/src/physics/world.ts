@@ -1,6 +1,5 @@
 import RAPIER from '@dimforge/rapier3d-compat';
 import type { TerrainGrid } from '../assets/terrain';
-import { SpatialGrid } from '../world/grid';
 import { TUNING } from './tuning';
 
 // The collision preparation lives in world/prepare.ts; kept importable from here.
@@ -182,10 +181,8 @@ function skipSoftBodyRemap(world: RAPIER.World): void {
 /** Hears of rigid bodies changed from outside a step: see watchBodies. */
 export type BodyWatcher = { touched(handle: number): void; removed?(handle: number): void };
 
-/** Per world: the bodies at rest (see restAt), by handle, with what wakes each, and where they are (they do not move). */
-const RESTING = new WeakMap<PhysicsWorld, { wake: Map<number, () => void>; grid: SpatialGrid<number> }>();
-/** m: a mover looks for bodies at rest only with one this near (x/z): more than any mover's half size plus its step. */
-const REST_LOOK = 40;
+/** Per world: the bodies at rest (see restAt), by handle, with what wakes each. */
+const RESTING = new WeakMap<PhysicsWorld, Map<number, () => void>>();
 
 /**
  * Registers body `handle` as one at rest: made for a parked car or bike because someone came near, locked by its pool
@@ -196,18 +193,16 @@ const REST_LOOK = 40;
  * not wake each other (cars and bikes parked close, overlapping in the tiles). The pool calls unrest when it unlocks or
  * removes the body.
  */
-export function restAt(pw: PhysicsWorld, handle: number, wake: () => void, at: { x: number; z: number }): void {
-  let r = RESTING.get(pw);
-  if (!r) {
-    const { wake: map, grid } = (r = { wake: new Map<number, () => void>(), grid: new SpatialGrid<number>(32) });
-    RESTING.set(pw, r);
+export function restAt(pw: PhysicsWorld, handle: number, wake: () => void): void {
+  let m = RESTING.get(pw);
+  if (!m) {
+    const map = (m = new Map());
+    RESTING.set(pw, map);
     onBeforeStep(pw, () => {
       if (map.size === 0) return;
       const due: number[] = [];
       pw.world.forEachActiveRigidBody((b) => {
         if (b.isFixed() || map.has(b.handle)) return;
-        const t = b.translation();
-        if (grid.near(t.x, t.z, REST_LOOK).length === 0) return; // (most movers: nothing at rest anywhere near)
         const box = boxOf(b), v = b.linvel(), m = 2 * TUNING.world.dt * Math.hypot(v.x, v.y, v.z) + 0.3;
         const centre = { x: (box.x0 + box.x1) / 2, y: (box.y0 + box.y1) / 2, z: (box.z0 + box.z1) / 2 };
         const half = { x: (box.x1 - box.x0) / 2 + m, y: (box.y1 - box.y0) / 2 + m, z: (box.z1 - box.z0) / 2 + m };
@@ -220,15 +215,12 @@ export function restAt(pw: PhysicsWorld, handle: number, wake: () => void, at: {
       for (const h of due) map.get(h)?.();
     });
   }
-  r.wake.set(handle, wake);
-  r.grid.set(handle, at.x, at.z);
+  m.set(handle, wake);
 }
 
 /** Body `handle` is no longer at rest (unlocked or removed; see restAt). */
 export function unrest(pw: PhysicsWorld, handle: number): void {
-  const r = RESTING.get(pw);
-  r?.wake.delete(handle);
-  r?.grid.delete(handle);
+  RESTING.get(pw)?.delete(handle);
 }
 
 /**

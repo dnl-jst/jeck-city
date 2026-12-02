@@ -8,7 +8,7 @@ describe('bodies at rest (restAt)', () => {
     const rest = w.createRigidBody(R.RigidBodyDesc.dynamic().setTranslation(0, 1, 0).lockTranslations().lockRotations());
     w.createCollider(R.ColliderDesc.cuboid(0.3, 0.5, 1), rest);
     let woken = 0;
-    restAt(pw, rest.handle, () => { woken++; unrest(pw, rest.handle); }, { x: 0, z: 0 });
+    restAt(pw, rest.handle, () => { woken++; unrest(pw, rest.handle); });
     // a train section 20 m long and 0.2 m thick, moving under it, 8 m down
     const train = w.createRigidBody(R.RigidBodyDesc.kinematicVelocityBased().setTranslation(-30, -7, 0).setLinvel(15, 0, 0));
     w.createCollider(R.ColliderDesc.cuboid(10, 0.1, 1.5), train);
