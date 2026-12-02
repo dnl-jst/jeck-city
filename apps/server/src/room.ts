@@ -179,10 +179,13 @@ export abstract class NippesRoom extends Room<{ state: NippesState }> {
     const releases = [await this.holdGround(this.sim.spawn)];
     try {
       // and around the spot the figure will be put on (up to SPAWN_MAX_DIST from the spawn: its ring can need more)
-      for (let spot = this.sim.spawnSpot(); !this.sim.tiled.ready([spot]); spot = this.sim.spawnSpot()) {
+      let spot = this.sim.spawnSpot();
+      while (!this.sim.tiled.ready([spot])) {
         releases.push(await this.holdGround(spot));
+        spot = this.sim.spawnSpot();
       }
-      this.seatAt(client, auth);
+      // (exactly the spot whose ring was awaited: placed there, not looked for again)
+      this.seatAt(client, auth, spot);
     } finally {
       for (const r of releases) r();
     }
@@ -201,15 +204,15 @@ export abstract class NippesRoom extends Room<{ state: NippesState }> {
     return () => this.pending.delete(held);
   }
 
-  /** A slot, a figure at the spawn and the seat for a client that joined (the ground there is loaded). */
-  private seatAt(client: Client, auth: Auth): void {
+  /** A slot, a figure at `spot` (WorldSim.spawnSpot, its ground loaded) and the seat for a client that joined. */
+  private seatAt(client: Client, auth: Auth, spot: { x: number; z: number }): void {
     const used = new Set([...this.seats.values()].map((s) => s.slot));
     let slot = 0;
     while (used.has(slot)) slot++;
     if (slot >= this.deps.cfg.maxPlayers) throw new ServerError(503, 'full');
     const name = dedupeName(auth.name, [...this.seats.values()].map((s) => s.name));
 
-    this.sim.addPlayer(slot);
+    this.sim.addPlayer(slot, spot);
     const lag = this.deps.cfg.fakeLag;
     const seat: Seat = {
       slot, name, ipHash: auth.ipHash, queue: new InputQueue(this.sim.player(slot).yaw), kicked: false, client,
