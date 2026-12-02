@@ -310,3 +310,163 @@ describe('TiledWorld', () => {
     pw.world.free();
   });
 });
+
+/** memorySource plus loadNow (the server's disk read inside a tick), counting both. */
+function diskLike(tiles: SimTile[], hold?: Set<string>): TileSource & { async: string[]; now: string[] } {
+  const ok = memorySource(tiles), byKey = new Map(tiles.map((t) => [`${t.ix}_${t.iz}`, t]));
+  const src = {
+    async: [] as string[], now: [] as string[],
+    load: (k: string) => {
+      src.async.push(k);
+      // a held key never arrives by itself (a slow disk)
+      return hold?.has(k) ? new Promise<SimTile>(() => {}) : ok.load(k);
+    },
+    loadNow: (k: string) => {
+      src.now.push(k);
+      const t = byKey.get(k);
+      if (!t) throw new ChunkUnavailable(k, `sim tile ${k}: not in the source`);
+      return t;
+    },
+  };
+  return src;
+}
+
+/** A clock that moves 1 ms each time it is read: a paced update with budget b then does b − 1 units of work. */
+function tickingClock(tw: TiledWorld): void {
+  let ms = 0;
+  tw.now = () => ++ms;
+}
+
+describe('TiledWorld, paced update (the server, every tick)', () => {
+  const P = { x: 100, z: 100 }; // need: the 3 × 3 chunks around 0_0; want (230–260 m): none on the synthetic terrain
+  const Q = { x: -300, z: 100 }; // need −2_* and −1_*; 0_* are 300 m (beyond want), 1_* 500 m (beyond drop)
+
+  test('an urgent point\'s need chunks are there after the call, read through loadNow when their tile has not arrived', async () => {
+    const src = diskLike(synthWorld().tiles);
+    const { pw, tw } = await world(() => src);
+    tw.update([P], 0, { urgent: [P] });
+    expect(tw.ready([P])).toBe(true);
+    expect(src.now.sort()).toEqual(['-1_-1', '-1_0', '-1_1', '0_-1', '0_0', '0_1', '1_-1', '1_0', '1_1']);
+    expect(tw.stats).toEqual({ syncReads: 9, needBuilds: 9 });
+    // a point that is not urgent (a join or teleport target): its need chunks are fetched, not read inside the call
+    tw.update([P, Q], 0, { urgent: [P] });
+    expect(src.now.length).toBe(9);
+    expect(src.async).toEqual(expect.arrayContaining(['-2_0', '-2_1', '-2_-1']));
+    expect(tw.loaded('-2_0')).toBe(false);
+    pw.world.free();
+  });
+
+  test('chunks that are not urgent are built a piece at a time within the budget: invisible until complete, then whole', async () => {
+    const src = diskLike(synthWorld().tiles);
+    const { pw, tw, tiles, events } = await world(() => src);
+    tickingClock(tw);
+    const start = colliders(pw);
+    tw.update([Q], 2, { urgent: [] }); // (starts the fetches)
+    await tw.settled();
+    const t = tiles.find((x) => x.ix === -1 && x.iz === 0)!;
+    let calls = 0;
+    while (!tw.ready([Q]) && calls < 1000) {
+      tw.update([Q], 2, { urgent: [] }); // one unit of work per call
+      calls++;
+      pw.step();
+      // a chunk under construction has no field and no collider that a ray or a body could meet
+      if (!tw.loaded('-1_0')) expect(rayDown(pw, -150.3, 50.7)).toBeNull();
+    }
+    const pieces = tiles.filter((x) => x.ix <= -1).reduce((n, x) => n + x.pieces.length, 0);
+    // one call per piece and one per chunk's completion (field, walls, objects)
+    expect(calls).toBe(pieces + 6);
+    expect(events.sort()).toEqual(['add -1_-1', 'add -1_0', 'add -1_1', 'add -2_-1', 'add -2_0', 'add -2_1']);
+    expect(rayDown(pw, -150.3, 50.7)).not.toBeNull();
+    expect(t.pieces.length).toBeGreaterThan(1);
+    expect(tw.stats).toEqual({ syncReads: 0, needBuilds: 0 });
+    // the same colliders as a whole build: the chunks dropped again leave nothing
+    tw.update([{ x: 50_000, z: 50_000 }], Infinity, { urgent: [] });
+    expect(colliders(pw)).toBe(start);
+    pw.world.free();
+  });
+
+  test('a chunk under construction that a player now needs is finished at once; one nobody wants any more is taken out', async () => {
+    const src = diskLike(synthWorld().tiles);
+    const { pw, tw, events } = await world(() => src);
+    tickingClock(tw);
+    const start = colliders(pw);
+    tw.update([Q], 2, { urgent: [] });
+    await tw.settled();
+    for (let i = 0; i < 3; i++) tw.update([Q], 2, { urgent: [] }); // a few pieces
+    expect(tw.ready([Q])).toBe(false);
+    const before = tw.keys().length;
+    tw.update([Q], 0, { urgent: [Q] });
+    expect(tw.ready([Q])).toBe(true);
+    expect(tw.stats).toEqual({ syncReads: 0, needBuilds: 6 - before }); // (all six had arrived: nothing read inside the call)
+    // started again elsewhere: a half-built chunk nobody wants goes, colliders and all
+    tw.update([{ x: 50_000, z: 50_000 }], Infinity, { urgent: [] });
+    expect(colliders(pw)).toBe(start);
+    tw.update([Q], 2, { urgent: [] });
+    await tw.settled();
+    for (let i = 0; i < 3; i++) tw.update([Q], 2, { urgent: [] });
+    expect(colliders(pw)).toBeGreaterThan(start);
+    tw.update([{ x: 50_000, z: 50_000 }], Infinity, { urgent: [] });
+    expect(colliders(pw)).toBe(start);
+    // (every chunk the listener heard of was finished, and taken back)
+    expect(events.filter((e) => e.startsWith('add')).length).toBe(events.filter((e) => e.startsWith('del')).length);
+    pw.world.free();
+  });
+
+  test('drops are paced (at least one per call, more while the budget lasts); with no points at all every chunk goes', async () => {
+    const src = diskLike(synthWorld().tiles);
+    const { pw, tw } = await world(() => src);
+    const start = colliders(pw);
+    tw.update([P], 0, { urgent: [P] });
+    expect(tw.keys().length).toBe(9);
+    tickingClock(tw);
+    // nobody left: without points nothing is near, so everything is dropped, one chunk per call at this budget
+    tw.update([], 1, { urgent: [] });
+    expect(tw.keys().length).toBe(8);
+    tw.update([], 3, { urgent: [] });
+    expect(tw.keys().length).toBe(5);
+    for (let i = 0; i < 10; i++) tw.update([], 1, { urgent: [] });
+    expect(tw.keys()).toEqual([]);
+    expect(colliders(pw)).toBe(start);
+    // the unpaced update (the client) keeps what it has when it has no points
+    tw.now = () => performance.now();
+    tw.update([P], 0, { urgent: [P] });
+    tw.update([], 0);
+    expect(tw.keys().length).toBe(9);
+    pw.world.free();
+  });
+
+  test('whenReady resolves once later paced updates have built the need chunks of its points; rejects naming a chunk that failed', async () => {
+    const tiles = synthWorld().tiles;
+    const ok = diskLike(tiles);
+    let tries = 0;
+    const { pw, tw } = await world(() => ({ ...ok, load: (k: string) => (k === '-2_1' ? (tries++, Promise.reject(new Error('disk on fire'))) : ok.load(k)) }));
+    let done = false;
+    const ready = tw.whenReady([P]).then(() => (done = true));
+    for (let i = 0; i < 20 && !done; i++) {
+      tw.update([P], 5, { urgent: [] });
+      await new Promise((r) => setTimeout(r, 0));
+    }
+    await ready;
+    expect(tw.ready([P])).toBe(true);
+    expect(tw.stats.syncReads).toBe(0);
+    await expect(tw.whenReady([P])).resolves.toBeUndefined(); // (ready already)
+    const bad = tw.whenReady([Q]);
+    let err: unknown = null;
+    bad.catch((e: unknown) => (err = e));
+    for (let i = 0; i < 20 && err === null; i++) {
+      tw.update([P, Q], 5, { urgent: [] });
+      await new Promise((r) => setTimeout(r, 0));
+    }
+    expect(err).toBeInstanceOf(ChunkUnavailable);
+    expect(String(err)).toMatch(/-2_1.*disk on fire/);
+    // the failed tile is not asked for again by every tick (only by a new whenReady)
+    expect(tries).toBe(1);
+    for (let i = 0; i < 5; i++) tw.update([P, Q], 5, { urgent: [] });
+    expect(tries).toBe(1);
+    // asked for again: one more try
+    void tw.whenReady([Q]).catch(() => undefined);
+    tw.update([P, Q], 5, { urgent: [] });
+    expect(tries).toBe(2);
+    pw.world.free();
+  });
+});

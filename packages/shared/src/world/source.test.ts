@@ -45,4 +45,22 @@ describe('tile sources', () => {
     const s = fileSource(async () => encodeSimTile(tile(4, 4), 0), new ChunkDirectory([entry(0, 0)]));
     await expect(s.load('0_0')).rejects.toThrow(/0_0.*4_4/);
   });
+
+  test('fileSource with readNow has loadNow: the same tile at once, the same errors (thrown, naming the chunk); without it none', () => {
+    const files = new Map<string, ArrayBuffer>([[simTileFile(0, 0), encodeSimTile(tile(0, 0, 3), 0)], [simTileFile(1, 0), new ArrayBuffer(7)]]);
+    const readNow = (f: string) => {
+      const b = files.get(f);
+      if (!b) throw new Error(`ENOENT ${f}`);
+      return b;
+    };
+    const dir = new ChunkDirectory([entry(0, 0, 3), entry(1, 0), entry(2, 0), entry(3, 0)]);
+    const s = fileSource(async (f) => readNow(f), dir, readNow);
+    expect(s.loadNow!('0_0').objects.lamps).toHaveLength(3);
+    expect(() => s.loadNow!('1_0')).toThrow(/1_0/);
+    expect(() => s.loadNow!('2_0')).toThrow(/2_0.*ENOENT/);
+    expect(() => s.loadNow!('9_9')).toThrow(/9_9/);
+    files.set(simTileFile(3, 0), encodeSimTile(tile(4, 4), 0));
+    expect(() => s.loadNow!('3_0')).toThrow(/3_0.*4_4/);
+    expect(fileSource(async (f) => readNow(f), dir).loadNow).toBeUndefined();
+  });
 });

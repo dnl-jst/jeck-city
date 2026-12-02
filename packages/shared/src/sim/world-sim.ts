@@ -209,12 +209,13 @@ export class WorldSim {
    * at creation those needed around the manifest spawn and the streamCity points. foci: where cars and parked bikes get
    * physics bodies ('players' = around every player, default). sliceMs: with 'all', let others run between the tiles
    * after this many ms ('players' builds its first chunks in one go). retry: with 'players', a failed first ensure is
-   * made again once retry(err) resolves (it rejects to give up; without it the failure rejects create). Nothing
+   * made again once retry(err) resolves (it rejects to give up; without it the failure rejects create). startEmpty:
+   * with 'players', load nothing at creation (the server: chunks come with the players, see updateAround's paced). Nothing
    * computes a height at load: the tiles carry the final poses.
    */
   static async create(
     a: TiledWorldSource,
-    opts: { active: 'all' | 'players'; foci?: 'players' | XZ[]; sliceMs?: number; streamCity?: readonly XZ[]; retry?: (err: unknown) => Promise<void> },
+    opts: { active: 'all' | 'players'; foci?: 'players' | XZ[]; sliceMs?: number; streamCity?: readonly XZ[]; retry?: (err: unknown) => Promise<void>; startEmpty?: boolean },
   ): Promise<WorldSim> {
     const active = opts.active;
     const pw = await createPhysicsWorld();
@@ -247,7 +248,7 @@ export class WorldSim {
     };
     const sim = new WorldSim(pw, cars, props, bikes, racks, a.manifest.spawn, (x, z) => fields.heightAt(x, z), a.manifest.transit, opts.foci ?? 'players', tw, active);
     if (active === 'all') await tw.loadAll(timeSlicer(opts.sliceMs));
-    else {
+    else if (!opts.startEmpty) {
       for (;;) {
         try {
           await tw.ensure([a.manifest.spawn, ...(opts.streamCity ?? [])], 0);
@@ -286,10 +287,21 @@ export class WorldSim {
    * As ensureAround, without waiting (TiledWorld.update): drops, adds what has arrived, starts the missing fetches. The
    * client calls it every frame; a slow tile holds nothing up.
    */
-  updateAround(points: readonly XZ[] = [], budgetMs = 0): void {
+  updateAround(points: readonly XZ[] = [], budgetMs = 0, paced = false): void {
     if (this.active === 'all') return;
-    const foci = this.foci === 'players' ? [] : this.foci;
-    this.tiled.update([...this.playerPoints(), ...foci, ...points], budgetMs);
+    const foci = this.foci === 'players' ? [] : this.foci, players = this.playerPoints();
+    // paced (the server, every tick): the players' need rings complete now, the rest within budgetMs (TiledWorld's Pace)
+    this.tiled.update([...players, ...foci, ...points], budgetMs, paced ? { urgent: players } : undefined);
+  }
+
+  /**
+   * Resolves once the need chunks around `points` are loaded, as later paced updateAround calls build them (the server:
+   * a join or teleport target, kept among the update's points meanwhile); rejects naming a chunk that failed. At once
+   * with active 'all'.
+   */
+  readyAround(points: readonly XZ[]): Promise<void> {
+    if (this.active === 'all') return Promise.resolve();
+    return this.tiled.whenReady(points);
   }
 
   /**

@@ -1,0 +1,271 @@
+import { describe, expect, test } from 'vitest';
+import { NEUTRAL_INPUT, type PlayerInput } from '../net/codec';
+import { RESET_AFTER_S, TICK_HZ } from '../net/constants';
+import { TUNING } from '../physics/tuning';
+import { memorySource, type TileSource } from '../world/source';
+import type { SimTile } from '../world/simtile';
+import { fixturePlan, fixtureWorld, type FixturePlan } from './fixture.test-util';
+import { WorldSim, type TiledWorldSource } from './world-sim';
+
+// The server's way of loading (Pace): created without a tile, every tick an update with the players as urgent points,
+// joins and teleports waiting in readyAround. The room does the same (apps/server/src/room.ts).
+
+const N = NEUTRAL_INPUT(0);
+const USE: PlayerInput = { ...N, use: true };
+/** The per-tick loading budget the server uses (room.ts LOAD_BUDGET_MS). */
+const BUDGET = 3;
+
+/**
+ * A strip of flat ground x −200..2800, z −100..100 (chunks −1..13 × −1..0), spawn at the origin: the helicopter at
+ * (20, 60) facing +x, car 1 at (100, 20), a bike at (50, −20) and lamp 0 at (60, 30) near the spawn; car 2 (facing −x)
+ * and lamp 1 at x = 1400 (chunk 7_0).
+ */
+function longStrip(): FixturePlan {
+  const a = fixturePlan();
+  const cols = 3001, rows = 201;
+  a.terrain = { x0: -200, z0: -100, cols, rows, datum: 0, heights: new Float32Array(cols * rows) };
+  a.boundary = [[-190, -90], [2790, -90], [2790, 90], [-190, 90]];
+  a.parked = [
+    { x: 20, z: 60, heading: Math.PI / 2, color: 0xff0000, type: 4 },
+    { x: 100, z: 20, heading: 0, color: 0x00ff00 },
+    { x: 1400, z: 0, heading: -Math.PI / 2, color: 0x0000ff },
+  ];
+  a.bikes = [{ x: 50, z: -20, heading: 0, type: 0, color: 0x3366cc }];
+  a.lamps = [[60, 30], [1400, 30]];
+  a.trees = [[70, 30]];
+  return a;
+}
+
+/**
+ * The tiles as from a disk: load answers `delay` ticks later (see Disk.tick), loadNow at once; both counted. A key in
+ * `hold` does not answer until released.
+ */
+class Disk implements TileSource {
+  reads: string[] = [];
+  readsNow: string[] = [];
+  readonly hold = new Set<string>();
+  private queue: { key: string; due: number; done: (t: SimTile) => void }[] = [];
+  private ticks = 0;
+  private readonly byKey: Map<string, SimTile>;
+  constructor(tiles: SimTile[], private readonly delay = 6) {
+    this.byKey = new Map(tiles.map((t) => [`${t.ix}_${t.iz}`, t]));
+  }
+  load(key: string): Promise<SimTile> {
+    this.reads.push(key);
+    return new Promise((done) => this.queue.push({ key, due: this.ticks + this.delay, done }));
+  }
+  loadNow(key: string): SimTile {
+    this.readsNow.push(key);
+    return this.byKey.get(key)!;
+  }
+  /** One tick passed: answers what is due and not held. */
+  tick(): void {
+    this.ticks++;
+    this.queue = this.queue.filter((q) => {
+      if (q.due > this.ticks || this.hold.has(q.key)) return true;
+      q.done(this.byKey.get(q.key)!);
+      return false;
+    });
+  }
+}
+
+type Server = { sim: WorldSim; disk: Disk; w: TiledWorldSource & { ids: { car(i: number): number; bike(i: number): number; lamp(i: number): number } } };
+
+async function server(delay = 6): Promise<Server> {
+  const w = fixtureWorld(longStrip());
+  const disk = new Disk(w.tiles, delay);
+  const sim = await WorldSim.create({ manifest: w.manifest, source: disk }, { active: 'players', startEmpty: true });
+  return { sim, disk, w };
+}
+
+/** One server tick: the disk answers, the paced update (the players urgent, `pending` waiting), the step; loading ms. */
+async function tick(s: Server, inputs: Map<number, PlayerInput> = new Map(), pending: { x: number; z: number }[] = []): Promise<number> {
+  s.disk.tick();
+  await new Promise((r) => setImmediate(r)); // (the read's continuation: between ticks, as on the server)
+  const t0 = performance.now();
+  s.sim.updateAround(pending, BUDGET, true);
+  const ms = performance.now() - t0;
+  s.sim.step(inputs);
+  return ms;
+}
+
+/** A player joins at `at` as the room does: ticks run (for `others`' inputs) until the ground there is ready, then addPlayer. */
+async function join(s: Server, id: number, at?: { x: number; z: number }, others: () => Map<number, PlayerInput> = () => new Map()): Promise<number> {
+  const where = at ?? s.sim.spawn;
+  let ready = false, ticks = 0;
+  void s.sim.readyAround([where]).then(() => (ready = true));
+  while (!ready) {
+    expect(s.sim.hasPlayer(id)).toBe(false);
+    await tick(s, others(), [where]);
+    ticks++;
+    if (ticks > 600) throw new Error('join: the ground never came');
+  }
+  s.sim.addPlayer(id, at);
+  return ticks;
+}
+
+const colliders = (sim: WorldSim): number => {
+  let n = 0;
+  sim.pw.world.forEachCollider(() => n++);
+  return n;
+};
+
+describe('WorldSim as the server loads it (paced, active players)', () => {
+  test('created without a tile: nothing read, nothing loaded, and with nobody there nothing is asked for', async () => {
+    const s = await server();
+    const base = colliders(s.sim);
+    expect(s.sim.tiled.keys()).toEqual([]);
+    for (let i = 0; i < 30; i++) await tick(s);
+    expect([s.disk.reads, s.disk.readsNow, s.sim.tiled.keys()]).toEqual([[], [], []]);
+    expect(colliders(s.sim)).toBe(base);
+  });
+
+  test('a join waits for its need ring while the others keep stepping; the figure exists only once it is there', async () => {
+    const s = await server();
+    await join(s, 1);
+    const far = { x: 1200, z: 0 };
+    for (const k of ['5_0', '6_0', '7_0']) s.disk.hold.add(k);
+    let ready = false;
+    void s.sim.readyAround([far]).then(() => (ready = true));
+    const t0 = s.sim.tick;
+    for (let i = 0; i < 60; i++) await tick(s, new Map([[1, { ...N, forward: 1 }]]), [far]);
+    expect(ready).toBe(false);
+    expect(s.sim.tick - t0).toBe(60); // (player 1 walked on meanwhile)
+    expect(s.sim.player(1).pos.z).toBeGreaterThan(1);
+    s.disk.hold.clear();
+    const ticks = await join(s, 2, far, () => new Map([[1, N]]));
+    expect(ticks).toBeGreaterThan(0);
+    expect(s.sim.tiled.ready([far])).toBe(true);
+    for (let i = 0; i < 30; i++) await tick(s);
+    expect(s.sim.player(2).char.grounded).toBe(true);
+    // the players' rings came through the waiting and the want ring, never inside a tick
+    expect(s.sim.tiled.stats).toEqual({ syncReads: 0, needBuilds: 0 });
+  });
+
+  test('two players 1 km apart hold only their rings; when one leaves its chunks go, displaced objects there keep pose and state, and a later player finds them', async () => {
+    const s = await server();
+    const { sim, w } = s;
+    await join(s, 1);
+    for (let i = 0; i < 120; i++) await tick(s); // the want ring around the spawn
+    const alone = { chunks: sim.tiled.keys().sort(), colliders: colliders(sim), cars: [...sim.cars.ids()], bikes: [...sim.bikes.ids()] };
+    const car = w.ids.car(2), lamp = w.ids.lamp(1);
+    await join(s, 2, { x: 1400, z: 2.5 });
+    // only the two rings: nothing between them (x 400..1000) is loaded
+    for (const k of sim.tiled.keys()) {
+      const ix = Number(k.split('_')[0]);
+      expect(ix <= 2 || ix >= 4, k).toBe(true);
+    }
+    expect(sim.tiled.loaded('3_0')).toBe(false);
+    // player 2 drives car 2 a little and leaves it there
+    await tick(s, new Map([[2, USE]]));
+    expect(sim.player(2).carId).toBe(car);
+    for (let i = 0; i < 400; i++) await tick(s);
+    for (let i = 0; i < 90; i++) await tick(s, new Map([[2, { ...N, forward: 1 }]]));
+    for (let i = 0; i < 240; i++) await tick(s, new Map([[2, { ...N, brake: true }]]));
+    await tick(s, new Map([[2, USE]]));
+    expect(sim.player(2).mode).toBe('walk');
+    for (let i = 0; i < 120; i++) await tick(s);
+    const left = { ...sim.cars.pose(car)! };
+    expect(sim.cars.isMoved(car)).toBe(true);
+    expect(left.x).toBeLessThan(1398);
+    sim.removePlayer(2);
+    // paced drops: within a second the far chunks are gone, everything else as when player 1 was alone
+    for (let i = 0; i < 60; i++) await tick(s);
+    expect(sim.tiled.keys().sort()).toEqual(alone.chunks);
+    expect(colliders(sim)).toBe(alone.colliders);
+    expect([...sim.cars.ids()]).toEqual([...alone.cars, car].sort((a, b) => a - b));
+    expect([...sim.bikes.ids()]).toEqual(alone.bikes);
+    expect(sim.cars.vehicle(car)).toBeNull();
+    expect(sim.cars.pose(car)).toEqual(left);
+    expect([sim.props.lampPose(lamp), sim.lampState(lamp)]).toEqual([undefined, 'standing']);
+    expect(sim.displaced().cars).toContain(car);
+    // a later player there finds the car where it was left
+    const ticks = await join(s, 3, { x: left.x, z: left.z - 6 });
+    expect(ticks).toBeGreaterThan(0);
+    for (let i = 0; i < 31; i++) await tick(s);
+    const v = sim.cars.vehicle(car);
+    expect(v).not.toBeNull();
+    expect(Math.hypot(v!.pose().x - left.x, v!.pose().z - left.z)).toBeLessThan(0.05);
+    expect(sim.cars.isMoved(car)).toBe(true);
+  }, 60_000);
+
+  test('a displaced car in a chunk nobody has loaded goes home after RESET_AFTER_S without loading the chunk (its tile has it at home)', async () => {
+    const s = await server();
+    const { sim, w } = s;
+    const car = w.ids.car(2);
+    await join(s, 1);
+    await join(s, 2, { x: 1400, z: 2.5 });
+    await tick(s, new Map([[2, USE]]));
+    expect(sim.player(2).carId).toBe(car);
+    for (let i = 0; i < 400; i++) await tick(s);
+    for (let i = 0; i < 90; i++) await tick(s, new Map([[2, { ...N, forward: 1 }]]));
+    for (let i = 0; i < 240; i++) await tick(s, new Map([[2, { ...N, brake: true }]]));
+    await tick(s, new Map([[2, USE]]));
+    for (let i = 0; i < 120; i++) await tick(s);
+    sim.removePlayer(2);
+    for (let i = 0; i < 60; i++) await tick(s);
+    expect(sim.tiled.loaded('7_0') || sim.tiled.loaded('6_0')).toBe(false);
+    expect(sim.cars.isMoved(car)).toBe(true);
+    const reads = s.disk.reads.length;
+    // not yet: the timer runs from when it was left
+    sim.advanceIdleTicks(RESET_AFTER_S * TICK_HZ - 300 * TICK_HZ);
+    for (let i = 0; i < 120; i++) await tick(s);
+    expect(sim.cars.has(car)).toBe(true);
+    sim.advanceIdleTicks(300 * TICK_HZ);
+    for (let i = 0; i < 120; i++) await tick(s);
+    expect(sim.cars.has(car)).toBe(false); // forgotten
+    expect(sim.displaced().cars).not.toContain(car);
+    expect(s.disk.reads.length).toBe(reads); // (no tile read for it)
+    // whoever comes there later finds it at home
+    await join(s, 3, { x: 1380, z: 6 });
+    expect(sim.cars.pose(car)).toEqual(sim.cars.homePose(car));
+  }, 60_000);
+
+  test('a helicopter at 38 m/s for 60 s never flies over ground that is not loaded, and its need ring is never loaded inside a tick', async () => {
+    const s = await server(30); // a slow disk: half a second per tile
+    const { sim, w } = s;
+    const heli = w.ids.car(0);
+    await join(s, 1, { x: 20, z: 57 }); // (its left: −z)
+    await tick(s, new Map([[1, USE]]));
+    expect(sim.player(1).carId).toBe(heli);
+    // rotor up, then lift off and full speed east
+    for (let i = 0; i < 400; i++) await tick(s);
+    const stats = { ...sim.tiled.stats };
+    let worst = 0, top = 0;
+    const x0 = sim.player(1).pos.x;
+    for (let t = 0; t < 60 * TICK_HZ; t++) {
+      const ms = await tick(s, new Map([[1, { ...N, forward: 1, brake: t < 3 * TICK_HZ }]]));
+      worst = Math.max(worst, ms);
+      const p = sim.player(1).pos, v = sim.player(1).vel;
+      top = Math.max(top, Math.hypot(v.x, v.z));
+      // server-side, every tick: the ground under it and its need ring are there
+      expect(sim.tiled.fields.covers(p.x, p.z), `tick ${t} at x ${p.x.toFixed(0)}`).toBe(true);
+      expect(sim.tiled.ready([p]), `tick ${t} at x ${p.x.toFixed(0)}`).toBe(true);
+    }
+    expect(top).toBeGreaterThan(TUNING.heli.maxSpeed - 1);
+    expect(sim.player(1).pos.x - x0).toBeGreaterThan(2000);
+    expect(sim.tiled.stats).toEqual(stats); // nothing needed had to be read or built inside a tick
+    expect(stats).toEqual({ syncReads: 0, needBuilds: 0 });
+    expect(s.disk.readsNow).toEqual([]);
+    expect(worst).toBeLessThan(2 * BUDGET);
+    // behind it the chunks went: x0 is more than 400 m back
+    expect(sim.tiled.loaded('0_0')).toBe(false);
+  }, 120_000);
+
+  test('a player whose need ring is not there (no want ring ahead: a disk that never answers) gets it inside the tick, read at once', async () => {
+    const s = await server();
+    await join(s, 1);
+    for (const k of ['2_0', '2_-1']) s.disk.hold.add(k);
+    // put the figure 300 m on: far beyond the want ring, as a teleport without waiting would
+    const p = { x: 330, z: 0 };
+    s.sim.removePlayer(1);
+    // (a test shortcut: the ground at p is there only as the tick builds it; addPlayer needs it, so the room never does this)
+    s.sim.updateAround([p], BUDGET, true);
+    expect(s.sim.tiled.stats.needBuilds).toBe(0);
+    s.sim.tiled.update([p], 0, { urgent: [p] });
+    expect(s.sim.tiled.ready([p])).toBe(true);
+    expect(s.disk.readsNow.sort()).toEqual(['2_-1', '2_0']); // (1_* came with the want ring around the spawn)
+    expect(s.sim.tiled.stats.syncReads).toBe(2);
+    expect(memorySource([]).loadNow).toBeUndefined();
+  });
+});
