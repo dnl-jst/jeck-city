@@ -14,7 +14,9 @@ import { WorldSim, type SimEvent } from './world-sim';
  * handle (the order bodies are created in), and every third step each player's encoded snapshot. Any change in the
  * passes (proximity, resets, getIn, spawn test, owners, settle) that changes a result changes the digest.
  */
-const GOLDEN = { digest: '29cb5c838e6e3af2', enters: 20, mounts: 9, lamps: 1, resets: 20 };
+// (re-recorded in Task 2 fix round 1: parked bikes made at rest stay locked until something moving touches them, so
+// their poses and the displaced sets differ; d8a31ff's value was 29cb5c838e6e3af2, the counts are unchanged)
+const GOLDEN = { digest: 'be339e70bd84b887', enters: 20, mounts: 9, lamps: 1, resets: 20 };
 
 describe('results pinned against the scanning implementation', () => {
   test('busy scenario: events, displaced sets, poses, body handles and snapshot bytes', async () => {

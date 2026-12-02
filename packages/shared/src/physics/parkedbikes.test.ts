@@ -95,6 +95,36 @@ describe('parked bikes', () => {
     expect(bikes.pose(0)!.z).toBeGreaterThan(4.5);
   });
 
+  test('a body made for someone coming near keeps the bike exactly where it stands: no sliding down a steep spot, no pushing apart in a rack', async () => {
+    // 40 % slope, and three bikes 30 cm apart (their boxes overlap)
+    const t = grid(-50, -50, 101, 101, (_x, z) => 0.4 * z);
+    const pw = await testWorld({ vertices: new Float32Array(0), indices: new Uint32Array(0), boundary: new Float32Array(0) }, t);
+    const bikes = parked(pw, [bike(0, 10, Math.PI / 2), bike(0, 10.3, Math.PI / 2), bike(0, 10.6, Math.PI / 2)], t);
+    bikes.updatePhysics(0, 30); // (someone 20 m away)
+    expect(bikes.activeIds()).toEqual([0, 1, 2]);
+    steps(pw, 300, () => bikes.sync());
+    for (const i of [0, 1, 2]) expect(bikes.isMoved(i), `bike ${i}`).toBe(false);
+    expect(bikes.displaced()).toEqual([]);
+    // gone and back: still where it was
+    bikes.updatePhysics(0, 500);
+    bikes.updatePhysics(0, 30);
+    steps(pw, 120, () => bikes.sync());
+    expect(bikes.displaced()).toEqual([]);
+  });
+
+  test('a bike at rest that a ridden bike runs into is unlocked and shoved (the lock lasts only until something moving touches it)', async () => {
+    const pw = await testWorld(flat());
+    const bikes = parked(pw, [bike(0, 4, Math.PI / 2)]);
+    bikes.updatePhysics(0, 0);
+    const me = new RiddenBike(pw, 'dutch', { x: 0, y: 0, z: 0, heading: 0 }, 15 * KMH);
+    steps(pw, 120, () => {
+      me.applyInput({ pedal: me.state().speed / KMH < 15 ? 1 : 0, steer: 0, sprint: false, hop: false });
+    });
+    bikes.sync();
+    expect(bikes.pose(0)!.z).toBeGreaterThan(4.5); // (no sync between the steps: the unlock is the step's own)
+    expect(bikes.isMoved(0)).toBe(true);
+  });
+
   test('mount keeps pose on a slope', async () => {
     const t = grid(-50, -50, 101, 101, (_x, z) => 0.08 * z);
     const pw = await testWorld({ vertices: new Float32Array(0), indices: new Uint32Array(0), boundary: new Float32Array(0) }, t);
