@@ -32,6 +32,17 @@ export type Pace = { urgent: readonly XZ[] };
 /** A chunk built a piece at a time (paced): its colliders so far, disabled until the chunk is complete. */
 type Build = { tile: SimTile; colliders: RAPIER.Collider[]; scratch: Int32Array<ArrayBuffer> | null };
 
+/**
+ * ms after which a chunk that failed (paced) is tried again: after the 1st, 2nd, 3rd failure, then the last one again.
+ * The disk is local: quicker than the client's 5/15/45 s, but never every tick.
+ */
+export const RETRY_MS: readonly number[] = [1000, 3000, 10_000];
+/** m: a paced update plans again (ActiveSet.plan) only once one of its points has moved this far, or the points changed. */
+export const REPLAN_M = 8;
+
+/** The plan of the last paced update (see REPLAN_M), with the points it was made for. */
+type Planned = { pts: XZ[]; urgentPts: XZ[]; need: string[]; want: string[]; urgent: string[]; drop: string[]; keep: Set<string> };
+
 /** A whenReady call: its need chunks, settled by a later paced update. */
 type Waiter = { need: string[]; resolve: () => void; reject: (err: unknown) => void };
 
@@ -69,8 +80,20 @@ export class TiledWorld {
   readonly stats = { syncReads: 0, needBuilds: 0 };
   /** The clock the budgets are measured with (ms; tests replace it). */
   now: () => number = () => performance.now();
-  /** A tile that failed to load or to build in a paced update (it is not tried again until asked for: whenReady, ensure). */
+  /**
+   * A chunk failed to load or to build in a paced update, or its removal threw: once per failure period (retries
+   * that fail again stay quiet; see RETRY_MS).
+   */
   onFail: (key: string, err: unknown) => void = () => {};
+  /** A chunk that failed (onFail) was loaded after all. */
+  onRecover: (key: string) => void = () => {};
+  /** Paced: per failing chunk, its failures in a row, when it is tried again (now() ms), and whether its tile had arrived. */
+  private readonly failures = new Map<string, { count: number; retryAt: number; built: boolean }>();
+  /** Chunks whose removal threw (a listener): left loaded, not tried again. */
+  private readonly undroppable = new Set<string>();
+  private planned: Planned | null = null;
+  /** The need chunks of the last paced update's urgent points that it could not complete (see unready). */
+  private unreadyKeys: string[] = [];
 
   private constructor(private readonly pw: PhysicsWorld, manifest: WorldManifestV3, private readonly source: TileSource, distances?: ActiveDistances) {
     this.dir = new ChunkDirectory(manifest.chunks);
@@ -136,6 +159,25 @@ export class TiledWorld {
       throw new ChunkUnavailable(key, `tiled world: chunk ${key}: ${err instanceof Error ? err.message : String(err)}`, { cause: err });
     }
     this.fetched.delete(key);
+    this.recovered(key);
+  }
+
+  /** Chunk `key` is loaded: a failure period it had is over. */
+  private recovered(key: string): void {
+    if (this.failures.delete(key)) this.onRecover(key);
+  }
+
+  /** Number of chunks failing now (paced: broken and waiting for their retry, or being retried). */
+  failing(): number {
+    return this.failures.size;
+  }
+
+  /**
+   * The need chunks of the last paced update's urgent points that are still not loaded (a tile that failed and waits
+   * for its retry): a player whose need ring has one of them stands at the edge of missing ground.
+   */
+  unready(): readonly string[] {
+    return this.unreadyKeys;
   }
 
   /** The key of `tile`; throws if it is loaded, not in the directory, or holds other numbers of objects than the directory says. */
@@ -176,6 +218,7 @@ export class TiledWorld {
       for (const c of b.colliders) c.setEnabled(true);
       this.chunks.set(key, { ix: t.ix, iz: t.iz, colliders: b.colliders });
       this.onChunk(key, true, t);
+      this.recovered(key);
       return true;
     } catch (err) {
       this.building.delete(key);
@@ -300,15 +343,16 @@ export class TiledWorld {
   /** See Pace: one paced update for the newest points. */
   private paced(budgetMs: number, pace: Pace): void {
     const t0 = this.now(), end = t0 + budgetMs;
-    const plan = this.active.plan(this.points, this.chunks.keys());
-    const drop = this.points.length === 0 ? [...this.chunks.keys()] : plan.drop;
-    const keep = new Set([...plan.need, ...plan.want]);
+    const plan = this.replan(pace);
+    const keep = plan.keep;
     for (const k of [...this.fetched.keys()]) if (!keep.has(k)) this.fetched.delete(k);
     for (const k of [...this.broken.keys()]) if (!keep.has(k)) this.broken.delete(k);
+    for (const k of [...this.failures.keys()]) if (!keep.has(k)) this.failures.delete(k); // (a new period if it comes back)
     for (const k of [...this.building.keys()]) if (!keep.has(k)) this.cancel(k);
+    // failed chunks whose retry is due are tried again (RETRY_MS)
+    for (const [k, f] of this.failures) if (f.retryAt <= t0) this.broken.delete(k);
     // the players' surroundings: complete now
-    const urgent = pace.urgent.length > 0 ? this.active.plan(pace.urgent).need : [];
-    for (const k of urgent) {
+    for (const k of plan.urgent) {
       if (this.chunks.has(k) || this.broken.has(k)) continue;
       this.stats.needBuilds++;
       const b = this.building.get(k);
@@ -329,28 +373,58 @@ export class TiledWorld {
       if (t) this.guard(k, () => this.addChunk(t));
       else if (!this.fetching.has(k)) this.fetchPaced(k);
     }
+    this.unreadyKeys = plan.urgent.filter((k) => !this.chunks.has(k));
     // the rest a piece at a time while the budget lasts: other need chunks first, then the wanted ones nearest first
-    for (const k of [...plan.need, ...plan.want]) {
-      if (this.chunks.has(k) || this.broken.has(k)) continue;
-      const b = this.building.get(k), t = b ? null : this.fetched.get(k);
-      if (!b && !t) {
-        if (!this.fetching.has(k)) this.fetchPaced(k);
-        continue;
+    for (const list of [plan.need, plan.want]) {
+      for (const k of list) {
+        if (this.chunks.has(k) || this.broken.has(k)) continue;
+        const b = this.building.get(k), t = b ? null : this.fetched.get(k);
+        if (!b && !t) {
+          if (!this.fetching.has(k)) this.fetchPaced(k);
+          continue;
+        }
+        if (this.now() >= end) continue; // (out of time: only fetches are started)
+        if (t) {
+          this.fetched.delete(k);
+          if (!this.guard(k, () => this.check(t))) continue;
+          this.building.set(k, { tile: t, colliders: [], scratch: null });
+        }
+        const job = this.building.get(k)!;
+        this.guard(k, () => { while (!this.buildStep(k, job) && this.now() < end); });
       }
-      if (this.now() >= end) continue; // (out of time: only fetches are started)
-      if (t) {
-        this.fetched.delete(k);
-        if (!this.guard(k, () => this.check(t))) continue;
-        this.building.set(k, { tile: t, colliders: [], scratch: null });
-      }
-      const job = this.building.get(k)!;
-      this.guard(k, () => { while (!this.buildStep(k, job) && this.now() < end); });
     }
-    for (let i = 0; i < drop.length; i++) {
-      if (i > 0 && this.now() >= end) break;
-      this.removeChunk(drop[i]!);
+    // beyond the drop distance of every point (with no points at all: everything), paced
+    let dropped = 0;
+    for (const k of this.points.length === 0 ? [...this.chunks.keys()] : plan.drop) {
+      if (!this.chunks.has(k) || this.undroppable.has(k)) continue;
+      if (dropped > 0 && this.now() >= end) break;
+      dropped++;
+      try {
+        this.removeChunk(k);
+      } catch (err) {
+        // (a listener threw: the chunk stays loaded, and the room ticks on)
+        this.undroppable.add(k);
+        this.onFail(k, chunkUnavailable(k, err));
+      }
     }
     this.settleWaiters();
+  }
+
+  /**
+   * The plan for the newest points and pace.urgent: the last one while no point has moved REPLAN_M or more since it
+   * was made and the points are the same in number. (The need ring then reaches at least need − REPLAN_M m around
+   * every point, far beyond GROUND_MARGIN; chunks loaded since are within want, so none of them is due to be dropped.)
+   */
+  private replan(pace: Pace): Planned {
+    const p = this.planned, pts = this.points, up = pace.urgent;
+    const moved = (a: readonly XZ[], b: readonly XZ[]) => a.length !== b.length || a.some((q, i) => Math.hypot(q.x - b[i]!.x, q.z - b[i]!.z) >= REPLAN_M);
+    if (p && !moved(pts, p.pts) && !moved(up, p.urgentPts)) return p;
+    const plan = this.active.plan(pts, this.chunks.keys());
+    const urgent = up.length > 0 ? this.active.plan(up).need : [];
+    return (this.planned = {
+      pts: pts.map((q) => ({ x: q.x, z: q.z })), urgentPts: up.map((q) => ({ x: q.x, z: q.z })),
+      need: plan.need, want: plan.want, urgent, drop: plan.drop, keep: new Set([...plan.need, ...plan.want]),
+    });
   }
 
   /** Runs `f` for chunk `key`; a failure marks the chunk broken (see fail). False if it threw. */
@@ -365,21 +439,26 @@ export class TiledWorld {
   }
 
   /**
-   * Chunk `key` failed (paced): not tried again until asked for; onFail hears of it, and the source too if its tile
-   * could not be built (`built`: it arrived).
+   * Chunk `key` failed (paced): not tried again before its retry (RETRY_MS) or until asked for (whenReady); onFail hears
+   * of it once per failure period, the source each time its tile could not be built (`built`: it arrived).
    */
   private fail(key: string, err: ChunkUnavailable, built = true): void {
     this.fetched.delete(key);
     this.cancel(key);
     this.broken.set(key, err);
+    const count = (this.failures.get(key)?.count ?? 0) + 1;
+    this.failures.set(key, { count, retryAt: this.now() + RETRY_MS[Math.min(count, RETRY_MS.length) - 1]!, built });
     if (built) this.source.unusable?.(key, err);
-    this.onFail(key, err);
+    if (count === 1) this.onFail(key, err);
   }
 
-  /** Starts fetching `key` for a paced update: a failure marks it broken (no fetch per tick for a tile that is not there). */
+  /**
+   * Starts fetching `key` for a paced update: a failure marks it broken (no fetch per tick for a tile that is not there),
+   * unless the chunk was loaded meanwhile (read at once for a player) or is no longer planned.
+   */
   private fetchPaced(key: string): void {
     this.fetch(key).catch((err: unknown) => {
-      if (!this.chunks.has(key)) this.fail(key, chunkUnavailable(key, err), false);
+      if (!this.chunks.has(key) && this.planned?.keep.has(key) === true) this.fail(key, chunkUnavailable(key, err), false);
     });
   }
 
@@ -451,6 +530,8 @@ export class TiledWorld {
         (t) => {
           if (`${t.ix}_${t.iz}` !== key) throw new ChunkUnavailable(key, `sim tile ${key}: the source gave chunk ${t.ix}_${t.iz}`);
           if (!this.chunks.has(key) && !this.building.has(key)) this.fetched.set(key, t); // (added by the next update that needs it)
+          // (a chunk whose earlier fetch failed: this tile is good, the next update builds it)
+          if (this.failures.get(key)?.built === false) this.broken.delete(key);
           return t;
         },
         (err: unknown) => {

@@ -470,3 +470,141 @@ describe('TiledWorld, paced update (the server, every tick)', () => {
     pw.world.free();
   });
 });
+
+describe('TiledWorld, paced update: failures', () => {
+  const P = { x: 100, z: 100 }; // need: the 3 × 3 chunks around 0_0
+  /** A clock the test sets (ms). */
+  const clock = (tw: TiledWorld) => {
+    const c = { ms: 0 };
+    tw.now = () => c.ms;
+    return c;
+  };
+
+  test('an urgent chunk whose read fails is retried after 1, 3 and 10 s, then every 10 s (not every call); onFail once per failure period, onRecover when it loads; failing() counts it', async () => {
+    const tiles = synthWorld().tiles;
+    const src = diskLike(tiles);
+    let fails = 3;
+    const loadNow = src.loadNow!.bind(src);
+    src.loadNow = (k: string) => {
+      if (k === '0_1' && fails > 0) {
+        src.now.push(k);
+        fails--;
+        throw new Error('EIO');
+      }
+      return loadNow(k);
+    };
+    const { pw, tw } = await world(() => src);
+    const c = clock(tw);
+    const failed: string[] = [], recovered: string[] = [];
+    tw.onFail = (k, e) => failed.push(`${k}: ${String(e)}`);
+    tw.onRecover = (k) => recovered.push(k);
+    const tries = () => src.now.filter((k) => k === '0_1').length;
+    tw.update([P], 0, { urgent: [P] });
+    expect([tw.loaded('0_1'), tries(), tw.failing()]).toEqual([false, 1, 1]);
+    expect(failed).toEqual([expect.stringMatching(/0_1.*EIO/)]);
+    for (const [ms, want] of [[500, 1], [999, 1], [1000, 2], [3999, 2], [4000, 3], [13_999, 3]] as const) {
+      c.ms = ms;
+      for (let i = 0; i < 5; i++) tw.update([P], 0, { urgent: [P] });
+      expect(tries(), `at ${ms} ms`).toBe(want);
+    }
+    expect([tw.loaded('0_1'), tw.failing(), failed.length, recovered]).toEqual([false, 1, 1, []]);
+    c.ms = 14_000;
+    tw.update([P], 0, { urgent: [P] });
+    expect([tw.loaded('0_1'), tries(), tw.failing(), recovered, failed.length]).toEqual([true, 4, 0, ['0_1'], 1]);
+    // a new failure later is a new period: logged again
+    tw.update([{ x: 50_000, z: 50_000 }], Infinity, { urgent: [] });
+    fails = 1;
+    tw.update([P], 0, { urgent: [P] });
+    expect(failed.length).toBe(2);
+    pw.world.free();
+  });
+
+  test('a chunk that is not urgent retries its fetch on the same backoff; one that left the plan forgets its failures', async () => {
+    const tiles = synthWorld().tiles;
+    const ok = memorySource(tiles);
+    let fetches = 0, fail = true;
+    const { pw, tw } = await world(() => ({ load: (k: string) => (k === '0_1' ? (fetches++, fail ? Promise.reject(new Error('EMFILE')) : ok.load(k)) : ok.load(k)) }));
+    const c = clock(tw);
+    const failed: string[] = [];
+    tw.onFail = (k) => failed.push(k);
+    const settle = async () => { for (let i = 0; i < 3; i++) await new Promise((r) => setTimeout(r, 0)); };
+    tw.update([P], 50, { urgent: [] });
+    await settle();
+    tw.update([P], 50, { urgent: [] });
+    expect([fetches, tw.failing(), failed]).toEqual([1, 1, ['0_1']]);
+    c.ms = 999;
+    tw.update([P], 50, { urgent: [] });
+    await settle();
+    expect(fetches).toBe(1);
+    fail = false;
+    c.ms = 1000;
+    tw.update([P], 50, { urgent: [] });
+    await settle();
+    tw.update([P], 50, { urgent: [] });
+    expect([fetches, tw.loaded('0_1'), tw.failing()]).toEqual([2, true, 0]);
+    pw.world.free();
+  });
+
+  test('a late fetch failure does not mark a chunk that is loaded or no longer planned; a tile arriving after a load failure is used', async () => {
+    const tiles = synthWorld().tiles;
+    const src = diskLike(tiles);
+    const rejects: ((e: Error) => void)[] = [];
+    const resolves: (() => void)[] = [];
+    src.load = (k: string) => {
+      src.async.push(k);
+      if (k !== '0_1') return memorySource(tiles).load(k);
+      return new Promise((res, rej) => { rejects.push(rej); resolves.push(() => res(tiles.find((t) => t.ix === 0 && t.iz === 1)!)); });
+    };
+    const { pw, tw } = await world(() => src);
+    clock(tw);
+    const failed: string[] = [];
+    tw.onFail = (k) => failed.push(k);
+    // (a) Q's plan starts the fetch of 0_1 (not urgent), then a player needs it: read at once; the fetch fails later
+    tw.update([P], 0, { urgent: [] });
+    expect(src.async).toContain('0_1');
+    tw.update([P], 0, { urgent: [P] });
+    expect(tw.loaded('0_1')).toBe(true);
+    rejects.shift()!(new Error('late'));
+    await new Promise((r) => setTimeout(r, 0));
+    tw.update([P], 0, { urgent: [P] });
+    expect([failed, tw.failing(), tw.loaded('0_1')]).toEqual([[], 0, true]);
+    // (b) far away: the fetch started for 0_1 fails after it left the plan
+    tw.update([{ x: 50_000, z: 50_000 }], Infinity, { urgent: [] });
+    tw.update([P], 0, { urgent: [] });
+    tw.update([{ x: 50_000, z: 50_000 }], Infinity, { urgent: [] });
+    rejects.shift()!(new Error('late too'));
+    await new Promise((r) => setTimeout(r, 0));
+    tw.update([{ x: 50_000, z: 50_000 }], Infinity, { urgent: [] });
+    expect([failed, tw.failing()]).toEqual([[], 0]);
+    // (c) a load failure, then the tile of a retry arrives: it is built
+    tw.update([P], 0, { urgent: [] });
+    rejects.shift()!(new Error('once'));
+    await new Promise((r) => setTimeout(r, 0));
+    tw.update([P], 50, { urgent: [] });
+    expect([failed, tw.failing()]).toEqual([['0_1'], 1]);
+    tw.now = () => 60_000;
+    tw.update([P], 50, { urgent: [] }); // (retry due: a new fetch)
+    resolves.pop()!();
+    await new Promise((r) => setTimeout(r, 0));
+    tw.update([P], 50, { urgent: [] });
+    expect([tw.loaded('0_1'), tw.failing()]).toEqual([true, 0]);
+    pw.world.free();
+  });
+
+  test('a chunk whose removal throws (a pool callback) does not stop the update: logged once, left loaded, the others dropped', async () => {
+    const src = diskLike(synthWorld().tiles);
+    const { pw, tw } = await world(() => src);
+    tw.update([P], 0, { urgent: [P] });
+    const failed: string[] = [];
+    tw.onFail = (k, e) => failed.push(`${k}: ${String(e)}`);
+    const was = tw.onChunk;
+    tw.onChunk = (k, added, t) => {
+      if (!added && k === '0_0') throw new Error('pool on fire');
+      was(k, added, t);
+    };
+    for (let i = 0; i < 20; i++) expect(() => tw.update([], Infinity, { urgent: [] })).not.toThrow();
+    expect(tw.keys()).toEqual(['0_0']);
+    expect(failed).toEqual([expect.stringMatching(/0_0.*pool on fire/)]);
+    pw.world.free();
+  });
+});
