@@ -1,7 +1,7 @@
 import { carTypeOf, type CarType } from '../physics/cartypes';
 import { CAR_SEATS } from '../physics/carseats';
 import { Vehicle, VEHICLE_REST_Y } from '../physics/vehicle';
-import { watchBodies, type PhysicsWorld } from '../physics/world';
+import { restAt, unrest, watchBodies, type PhysicsWorld } from '../physics/world';
 import type { StationId } from '../net/constants';
 import { SortedIds, SpatialGrid } from '../world/grid';
 import type { TileObjects } from '../world/simtile';
@@ -50,6 +50,8 @@ export class CarPool {
   private readonly vehicles = new Map<number, Vehicle>();
   /** Cars placed kinematically on a streamed pose (client prediction, see follow). */
   private readonly followed = new Set<number>();
+  /** Cars whose body was made at rest and that nothing moving has touched since: locked (see spawn). */
+  private readonly resting = new Set<number>();
   /** The cars here by stored pose (pose(i)). */
   private readonly grid = new SpatialGrid<number>(POOL_CELL);
   /** Chassis handle → car, for the bodies' watcher. */
@@ -69,7 +71,16 @@ export class CarPool {
   constructor(private readonly pw: PhysicsWorld, count = 0) {
     this.count = count;
     // a chassis moved, woken or retyped from outside (a test, a replay's restore): its moved state is asked again
-    watchBodies(pw.world, { touched: (h) => { const i = this.byHandle.get(h); if (i !== undefined) this.dirty.add(i); } });
+    watchBodies(pw.world, {
+      touched: (h) => {
+        const i = this.byHandle.get(h);
+        if (i === undefined) return;
+        this.dirty.add(i);
+        // moved, pushed or woken from outside a step (a hit the caller computed, a test): no longer at rest
+        if (this.resting.has(i)) this.wake(i);
+      },
+    });
+
   }
 
   /**
@@ -252,7 +263,7 @@ export class CarPool {
       let d = Infinity;
       for (const f of foci) d = Math.min(d, Math.hypot(s.x - f.x, s.z - f.z));
       const v = this.vehicles.get(i);
-      if (!v && d <= CAR_PHYSICS_NEAR && this.hasGround(s.x, s.z)) this.addVehicle(i, this.spawn(i));
+      if (!v && d <= CAR_PHYSICS_NEAR && this.hasGround(s.x, s.z)) this.addVehicle(i, this.spawn(i, true));
       else if (v && d > CAR_PHYSICS_FAR && !this.occupied(i) && !this.followed.has(i)) {
         this.store(i, v.pose());
         this.dropVehicle(i);
@@ -262,12 +273,34 @@ export class CarPool {
   }
 
   /** A sleeping Vehicle at the car's stored pose (its original spot or where it was pushed to). */
-  private spawn(i: number): Vehicle {
+  /**
+   * rest: a car standing there untouched (a body made for someone coming near, or after a reset) is locked until
+   * something moving comes to it (restAt), it is moved from outside a step, someone gets in or it is followed: woken by a neighbour's new body or settling on a
+   * slope it would otherwise creep a few cm and count as moved (isMoved) because someone passed by.
+   */
+  private spawn(i: number, rest = false): Vehicle {
     const c = this.cars.get(i)!, s = c.pose;
     const v = new Vehicle(this.pw, { x: s.x, z: s.z, heading: headingOf(s), y: s.y - VEHICLE_REST_Y }, c.type);
     // tilted on a slope (or left tilted after a push): keep the stored rotation
     if (Math.abs(s.qx) + Math.abs(s.qz) > 1e-4) v.chassis.setRotation({ x: s.qx, y: s.qy, z: s.qz, w: s.qw }, false);
+    if (rest) {
+      v.chassis.lockTranslations(true, false);
+      v.chassis.lockRotations(true, false);
+      this.resting.add(i);
+      const h = v.chassis.handle;
+      restAt(this.pw, h, () => { if (this.resting.has(i) && this.vehicles.get(i)?.chassis.handle === h) this.wake(i); });
+    }
     return v;
+  }
+
+  /** Car i, at rest so far (see spawn): unlocked, an ordinary car from now on. */
+  private wake(i: number): void {
+    this.resting.delete(i);
+    const v = this.vehicles.get(i);
+    if (!v) return;
+    unrest(this.pw, v.chassis.handle);
+    v.chassis.lockTranslations(false, true);
+    v.chassis.lockRotations(false, true);
   }
 
   /** Copies the poses of awake (pushed, driven or followed) physics cars into their state. */
@@ -295,6 +328,7 @@ export class CarPool {
       this.store(i, { ...pose });
       this.addVehicle(i, (v = this.spawn(i)));
     }
+    if (this.resting.has(i)) this.wake(i);
     const b = v.chassis;
     const t = { x: pose.x, y: pose.y, z: pose.z }, q = { x: pose.qx, y: pose.qy, z: pose.qz, w: pose.qw };
     if (!this.followed.has(i)) {
@@ -378,6 +412,7 @@ export class CarPool {
     if (!c) throw new Error(`car pool: no car ${i} here`);
     let v = this.vehicles.get(i);
     if (!v) this.addVehicle(i, (v = this.spawn(i)));
+    if (this.resting.has(i)) this.wake(i);
     if (this.followed.has(i)) {
       // a streamed stand-in becomes the own (dynamic) car where it stands
       this.followed.delete(i);
@@ -423,13 +458,14 @@ export class CarPool {
     const v = this.vehicles.get(i);
     if (v) this.dropVehicle(i);
     if (this.forgetIfHome(i)) return;
-    if (v) this.addVehicle(i, this.spawn(i));
+    if (v) this.addVehicle(i, this.spawn(i, true));
   }
 
   /** Indices of the physics cars whose chassis is awake. */
   awake(): number[] {
     const out: number[] = [];
-    for (const [i, v] of this.vehicles) if (!v.chassis.isSleeping()) out.push(i);
+    // (a car at rest is locked: awake or not, it does not move)
+    for (const [i, v] of this.vehicles) if (!this.resting.has(i) && !v.chassis.isSleeping()) out.push(i);
     return out.sort((a, b) => a - b);
   }
 
@@ -470,6 +506,8 @@ export class CarPool {
   private dropVehicle(i: number): void {
     const v = this.vehicles.get(i)!;
     this.byHandle.delete(v.chassis.handle);
+    this.resting.delete(i);
+    unrest(this.pw, v.chassis.handle);
     v.dispose();
     this.vehicles.delete(i);
     this.lastAwake.delete(i);
