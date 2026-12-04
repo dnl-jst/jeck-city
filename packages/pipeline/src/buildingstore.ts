@@ -5,6 +5,7 @@ import { endianness } from 'node:os';
 import { join } from 'node:path';
 import { buildBuildingMesh, type BuildingMesh } from './buildings.js';
 import { parseCityGml, type CityBuilding } from './citygml.js';
+import { dependencyHash } from './build/chunkinputs.js';
 import { CODE_ROOTS, codeHash } from './codehash.js';
 import { footprintOf, type Footprint } from './footprint.js';
 import type { Pt } from './osm.js';
@@ -29,7 +30,6 @@ export function recordOf(m: BuildingMesh, tile: number): BuildingRecord {
 /** Bump when the cache file layout changes. */
 const FORMAT = 2;
 const MAGIC = 0x4342_4e4e; // 'NNBC' little-endian
-const PACKAGE_LOCK = new URL('../../../package-lock.json', import.meta.url);
 
 const sha = (...parts: (string | Uint8Array)[]) => {
   const h = createHash('sha256');
@@ -38,9 +38,13 @@ const sha = (...parts: (string | Uint8Array)[]) => {
 };
 const f64bytes = (v: number[]) => new Uint8Array(Float64Array.from(v).buffer);
 
-/** The key of everything a tile's meshes depend on besides the tile itself (and the tiles before it). */
+/**
+ * The key of everything a tile's meshes depend on besides the tile itself (and the tiles before it). The dependencies
+ * as the lock pins them, not the lock's bytes: a release (the root package's version) keeps the cache, and so the
+ * chunks' input hashes (see BuildingStore.inputKey).
+ */
 async function baseKey(terrain: TerrainFile, datum: number, boundary: Pt[]): Promise<string> {
-  return sha(`format ${FORMAT} ${endianness()} node ${process.version}`, await codeHash(CODE_ROOTS), await readFile(PACKAGE_LOCK),
+  return sha(`format ${FORMAT} ${endianness()} node ${process.version}`, await codeHash(CODE_ROOTS), await dependencyHash(),
     f64bytes([terrain.x0, terrain.z0, terrain.cols, terrain.rows, terrain.datum, datum]), `terrain ${terrain.contentHash()}`,
     f64bytes(boundary.flatMap((p) => [p.x, p.z])));
 }

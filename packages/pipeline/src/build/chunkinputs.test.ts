@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { writeTerrainFile, type TerrainFile } from '../terrain/file.js';
-import { buildBase, canonical, Hasher } from './chunkinputs.js';
+import { buildBase, canonical, dependencyHash, Hasher } from './chunkinputs.js';
 
 describe('canonical', () => {
   it('sorts keys, leaves out undefined members and spells out what JSON would lose', () => {
@@ -22,6 +22,17 @@ describe('Hasher', () => {
     expect(new Hasher().arr(new Float32Array([1])).digest()).not.toBe(new Hasher().arr(new Uint32Array(new Float32Array([1]).buffer)).digest());
     expect(new Hasher().num(-0).digest()).not.toBe(new Hasher().num(0).digest());
     expect(new Hasher().arr(new Uint8Array([1, 2]).subarray(1)).digest()).toBe(new Hasher().arr(new Uint8Array([2])).digest());
+  });
+});
+
+describe('dependencyHash', () => {
+  const lock = (root: string, rapier: string) => JSON.stringify({
+    name: 'nippes-nights', version: root, lockfileVersion: 3,
+    packages: { '': { name: 'nippes-nights', version: root }, 'node_modules/@dimforge/rapier3d-compat': { version: rapier, resolved: `https://r/${rapier}.tgz`, integrity: `sha512-${rapier}` } },
+  });
+  it('ignores the root package’s version (a release), not a dependency’s', async () => {
+    expect(await dependencyHash(lock('0.3.0', '0.19.3'))).toBe(await dependencyHash(lock('0.4.0', '0.19.3')));
+    expect(await dependencyHash(lock('0.3.0', '0.19.3'))).not.toBe(await dependencyHash(lock('0.3.0', '0.19.4')));
   });
 });
 

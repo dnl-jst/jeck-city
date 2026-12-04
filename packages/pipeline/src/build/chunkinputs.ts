@@ -78,12 +78,12 @@ export function canonical(v: unknown): string {
 const PACKAGE_LOCK = new URL('../../../../package-lock.json', import.meta.url);
 
 /**
- * The installed dependencies as the lock pins them (every package's version and integrity; the root package's own
- * version left out: a release bumps it and changes no output). Encoders (meshoptimizer, glTF Transform) and Rapier are
- * among them.
+ * The installed dependencies as the lock pins them (every package's version, source and integrity; the root package's
+ * own entry left out: a release bumps its version and changes no output). Encoders (meshoptimizer, glTF Transform) and
+ * Rapier are among them. `lockText`: the lock's text (default: the repository's package-lock.json).
  */
-export async function dependencyHash(): Promise<string> {
-  const lock = JSON.parse(await readFile(PACKAGE_LOCK, 'utf8')) as { packages?: Record<string, Record<string, unknown>> };
+export async function dependencyHash(lockText?: string): Promise<string> {
+  const lock = JSON.parse(lockText ?? (await readFile(PACKAGE_LOCK, 'utf8'))) as { packages?: Record<string, Record<string, unknown>> };
   const packages: Record<string, unknown> = {};
   for (const [path, p] of Object.entries(lock.packages ?? {})) {
     if (path === '') continue;
