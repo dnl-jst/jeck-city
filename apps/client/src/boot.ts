@@ -22,7 +22,9 @@ import { RestartBanner, restartSecondsLeft } from './restart-banner';
 import { reloadWhenRestarted, RESTART_TEXT, restartPending } from './restart-reload';
 import { Props } from './props';
 import { DrawTiles } from './draw-tiles';
-import { Adopter, browserDecoder, failedKeys, groundNotice, groundOf, loadTiledSim, TileStreamer, undergroundAt, type ClientTileSource, type DecodeTile } from './sim-tiles';
+import {
+  Adopter, browserDecoder, ClientObjectSource, failedKeys, fileReader, groundNotice, groundOf, loadTiledSim, TileStreamer, undergroundAt, type ClientTileSource, type DecodeTile,
+} from './sim-tiles';
 import { BoundaryGlow } from './boundary-glow';
 import { loadTreeVariants } from './trees';
 import { CAMERA_FOV } from './camera';
@@ -444,12 +446,12 @@ async function loadSim(): Promise<Awaited<ReturnType<typeof loadTiledSim>>> {
   };
   const fetchFile = (name: string, init?: { signal?: AbortSignal }): Promise<Response> =>
     (name === MANIFEST_FILE ? manifestText.then((t) => new Response(t)) : files.fetch(name, init));
-  // a tile fetched for drawing ahead of the simulation is handed to it when it gets there (no second download), and
-  // chunks drawn beyond the simulated ones are fetched through the simulation's source (a request in flight is shared)
   const tiles = await drawTilesLoad;
   // a spawn tile that fails is tried again after its backoff; the loading screen says when
-  const t = await loadTiledSim(fetchFile, start, decode, { take: (key) => tiles.take(key), onRetry: (text) => { physicsNotice = text; showStatus(); } });
-  tiles.attach((key) => t.source.load(key));
+  const t = await loadTiledSim(fetchFile, start, decode, { onRetry: (text) => { physicsNotice = text; showStatus(); } });
+  // chunks drawn beyond the simulated ones get their objects files (decoded here: a few KB), not their sim tiles; one
+  // whose sim tile the simulation is fetching waits for it
+  tiles.attach(new ClientObjectSource(fileReader(fetchFile), t.dir), (key) => t.source.pending(key));
   physicsLoading = false; // only once the world is built
   showStatus();
   return t;

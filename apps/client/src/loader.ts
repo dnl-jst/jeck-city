@@ -97,7 +97,8 @@ const OBJECTS_RETRY_MS = 1000;
 
 /**
  * Streams world chunks around the player into `scene`: each chunk's GLB (none for a chunk without buildings or streets)
- * and, through DrawTiles, the objects of its sim tile, which the views draw while the chunk is in the scene.
+ * and, through DrawTiles, its objects (from the sim tile the simulation has, else from its objects file), which the views
+ * draw while the chunk is in the scene.
  */
 export class WorldLoader {
   private manifest: WorldManifestV3 | null = null;
@@ -255,7 +256,7 @@ export class WorldLoader {
     if (!chunk) throw new Error(`unknown chunk ${key}`);
     this.pending.add(key);
     try {
-      // the objects come with the GLB (the same tile the simulation may already have fetched)
+      // the objects come with the GLB (from the simulation's tile, or the chunk's objects file)
       const objects = this.tiles?.load(key).then((o) => o, (err: unknown) => err instanceof Error ? err : new Error(String(err)));
       let root: Object3D;
       if (chunk.glb) {

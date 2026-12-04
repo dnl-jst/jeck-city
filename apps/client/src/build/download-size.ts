@@ -28,16 +28,16 @@ const MAP_START_HALF = 400 + 12;
 interface ManifestLike {
   chunkSize: number;
   spawn: { x: number; z: number };
-  chunks: { key: string; ix: number; iz: number; glb: { file: string } | null; sim: { file: string } }[];
+  chunks: { key: string; ix: number; iz: number; glb: { file: string } | null; sim: { file: string }; obj: { file: string } | null }[];
   models: { chunk: string; file: string }[];
   mapTiles?: { size: number; tiles: { key: string; file: string }[]; overview: { file: string } };
 }
 
 /**
  * Which world files are downloaded at the start: everything that is not streamed by chunk (manifests, the map overview,
- * vehicles, figures), plus the drawn chunks within START_RADIUS of the spawn, their models and their sim tiles (the
- * objects drawn there), the sim tiles within SIM_START_RADIUS and the map tiles the square ±MAP_START_HALF around the
- * spawn touches. Streamed: chunk GLBs, building models, sim tiles, map tiles.
+ * vehicles, figures), plus the drawn chunks within START_RADIUS of the spawn, their models and, beyond the simulated
+ * ones, their objects files (the objects drawn there), the sim tiles within SIM_START_RADIUS and the map tiles the square
+ * ±MAP_START_HALF around the spawn touches. Streamed: chunk GLBs, building models, sim tiles, objects files, map tiles.
  */
 export function startWorldFiles(manifest: ManifestLike, files: readonly string[]): Set<string> {
   const size = manifest.chunkSize, { x, z } = manifest.spawn;
@@ -46,14 +46,15 @@ export function startWorldFiles(manifest: ManifestLike, files: readonly string[]
     Math.hypot(Math.max(c.ix * size - x, 0, x - (c.ix + 1) * size), Math.max(c.iz * size - z, 0, z - (c.iz + 1) * size));
   const near = new Set(manifest.chunks.filter((c) => centre(c) <= START_RADIUS).map((c) => c.key));
   const streamed = new Set([
-    ...manifest.chunks.flatMap((c) => [c.sim.file, ...(c.glb ? [c.glb.file] : [])]),
+    ...manifest.chunks.flatMap((c) => [c.sim.file, ...(c.glb ? [c.glb.file] : []), ...(c.obj ? [c.obj.file] : [])]),
     ...manifest.models.map((m) => m.file),
     ...(manifest.mapTiles?.tiles.map((t) => t.file) ?? []),
   ]);
   const wanted = new Set([
     ...manifest.chunks.filter((c) => near.has(c.key) && c.glb).map((c) => c.glb!.file),
     ...manifest.models.filter((m) => near.has(m.chunk)).map((m) => m.file),
-    ...manifest.chunks.filter((c) => near.has(c.key) || square(c) <= SIM_START_RADIUS).map((c) => c.sim.file),
+    ...manifest.chunks.filter((c) => square(c) <= SIM_START_RADIUS).map((c) => c.sim.file),
+    ...manifest.chunks.filter((c) => near.has(c.key) && square(c) > SIM_START_RADIUS && c.obj).map((c) => c.obj!.file),
     ...(manifest.mapTiles?.tiles.filter((t) => {
       const [kx, kz] = t.key.split('_').map(Number) as [number, number];
       const s = manifest.mapTiles!.size, h = MAP_START_HALF;

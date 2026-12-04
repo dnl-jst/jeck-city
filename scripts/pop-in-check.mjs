@@ -75,6 +75,7 @@ try {
       const file = own in index.files && path.includes('/world/') ? own : Object.entries(index.files).find(([, f]) => path.includes(f.hash))?.[0];
       if (!file) return path.includes('/audio/') ? 'sound' : 'code and page';
       if (/^sim_-?\d+_-?\d+\.bin$/.test(file)) return 'sim tiles';
+      if (/^obj_-?\d+_-?\d+\.bin$/.test(file)) return 'objects files';
       if (file.startsWith('chunk_') || file.startsWith('model_') || file.startsWith('transit_')) return 'city (GLB)';
       if (/^(car|bike|rack|character)_/.test(file)) return 'vehicles and figures';
       if (file.startsWith('map_')) return 'map tiles and overview';
@@ -171,11 +172,14 @@ try {
   }
   if (result.heap) console.log(`JS heap after the flight: ${(result.heap.used / 1e6).toFixed(0)} MB used of ${(result.heap.total / 1e6).toFixed(0)} MB`);
   {
-    // sim tiles downloaded during the flight: the simulation's (built) and the ones only drawn (their objects)
+    // sim tiles downloaded during the flight: the simulation's (built) and any other (none expected: drawn chunks get objects files)
     const sims = result.entries.filter((e) => e.start >= result.t0 && /\/sim_-?\d+_-?\d+\.bin/.test(e.name));
     const mbs = sims.reduce((n, e) => n + e.body, 0) / 1e6;
     const built = result.tiles?.built ?? 0;
     console.log(`sim tiles downloaded during the flight: ${sims.length} (${mbs.toFixed(1)} MB); built for the simulation: ${built}, only drawn: ${Math.max(0, sims.length - built)}`);
+    // the objects files: what the draw side fetched for the chunks drawn beyond the simulated ones
+    const objs = result.entries.filter((e) => e.start >= result.t0 && /\/obj_-?\d+_-?\d+\.bin/.test(e.name));
+    console.log(`objects files downloaded during the flight: ${objs.length} (${(objs.reduce((n, e) => n + e.body, 0) / 1e3).toFixed(0)} KB)`);
   }
   if (result.draw) console.log(`drawn at the end: ${Object.entries(result.draw).map(([k, v]) => `${k} ${v}`).join(', ')}`);
   // what limited it: the chunk downloads that started during the flight

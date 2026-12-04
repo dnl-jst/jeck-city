@@ -1,11 +1,11 @@
 import { afterEach, expect, test, vi } from 'vitest';
 import { Scene } from 'three';
 import { ChunkDirectory, type ChunkEntry, type SimTile, type TileObjects, type WorldIndex, type WorldManifestV3 } from '@nn/shared';
-import { DrawTiles, FRESH_KEEP_S, nearestStop, STOP_SEARCH, UNHELD_KEEP_S } from './draw-tiles';
+import { DrawTiles, nearestStop, STOP_SEARCH, UNHELD_KEEP_S } from './draw-tiles';
 import { WorldLoader } from './loader';
 import { WorldFiles } from './world-files';
 import { BoundaryGlow } from './boundary-glow';
-import { decodeHere, groundOf, loadTiledSim, takingFirst } from './sim-tiles';
+import { ClientObjectSource, decodeHere, fileReader, groundOf, loadTiledSim } from './sim-tiles';
 import { tileFiles } from './tile-world.test-util';
 
 const empty = (): TileObjects => ({ lamps: [], trees: [], parked: [], bikes: [], racks: [], shops: [], tramStops: [] });
@@ -18,7 +18,7 @@ const tile = (ix: number, iz: number, o: TileObjects = empty()): SimTile => ({
 
 afterEach(() => vi.unstubAllGlobals());
 
-test('tapped decodes are kept (objects only); a load before attach waits, after it goes through the source once', async () => {
+test('tapped decodes are kept (objects only); a load before attach waits, after it goes through the objects source once', async () => {
   const dir = new ChunkDirectory([entry(0, 0), entry(1, 0), entry(2, 0)]);
   const tiles = new DrawTiles(dir);
   const decode = tiles.tap(async (buf) => tile(new Uint8Array(buf)[0]!, 0));
@@ -29,20 +29,42 @@ test('tapped decodes are kept (objects only); a load before attach waits, after 
   void tiles.load('1_0').then((o) => { early = o; });
   await new Promise((r) => setTimeout(r, 0));
   expect(early).toBeNull(); // waits: no source yet
-  let answer!: (t: SimTile) => void;
-  tiles.attach((key) => {
-    asked.push(key);
-    return new Promise((r) => { answer = r; });
+  let answer!: (o: TileObjects) => void;
+  tiles.attach({
+    load: (key) => {
+      asked.push(key);
+      return new Promise((r) => { answer = r; });
+    },
   });
   const again = tiles.load('1_0'); // (the same request)
-  answer(tile(1, 0));
-  expect(await again).toEqual(empty());
-  expect(early).toEqual(empty());
+  const lamps = { ...empty(), lamps: [{ x: 250, y: 1, z: 3 }] };
+  answer(lamps);
+  expect(await again).toEqual(lamps);
+  expect(early).toEqual(lamps);
   expect(asked).toEqual(['1_0']);
-  // a failing tile rejects (the source backs off), and is asked again on the next load
-  tiles.attach(() => Promise.reject(new Error('sim tile 2_0: 503')));
+  // a failing objects file rejects (the source backs off), and is asked again on the next load
+  tiles.attach({ load: () => Promise.reject(new Error('objects file 2_0: 503')) });
   await expect(tiles.load('2_0')).rejects.toThrow(/503/);
   await expect(tiles.load('2_0')).rejects.toThrow(/503/);
+});
+
+test('a drawn chunk whose sim tile the simulation is fetching waits for that tile; if it fails, its objects file is fetched', async () => {
+  const tiles = new DrawTiles(new ChunkDirectory([entry(0, 0), entry(1, 0), entry(2, 0)]));
+  const asked: string[] = [];
+  const lamps = { ...empty(), lamps: [{ x: 250, y: 1, z: 3 }] }, full = { ...lamps, trees: [{ x: 251, y: 1, z: 3 }] };
+  let arrive!: (t: SimTile) => void, fail!: (e: unknown) => void;
+  const simLoading = new Map<string, Promise<SimTile>>([['0_0', new Promise((r) => { arrive = r; })], ['1_0', new Promise((_, j) => { fail = j; })]]);
+  tiles.attach({ load: async (key) => { asked.push(key); return lamps; } }, (key) => simLoading.get(key));
+  const a = tiles.load('0_0'), b = tiles.load('1_0'), c = tiles.load('2_0');
+  await new Promise((r) => setTimeout(r, 0));
+  expect(asked).toEqual(['2_0']); // (nobody fetches 2_0's sim tile)
+  tiles.offer('0_0', full); // (the tapped decode, before the simulation's load resolves)
+  arrive(tile(0, 0, full));
+  expect(await a).toBe(full);
+  fail(new Error('sim tile 1_0: 503'));
+  expect(await b).toBe(lamps);
+  expect(await c).toBe(lamps);
+  expect(asked).toEqual(['2_0', '1_0']);
 });
 
 test('drawn chunks: show/hide count revisions; near asks the directory grid only; prune forgets what nothing holds', () => {
@@ -93,7 +115,7 @@ test('the loader draws a chunk\'s objects while its GLB is in the scene; a chunk
   const files: WorldIndex['files'] = { 'chunk_5_0.glb': { hash: '1'.repeat(32), bytes: 1 } };
   const tiles = new DrawTiles(new ChunkDirectory(m.chunks));
   const lamps = { ...empty(), lamps: [{ x: 50, y: 3, z: 50 }] };
-  tiles.attach(async (key) => (key === '0_0' ? tile(0, 0, lamps) : new Promise(() => {})));
+  tiles.attach({ load: async (key) => (key === '0_0' ? lamps : new Promise(() => {})) });
   const loader = new WorldLoader(new Scene(), new WorldFiles({ version: 1, files }, null));
   await loader.init(() => {}, undefined, undefined, Promise.resolve(m), tiles);
   await new Promise((r) => setTimeout(r, 0));
@@ -109,12 +131,12 @@ test('a strip world booted around the spawn: the drawn objects come from the dec
   const w = tileFiles();
   const fetchFile = async (name: string) => new Response(w.files.get(name)!.slice(0));
   const tiles = new DrawTiles(new ChunkDirectory(w.manifest.chunks));
-  const { sim, source } = await loadTiledSim(fetchFile, undefined, tiles.tap(decodeHere));
+  const { sim, source, dir } = await loadTiledSim(fetchFile, undefined, tiles.tap(decodeHere));
   await sim.tiled!.settled();
-  tiles.attach((key) => source.load(key));
+  tiles.attach(new ClientObjectSource(fileReader(fetchFile), dir), (key) => source.pending(key));
   // lamp 0 (60, 30) of chunk 0_0: from the sim's own download, no second request
   expect((await tiles.load('0_0')).lamps).toEqual([{ x: 60, y: 0, z: 30 }]);
-  // lamp 1 at x = 1400 (7_0, not simulated): fetched for drawing through the same source
+  // lamp 1 at x = 1400 (7_0, not simulated): its objects file, fetched for drawing
   expect((await tiles.load('7_0')).lamps.map((l) => l.x)).toEqual([1400]);
   expect(sim.tiled!.loaded('7_0')).toBe(false);
   // the ring stands at x = −190 (simulated, 190 m from the spawn) and x = 1590 (not): walls there only
@@ -130,41 +152,31 @@ test('a strip world booted around the spawn: the drawn objects come from the dec
   expect(glow.stats().pieces).toBe(2);
 });
 
-test('a tile fetched for drawing is handed to the simulation when it wants it soon (no second download); kept only a while', async () => {
-  let now = 0;
-  const dir = new ChunkDirectory([entry(0, 0), entry(1, 0), entry(2, 0)]);
-  const tiles = new DrawTiles(dir, () => now);
-  const asked: string[] = [];
-  const load = async (key: string) => { asked.push(key); const [ix, iz] = key.split('_').map(Number); return tile(ix!, iz!); };
-  tiles.attach(load);
-  const simLoad = (key: string) => takingFirst((k) => tiles.take(k), { load }).load(key);
-  await tiles.load('1_0');
-  await tiles.load('2_0');
-  const t = await simLoad('1_0');
-  expect([t.ix, t.iz]).toEqual([1, 0]);
-  expect(asked).toEqual(['1_0', '2_0']); // (taken, not fetched again)
-  await simLoad('1_0'); // (taken once: a later load is the source's)
-  expect(asked).toEqual(['1_0', '2_0', '1_0']);
-  now = FRESH_KEEP_S * 1000 + 1;
-  tiles.prune();
-  await simLoad('2_0');
-  expect(asked).toEqual(['1_0', '2_0', '1_0', '2_0']);
-});
-
-test('booted as boot.ts wires it: a tile fetched for drawing is handed to the simulation without a second download', async () => {
+test('booted as boot.ts wires it: a draw-only chunk fetches its objects file, never its sim tile; once simulated, its sim tile is fetched once', async () => {
   const w = tileFiles();
   const asked: string[] = [];
   const fetchFile = async (name: string) => { asked.push(name); return new Response(w.files.get(name)!.slice(0)); };
   const tiles = new DrawTiles(new ChunkDirectory(w.manifest.chunks));
-  const { sim, source } = await loadTiledSim(fetchFile, undefined, tiles.tap(decodeHere), { take: (key) => tiles.take(key) });
+  const { sim, source, dir } = await loadTiledSim(fetchFile, undefined, tiles.tap(decodeHere));
   await sim.tiled!.settled();
-  tiles.attach((key) => source.load(key));
-  expect((await tiles.load('7_0')).lamps.map((l) => l.x)).toEqual([1400]); // drawn ahead of the simulation
-  await new Promise((r) => setTimeout(r, 0)); // (the draw side's request is over: not one the simulation could join)
+  tiles.attach(new ClientObjectSource(fileReader(fetchFile), dir), (key) => source.pending(key));
+  const simTiles = () => asked.filter((f) => f.startsWith('sim_'));
+  const before = simTiles();
+  expect(before).not.toContain('sim_7_0.bin');
+  // the simulated chunk 0_0: its objects from the simulation's tile, no objects file
+  expect((await tiles.load('0_0')).lamps).toEqual([{ x: 60, y: 0, z: 30 }]);
+  // 7_0, drawn ahead of the simulation: its objects file only (lamp 1; car 2 is not drawn from it)
+  const drawn = await tiles.load('7_0');
+  expect([drawn.lamps.map((l) => l.x), drawn.parked]).toEqual([[1400], []]);
+  expect(asked.filter((f) => f.startsWith('obj_'))).toEqual(['obj_7_0.bin']);
+  expect(simTiles()).toEqual(before);
   expect(sim.tiled!.loaded('7_0')).toBe(false);
+  // the simulation gets there: the sim tile, once; its objects (with car 2) replace the drawn ones in the cache
   await sim.tiled!.ensure([{ x: 1400, z: 0 }], 1000);
   expect(sim.tiled!.loaded('7_0')).toBe(true);
   expect(asked.filter((f) => f === 'sim_7_0.bin')).toEqual(['sim_7_0.bin']);
+  expect((await tiles.load('7_0')).parked).toHaveLength(1);
+  expect(asked.filter((f) => f.startsWith('obj_'))).toEqual(['obj_7_0.bin']);
 });
 
 /** A loader over chunks 0_0 (objects only, its tile answered by the test) and 5_0 (GLB, never answered), booted at 0_0. */
@@ -176,14 +188,14 @@ async function pendingLoader() {
   };
   vi.stubGlobal('fetch', () => new Promise(() => {}));
   const tiles = new DrawTiles(new ChunkDirectory(m.chunks));
-  const answers: ((t: SimTile) => void)[] = [];
-  tiles.attach((key) => (key === '0_0' ? new Promise<SimTile>((r) => answers.push(r)) : new Promise(() => {})));
+  const answers: ((o: TileObjects) => void)[] = [];
+  tiles.attach({ load: (key) => (key === '0_0' ? new Promise<TileObjects>((r) => answers.push(r)) : new Promise(() => {})) });
   const loader = new WorldLoader(new Scene(), new WorldFiles({ version: 1, files: { 'chunk_5_0.glb': { hash: '1'.repeat(32), bytes: 1 } } }, null));
   await loader.init(() => {}, undefined, undefined, Promise.resolve(m), tiles);
   expect([...loader.loadedKeys()]).toEqual(['0_0']);
   const lamps = { ...empty(), lamps: [{ x: 50, y: 3, z: 50 }] };
   const settle = () => new Promise((r) => setTimeout(r, 0));
-  return { loader, tiles, answer: () => answers.forEach((r) => r(tile(0, 0, lamps))), asked: () => answers.length, lamps, settle };
+  return { loader, tiles, answer: () => answers.forEach((r) => r(lamps)), asked: () => answers.length, lamps, settle };
 }
 
 test('objects that arrive after their chunk was unloaded are not drawn', async () => {
