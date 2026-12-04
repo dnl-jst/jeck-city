@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { contentHash } from '../worldindex.js';
 
@@ -11,12 +11,13 @@ export type Note = { input: string; files: NoteFile[] };
 /**
  * The notes of one world area: key (a file kind and a chunk, e.g. `glb 3_-2`) → its note. `set` replaces a key's note;
  * `flush` makes everything set so far durable (a note is set only once its files are completely written, so whatever
- * a flush saved describes files that existed). A second implementation over the bucket (Task 6) only needs these three.
+ * a flush saved describes files that existed); `prune`: the final flush may drop the keys this run never set (chunks
+ * that no longer exist; a kept chunk's note is set again). FileNotes keeps them in a file, StoreNotes in the bucket.
  */
 export interface Notes {
   get(key: string): Note | undefined;
   set(key: string, note: Note): void;
-  flush(): Promise<void>;
+  flush(o?: { prune?: boolean }): Promise<void>;
 }
 
 /** Where a world's files go: whether a noted file is there with its bytes, and writing one (atomically) with its note entry. */
@@ -37,17 +38,41 @@ export function areaKey(boundary: readonly { x: number; z: number }[]): string {
   return h.digest('hex').slice(0, 32);
 }
 
+/** A flushed notes file's temp file older than this is left from an aborted run (a flush takes milliseconds). */
+const STALE_PART_MS = 3600_000;
+
 const isNote = (n: unknown): n is Note => {
   const o = n as Note;
   return typeof o === 'object' && o !== null && typeof o.input === 'string' && Array.isArray(o.files) &&
     o.files.every((f) => typeof f === 'object' && f !== null && typeof f.name === 'string' && typeof f.hash === 'string' && Number.isInteger(f.bytes));
 };
 
+/** The notes of `area` in a notes file's text (`{ format, area, notes }`); a malformed, foreign or other-format text gives none. */
+export function parseNotes(text: string, area: string): Map<string, Note> {
+  const notes = new Map<string, Note>();
+  try {
+    const j = JSON.parse(text) as { format?: unknown; area?: unknown; notes?: Record<string, unknown> };
+    if (j.format === NOTES_FORMAT && j.area === area && j.notes && typeof j.notes === 'object')
+      for (const [k, n] of Object.entries(j.notes)) if (isNote(n)) notes.set(k, n);
+  } catch { /* unreadable: no notes */ }
+  return notes;
+}
+
+/** A notes file's text: `{ format, area, notes }` with the keys sorted (the same notes give the same bytes). */
+export function notesText(area: string, notes: ReadonlyMap<string, Note>): string {
+  const sorted: Record<string, Note> = {};
+  for (const k of [...notes.keys()].sort()) sorted[k] = notes.get(k)!;
+  return JSON.stringify({ format: NOTES_FORMAT, area, notes: sorted });
+}
+
+/** A copy of `note` with only its fields (no stray properties of the caller's objects). */
+export const copyNote = (note: Note): Note => ({ input: note.input, files: note.files.map((f) => ({ name: f.name, hash: f.hash, bytes: f.bytes })) });
+
 /**
  * Notes in one JSON file per area: `<dir>/<area>.json`, `{ format, area, notes: { key: Note } }` with sorted keys.
  * A missing, unreadable or foreign file counts as no notes (everything is built). flush writes a temp file of its own
- * and renames it into place (atomic: a reader sees the old or the new file, never half of one). `prune`: the final
- * flush may drop the keys this run never set (chunks that no longer exist; a kept chunk's note is set again).
+ * and renames it into place (atomic: a reader sees the old or the new file, never half of one). `open` removes the
+ * temp files of this area's notes that an aborted flush left (older than an hour: a running flush is never touched).
  */
 export class FileNotes implements Notes {
   private seen = new Set<string>();
@@ -55,13 +80,12 @@ export class FileNotes implements Notes {
 
   static async open(dir: string, area: string): Promise<FileNotes> {
     const path = join(dir, `${area}.json`);
-    const notes = new Map<string, Note>();
+    await removeStaleParts(dir, area);
+    let text = '';
     try {
-      const j = JSON.parse(await readFile(path, 'utf8')) as { format?: unknown; area?: unknown; notes?: Record<string, unknown> };
-      if (j.format === NOTES_FORMAT && j.area === area && j.notes && typeof j.notes === 'object')
-        for (const [k, n] of Object.entries(j.notes)) if (isNote(n)) notes.set(k, n);
-    } catch { /* none yet, or unreadable: no notes */ }
-    return new FileNotes(path, area, notes);
+      text = await readFile(path, 'utf8');
+    } catch { /* none yet: no notes */ }
+    return new FileNotes(path, area, parseNotes(text, area));
   }
 
   get size(): number {
@@ -73,23 +97,40 @@ export class FileNotes implements Notes {
   }
 
   set(key: string, note: Note): void {
-    this.notes.set(key, { input: note.input, files: note.files.map((f) => ({ name: f.name, hash: f.hash, bytes: f.bytes })) });
+    this.notes.set(key, copyNote(note));
     this.seen.add(key);
   }
 
   async flush(o?: { prune?: boolean }): Promise<void> {
     if (o?.prune) for (const k of [...this.notes.keys()]) if (!this.seen.has(k)) this.notes.delete(k);
-    const notes: Record<string, Note> = {};
-    for (const k of [...this.notes.keys()].sort()) notes[k] = this.notes.get(k)!;
     await mkdir(join(this.path, '..'), { recursive: true });
     const part = `${this.path}.${process.pid}.${randomBytes(4).toString('hex')}.part`;
     try {
-      await writeFile(part, JSON.stringify({ format: NOTES_FORMAT, area: this.area, notes }));
+      await writeFile(part, notesText(this.area, this.notes));
       await rename(part, this.path);
     } catch (err) {
       await rm(part, { force: true }); // (the temp file this call wrote)
       throw err;
     }
+  }
+}
+
+/** The temp files FileNotes.flush writes for `area` (`<area>.json.<pid>.<8 hex>.part`), exactly. */
+const notesPart = (area: string) => new RegExp(`^${area.replace(/[^0-9A-Za-z_-]/g, (c) => `\\${c}`)}\\.json\\.\\d+\\.[0-9a-f]{8}\\.part$`);
+
+/** Removes the notes temp files of `area` in `dir` older than STALE_PART_MS (left by a flush that was cut off). */
+async function removeStaleParts(dir: string, area: string): Promise<void> {
+  let names: string[];
+  try {
+    names = await readdir(dir);
+  } catch {
+    return; // (no folder yet)
+  }
+  const part = notesPart(area);
+  for (const name of names.filter((n) => part.test(n))) {
+    try {
+      if (Date.now() - (await stat(join(dir, name))).mtimeMs > STALE_PART_MS) await rm(join(dir, name), { force: true }); // (a temp file of FileNotes.flush)
+    } catch { /* gone meanwhile */ }
   }
 }
 

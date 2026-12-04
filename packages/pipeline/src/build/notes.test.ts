@@ -1,4 +1,4 @@
-import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rm, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -51,6 +51,17 @@ describe('FileNotes', () => {
     await b.flush({ prune: true });
     const c = await FileNotes.open(dir, 'a');
     expect([c.get('x'), c.get('y'), c.get('z')]).toEqual([note('x'), note('y2'), undefined]);
+  });
+
+  it('open removes the temp files an aborted flush of this area left (older than an hour), nothing else', async () => {
+    const old = ['a.json.123.0badcafe.part', 'a.json.9.00000000.part'];
+    const keep = ['a.json.124.deadbeef.part' /* (recent: a flush may be writing it) */, 'b.json.1.0badcafe.part', 'a.json.x.0badcafe.part', 'a.json', 'xa.json.1.0badcafe.part'];
+    for (const n of [...old, ...keep]) await writeFile(join(dir, n), n === 'a.json' ? JSON.stringify({ format: 1, area: 'a', notes: { k: note('i') } }) : '{}');
+    const hourAgo = new Date(Date.now() - 3600_000 - 60_000);
+    for (const n of [...old, ...keep.slice(1)]) await utimes(join(dir, n), hourAgo, hourAgo);
+    const n = await FileNotes.open(dir, 'a');
+    expect(n.get('k')).toEqual(note('i'));
+    expect((await readdir(dir)).sort()).toEqual([...keep].sort());
   });
 
   it('areaKey depends on every boundary point', () => {

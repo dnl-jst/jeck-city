@@ -12,6 +12,22 @@ export type ChunkRun = { notes: Notes; out: WorldOutput; base: string; flushMs?:
 /** A chunk GLB in the world (for the directory). */
 export type ChunkGlb = { key: string; file: string; bytes: number };
 
+/**
+ * Runs `body`, then saves the notes: also when `body` fails (they only ever name files completely written), but then
+ * the caller sees `body`'s error, not one of the save (that would hide why the run stopped).
+ */
+async function savingNotes<T>(run: ChunkRun, body: () => Promise<T>): Promise<T> {
+  let result: T;
+  try {
+    result = await body();
+  } catch (err) {
+    await run.notes.flush().catch(() => { /* (the original failure is reported) */ });
+    throw err;
+  }
+  await run.notes.flush();
+  return result;
+}
+
 /** Saves the notes when `flushMs` has passed since the last save. */
 function flusher(run: ChunkRun): () => Promise<void> {
   let last = performance.now();
@@ -36,7 +52,7 @@ export function tileReuse(run: ChunkRun): TileReuse {
  * Writes the GLBs of the chunks `geoms` yields (chunkGeometries with glbReuse(run)): a built chunk is passed through
  * `finish` (e.g. the openings punched in), encoded and written, and only then noted under `glb <key>`; a kept chunk is
  * noted again as it was; an empty one is noted with no files. The notes are saved now and then and at the end, also
- * when a write fails (they only ever name files completely written). Returns the GLBs of the world in chunk order and
+ * when a write fails (they only ever name files completely written; the write's error is the one reported). Returns the GLBs of the world in chunk order and
  * the keys of the chunks built (the others were kept; empty ones are in neither).
  */
 export async function writeChunkGlbs(geoms: AsyncIterable<ChunkGeometry>, run: ChunkRun, finish: (c: ChunkGeometry) => ChunkGeometry = (c) => c):
@@ -44,7 +60,7 @@ export async function writeChunkGlbs(geoms: AsyncIterable<ChunkGeometry>, run: C
   const chunks: ChunkGlb[] = [], built: string[] = [];
   let kept = 0, buildMs = 0, encodeMs = 0;
   const flush = flusher(run);
-  try {
+  await savingNotes(run, async () => {
     let t = performance.now();
     for await (const c of geoms) {
       if (c.input === undefined) throw new Error(`chunk ${c.key}: no input hash (chunkGeometries without reuse)`);
@@ -67,9 +83,7 @@ export async function writeChunkGlbs(geoms: AsyncIterable<ChunkGeometry>, run: C
       await flush();
       t = performance.now();
     }
-  } finally {
-    await run.notes.flush();
-  }
+  });
   return { chunks, built, kept, buildMs, encodeMs };
 }
 
@@ -82,7 +96,7 @@ export async function writeSimFiles(input: TileInput, run: ChunkRun, stats?: Til
   const entries: ChunkEntry[] = [], built: string[] = [];
   let kept = 0;
   const flush = flusher(run);
-  try {
+  await savingNotes(run, async () => {
     for await (const { entry, data, obj, input: tileIn } of buildSimTiles(input, stats, tileReuse(run))) {
       const key = `tile ${entry.key}`;
       if (!data) {
@@ -97,8 +111,6 @@ export async function writeSimFiles(input: TileInput, run: ChunkRun, stats?: Til
       entries.push(entry);
       await flush();
     }
-  } finally {
-    await run.notes.flush();
-  }
+  });
   return { entries, built, kept };
 }
