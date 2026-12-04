@@ -1,5 +1,5 @@
 # Builds the production image (game server + built client + world, one port; with the repository variable WORLD_URL
-# the world is published to object storage first and the image carries only the server's world files) and pushes it to GitHub Container Registry: ghcr.io/<owner>/nippes-nights. Deploy
+# the world is built straight into object storage and the image carries only the server's world files) and pushes it to GitHub Container Registry: ghcr.io/<owner>/nippes-nights. Deploy
 # it behind a TLS reverse proxy (see deploy/Caddyfile.example, README "Mehrspieler betreiben").
 #
 # Runs automatically only for tags `v*`; main (and any other branch) is built by starting the workflow manually
@@ -56,9 +56,32 @@ jobs:
       - name: GNU time for the memory check
         run: test -x /usr/bin/time || { sudo apt-get update && sudo apt-get install -y time; }
 
-      # Prints run time and peak RSS; fails when the peak RSS exceeds the pipeline's 4 GB budget.
+      # Image variant. With the repository variable WORLD_URL set, the world is built into object storage and the
+      # image carries only the files the server loads (WORLD_FILES=server); browsers load the world from the bucket.
+      # Without it the image carries the whole world (WORLD_FILES=full) and nothing is published. WORLD_URL may only
+      # be set once the bucket has its CORS rule (deploy/object-storage-cors.json): without it browsers cannot load
+      # the world from there.
+      - id: variant
+        run: echo "world_files=${{ vars.WORLD_URL != '' && 'server' || 'full' }}" >> "$GITHUB_OUTPUT"
+
+      # Both print run time and peak RSS and fail when the peak RSS exceeds the pipeline's 4 GB budget.
       - name: Build the world (apps/client/public/world)
+        if: steps.variant.outputs.world_files == 'full'
         run: node scripts/pipeline-peak.mjs --max 4096 --
+
+      # Straight into the bucket (`--bucket`): every finished file is uploaded under its content hash during the run
+      # (objects already there are not uploaded again), the build notes live in the bucket (builds/), so chunks the
+      # bucket already holds are not built again on this fresh runner; worlds/<hash>.json is written last. Only the
+      # server's files (index.json, manifest.json, sim_*.bin) stay in apps/client/public/world for the image.
+      - name: Build the world into object storage (the server's files into apps/client/public/world)
+        if: steps.variant.outputs.world_files == 'server'
+        run: node scripts/pipeline-peak.mjs --max 4096 -- --bucket
+        env:
+          S3_ENDPOINT: ${{ secrets.S3_ENDPOINT }}
+          S3_REGION: ${{ secrets.S3_REGION }}
+          S3_BUCKET: ${{ secrets.S3_BUCKET }}
+          S3_ACCESS_KEY_ID: ${{ secrets.S3_ACCESS_KEY_ID }}
+          S3_SECRET_ACCESS_KEY: ${{ secrets.S3_SECRET_ACCESS_KEY }}
 
       # saved right away, so a later failing step (tests, image) does not throw the downloads away; also when the
       # build itself failed (every file in data/raw is checked against the lock before use), so the next run does not
@@ -71,25 +94,6 @@ jobs:
 
       - run: npm run typecheck
       - run: npm test
-
-      # Image variant. With the repository variable WORLD_URL set, the world is published to object storage and the
-      # image carries only the files the server loads (WORLD_FILES=server); browsers load the world from the bucket.
-      # Without it the image carries the whole world (WORLD_FILES=full) and nothing is published. WORLD_URL may only
-      # be set once the bucket has its CORS rule (deploy/object-storage-cors.json): without it browsers cannot load
-      # the world from there.
-      - id: variant
-        run: echo "world_files=${{ vars.WORLD_URL != '' && 'server' || 'full' }}" >> "$GITHUB_OUTPUT"
-
-      # Upload the world (content-addressed objects, never overwritten; worlds/<hash>.json last).
-      - name: Publish the world to object storage
-        if: steps.variant.outputs.world_files == 'server'
-        run: npm run world:publish
-        env:
-          S3_ENDPOINT: ${{ secrets.S3_ENDPOINT }}
-          S3_REGION: ${{ secrets.S3_REGION }}
-          S3_BUCKET: ${{ secrets.S3_BUCKET }}
-          S3_ACCESS_KEY_ID: ${{ secrets.S3_ACCESS_KEY_ID }}
-          S3_SECRET_ACCESS_KEY: ${{ secrets.S3_SECRET_ACCESS_KEY }}
 
       # Full image only: compressing the >1 GB world takes most of the image build. The pipeline is deterministic, so
       # between runs nearly every world file is unchanged: the compressed variants are kept in .precompress-cache (by

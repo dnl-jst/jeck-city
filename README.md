@@ -15,7 +15,9 @@ npm run typecheck
 
 `npm run pipeline` prüft zuerst `data/raw` gegen `data/raw.lock.json` und lädt, was fehlt oder nicht passt, aus dem
 öffentlichen Spiegel (ohne Zugangsdaten; beim ersten Mal 328 MB, entpackt 1,9 GB). Overpass, opengeodata.nrw.de und
-download.vrs.de fragt ein normaler Lauf nie. Ein Lauf dauert etwa 5,6–7,5 Minuten und braucht höchstens 4 GB
+download.vrs.de fragt ein normaler Lauf nie. Ein Lauf ohne Vermerke (siehe „Nur Geändertes bauen“) dauert auf einem
+ruhigen Rechner mit vorhandenem Gebäude-Cache ≈ 7,8 Minuten (gemessen 466 s), ein Lauf ohne Änderung ≈ 3,5 Minuten
+(209 s, ebenfalls ruhig); unter Last anderer Prozesse länger (gemessen 563 s und 294 s). Er braucht höchstens 4 GB
 Arbeitsspeicher (gemessen ≈ 2,3 GB Spitze mit vorhandenem Gebäude-Cache; Node läuft mit `--max-old-space-size=4096`). Das Gelände liegt nie als ganzes Raster im Speicher: Seine Fassungen T0–T3 sind
 Geländedateien (`terrain/file.ts`) in einem eigenen Arbeitsordner je Lauf (`data/cache/terrain/<pid>-<zufall>/`, am Ende des
 Laufs gelöscht, auch bei einem Fehler; nach einem Abbruch räumt der nächste Lauf den Ordner weg), gelesen über kleine
@@ -33,6 +35,7 @@ die `index.json` schreibt.
 
 ```
 npm run pipeline -- --out <ordner>                   # Welt woanders hin schreiben (unbekannte Argumente: Exit 2)
+npm run pipeline -- --bucket                         # direkt in den Bucket bauen (siehe „Welt im Objektspeicher“)
 npm run world:compare -- <ordnerA> <ordnerB>         # zwei Welten Datei für Datei vergleichen (Exit 0 = gleich)
 node scripts/pipeline-peak.mjs [--max <MB>] --       # Pipeline mit Laufzeit und Spitzen-Speicher (Exit 1 über --max)
 ```
@@ -51,7 +54,9 @@ Objekte, ihre fertig zerlegte Kollision, ihr Gelände mit Rand und – wenn Räd
 Gelände der acht Nachbarn. Dazu jeweils der Code der Pipeline und von `packages/shared`, die Abhängigkeiten laut Lock
 (ohne die eigene Version) und die Formatversionen: Eine Code-Änderung baut alles neu. Ein Vermerk wird erst gesetzt,
 wenn seine Dateien vollständig geschrieben sind. Die Planung und die Kollisionsschritte laufen weiter für die ganze
-Welt; ein Lauf ohne Änderung dauert deshalb noch ≈ 5 Minuten statt ≈ 8–9 (gemessen 294 s gegenüber 563 s kalt).
+Welt; ein Lauf ohne Änderung dauert deshalb noch ≈ 3,5 Minuten statt ≈ 7,8 (Zeiten oben). Mit `--bucket` liegen die
+Vermerke im Bucket (`builds/<Gebiet>.json`) und gelten für jeden Rechner, der dorthin baut (siehe „Welt im
+Objektspeicher“).
 
 ### Die Welt
 
@@ -61,8 +66,10 @@ Die Stadt ist in Chunks von 200 × 200 m geteilt. Ein voller Lauf schreibt in de
   und das Chunk-Verzeichnis: je Chunk seine Dateien und die Zahl seiner Autos, Räder und Laternen (daraus die IDs);
 - `sim_<ix>_<iz>.bin`: je Chunk die Kachel der Simulation – Gelände (mit 8 m Rand), Kollision (Stadt und Stadtbahn,
   fertig zerlegt), Laternen, Bäume, Autos, Räder, Ständer, Läden und Haltestellen mit ihrer fertigen Lage. Server und
-  Client lesen dieselben Kacheln, beide nur die um die Spieler (der Server die um alle verbundenen Spieler). Eine
-  Kachel hängt nur von ihrem Chunk ab (das Gelände speichert seine eigene Grundhöhe);
+  Client lesen dieselben Kacheln, beide nur die um die Spieler (der Server die um alle verbundenen Spieler). Zum
+  Lesen braucht eine Kachel nichts außer sich selbst (das Gelände speichert seine eigene Grundhöhe); gebaut wird sie
+  aus ihrem Chunk und – wenn Räder oder Ständer darauf stehen – aus Kollision und Gelände der acht Nachbarn (die Räder
+  stehen auf deren Flächen);
 - `obj_<ix>_<iz>.bin`: je Chunk mit etwas, das der Client aus den Kacheln zeichnet, nur diese Dinge (Laternen, Bäume,
   Ständer, Ladenschilder, Haltestellen) – ein paar KB statt der ganzen Kachel. Der Client lädt sie für Chunks, die er
   zeichnet, aber nicht simuliert; der Server liest sie nicht;
@@ -193,11 +200,11 @@ Logs enthalten keine Klartext-IP, sondern einen gesalzenen SHA-256-Präfix.
 
 Die Welt (über 1 GB) muss nicht im Image liegen: Sie liegt in einem S3-kompatiblen Bucket (Hetzner Object Storage),
 das Image enthält nur die Server-Dateien (`WORLD_FILES=server`), und mit `WORLD_URL` laden die Browser die Welt direkt
-aus dem Bucket. Die GitHub Action tut das nur, wenn die Repository-Variable `WORLD_URL` gesetzt ist: Dann lädt sie die
-Welt vor dem Image-Bau in den Bucket und baut das schlanke Image. Ohne die Variable baut sie wie bisher das Image mit
-der ganzen Welt (`WORLD_FILES=full`) und veröffentlicht nichts. Die Objekte heißen nach dem Hash ihres Inhalts
-(`objects/<hh>/<hash>.<ext>`) und werden nie überschrieben; unveränderte Dateien lädt der Browser also aus seinem Cache,
-und ein neues Veröffentlichen lädt nur geänderte Dateien hoch. `worlds/<welt-hash>.json` wird zuletzt geschrieben.
+aus dem Bucket. Die GitHub Action tut das nur, wenn die Repository-Variable `WORLD_URL` gesetzt ist: Dann baut sie die
+Welt direkt in den Bucket (`--bucket`, siehe unten) und baut das schlanke Image. Ohne die Variable baut sie wie bisher
+das Image mit der ganzen Welt (`WORLD_FILES=full`) und veröffentlicht nichts. Die Objekte heißen nach dem Hash ihres
+Inhalts (`objects/<hh>/<hash>.<ext>`) und werden nie überschrieben; unveränderte Dateien lädt der Browser also aus seinem
+Cache, und ein neues Veröffentlichen lädt nur geänderte Dateien hoch. `worlds/<welt-hash>.json` wird zuletzt geschrieben.
 
 Einrichten:
 
@@ -222,13 +229,32 @@ Einrichten:
    ```
 4. Auf das schlanke Image umstellen, in dieser Reihenfolge:
    1. Zuerst auf dem Server `WORLD_URL` in `deploy/.env` setzen und `docker compose up -d game` (die Welt des
-      laufenden Images muss dann schon im Bucket liegen: vorher `npm run world:publish`; `/healthz` zeigt
+      laufenden Images muss dann schon im Bucket liegen: vorher `npm run world:publish` oder
+      `npm run pipeline -- --bucket`; `/healthz` zeigt
       `"worldPublished":true`).
    2. Erst danach die Repository-Variable `WORLD_URL` setzen: Ab dann baut die Action schlanke Images
       (`WORLD_FILES=server`). Ein schlankes Image ohne `WORLD_URL` verweigert den Start – deshalb muss der Server die
       Adresse schon haben, bevor das erste schlanke Image kommt.
 
-Veröffentlichen (die Action tut das bei gesetzter Repository-Variable `WORLD_URL` vor dem Image-Bau):
+Veröffentlichen, am besten gleich beim Bauen (so tut es die Action bei gesetzter Repository-Variable `WORLD_URL`):
+
+```
+npm run pipeline -- --bucket
+```
+
+Jede fertige Datei wird noch während des Laufs unter ihrem Inhalts-Hash hochgeladen (bis zu acht zugleich; was der
+Bucket schon hat, nicht noch einmal), mit derselben Kodierung wie bei `world:publish` (Brotli, wo kleiner). Die
+Vermerke, welcher Chunk aus welchen Eingaben gebaut wurde, liegen im Bucket unter `builds/<Gebiet>.json`: Ein Lauf auf
+einem frischen Rechner (der Action) baut keinen Chunk, den der Bucket schon hat. Ein Vermerk wird erst in den Bucket
+geschrieben, wenn alle Dateien, die er nennt, dort liegen; `worlds/<welt-hash>.json` zuletzt, nachdem eine letzte
+Auflistung jedes Objekt der Welt gefunden hat. Lokal (Standard `apps/client/public/world`, oder `--out`) bleiben nur die
+Dateien, die der Server liest: `index.json`, `manifest.json` und die `sim_*.bin` – Kacheln, die nicht neu gebaut
+werden, werden dafür aus dem Bucket geholt, sonst nichts. Ein abgebrochener Lauf hinterlässt höchstens Objekte, die
+keine Welt nennt (`world:prune` räumt sie auf); der nächste Lauf lädt nur hoch, was fehlt. Die Zugangsdaten kommen aus
+der Umgebung oder aus `.env`. Die Vermerke in `data/cache/builds/` gelten dabei nur für Chunks, zu denen der Bucket
+keinen Vermerk hat, und werden nicht verändert.
+
+Eine vorhandene Welt nachträglich veröffentlichen geht weiterhin:
 
 ```
 npm run pipeline         # oder eine vorhandene Welt
@@ -237,7 +263,9 @@ npm run world:publish
 ```
 
 Alte Welten aufräumen: behält die laufende Welt (aus `/healthz` des Live-Servers) und die letzten fünf. Erst ohne
-`--delete` ansehen, was entfernt würde, dann mit `--delete` löschen; nicht während eines Veröffentlichens laufen lassen.
+`--delete` ansehen, was entfernt würde, dann mit `--delete` löschen; nicht während eines Veröffentlichens oder eines
+Laufs mit `--bucket` laufen lassen (dieser könnte sonst vor `worlds/<welt-hash>.json` abbrechen). Die Vermerke unter `builds/`
+bleiben; nennt einer ein entferntes Objekt, wird sein Chunk beim nächsten Lauf neu gebaut.
 Objekte, die jünger als 24 Stunden sind, bleiben in jedem Fall liegen (ein Veröffentlichen könnte sie gerade brauchen);
 die Ausgabe listet sie gesondert.
 
