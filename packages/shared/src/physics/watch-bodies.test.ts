@@ -22,3 +22,31 @@ describe('watchBodies', () => {
     expect(() => watchBodies(fakeWorld(WATCHED_RAW_METHODS), { touched: () => {} })).not.toThrow();
   });
 });
+
+describe('removeFixedBody', () => {
+  test('removes a fixed body with its colliders (gone from the collider set, the others kept) without rapier.js\'s scan of every collider wrapper', async () => {
+    const { removeFixedBody } = await import('./world');
+    const pw = await createPhysicsWorld();
+    const R = pw.rapier, w = pw.world;
+    const keep = w.createRigidBody(R.RigidBodyDesc.fixed());
+    for (let i = 0; i < 50; i++) w.createCollider(R.ColliderDesc.cuboid(1, 1, 1).setTranslation(i * 3, 0, 0), keep);
+    const chunk = w.createRigidBody(R.RigidBodyDesc.fixed());
+    const mine = Array.from({ length: 5 }, (_, i) => w.createCollider(R.ColliderDesc.cuboid(1, 1, 1).setTranslation(i * 3, 0, 50), chunk).handle);
+    const count = () => { let n = 0; w.forEachCollider(() => n++); return n; };
+    const before = count();
+    const cs = w.colliders as unknown as { unmapRemovedColliders(): void };
+    const scan = cs.unmapRemovedColliders.bind(cs);
+    let scans = 0;
+    cs.unmapRemovedColliders = () => { scans++; scan(); };
+    removeFixedBody(pw, chunk);
+    expect(scans).toBe(0);
+    expect(count()).toBe(before - 5);
+    for (const h of mine) expect(w.getCollider(h)).toBeFalsy();
+    expect(w.getRigidBody(chunk.handle)).toBeFalsy();
+    // (and a plain removal still scans: the override is gone again)
+    const other = w.createRigidBody(R.RigidBodyDesc.fixed());
+    w.createCollider(R.ColliderDesc.ball(1), other);
+    w.removeRigidBody(other);
+    expect(scans).toBe(1);
+  });
+});

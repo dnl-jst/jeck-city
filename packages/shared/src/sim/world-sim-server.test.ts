@@ -59,7 +59,7 @@ class Disk implements TileSource {
   }
 }
 
-type Server = { sim: WorldSim; disk: Disk; w: TiledWorldSource & { ids: { car(i: number): number; bike(i: number): number; lamp(i: number): number } } };
+type Server = { sim: WorldSim; disk: Disk; w: TiledWorldSource & { tiles: SimTile[]; ids: { car(i: number): number; bike(i: number): number; lamp(i: number): number } } };
 
 async function server(delay = 6, plan = longStrip()): Promise<Server> {
   const w = fixtureWorld(plan);
@@ -242,6 +242,62 @@ describe('WorldSim as the server loads it (paced, active players)', () => {
     await wait(110);
     expect(sim.cars.has(car)).toBe(false);
   }, 60_000);
+
+  test('resting bodies near one player (a parked car, a moved bike, a lying lamp) stay asleep while chunks 1 km away are built and removed, paced (server) and whole (client)', async () => {
+    const s = await server();
+    const { sim, w } = s;
+    const car = w.ids.car(1), bike = w.ids.bike(0), lamp = w.ids.lamp(0);
+    const near = { x: 70, z: 10 };
+    await join(s, 1, near);
+    // a moved bike and a lamp knocked over (lying: it gets a sleeping body when its chunk loads again)
+    const b = sim.bikes.pose(bike)!, l = sim.props.lampPose(lamp)!;
+    sim.bikes.place(bike, { ...b, x: b.x + 1 });
+    sim.props.follow(lamp, { ...l, qx: Math.SQRT1_2, qy: 0, qz: 0, qw: Math.SQRT1_2 });
+    sim.removePlayer(1);
+    await join(s, 1, { x: 1300, z: 0 });
+    for (let i = 0; i < 120; i++) await tick(s); // (0_0 dropped: the lamp lies without a body)
+    expect(sim.tiled.loaded('0_0')).toBe(false);
+    sim.removePlayer(1);
+    await join(s, 1, near);
+    for (let i = 0; i < 600; i++) await tick(s); // (everything settles and sleeps; the far chunks go)
+    const asleep = () => ({
+      car: sim.cars.vehicle(car)?.chassis.isSleeping(), bike: sim.bikes.body(bike)?.isSleeping(), lamp: sim.lampState(lamp),
+      cars: sim.cars.awake(), bikes: sim.bikes.awake(),
+    });
+    const quiet = { car: true, bike: true, lamp: 'lying', cars: [], bikes: [] };
+    expect(asleep()).toEqual(quiet);
+    // server: a second player 1.2 km away comes (paced builds), plays, goes (paced drops)
+    await join(s, 2, { x: 1300, z: 0 }, () => { expect(asleep()).toEqual(quiet); return new Map(); });
+    for (let i = 0; i < 300; i++) {
+      await tick(s, new Map([[2, { ...N, forward: 1, run: true, yaw: -Math.PI / 2 }]]));
+      expect(asleep(), `tick ${i}`).toEqual(quiet);
+    }
+    sim.removePlayer(2);
+    for (let i = 0; i < 120; i++) {
+      await tick(s);
+      expect(asleep(), `after leaving, tick ${i}`).toEqual(quiet);
+    }
+    expect(sim.tiled.loaded('6_0')).toBe(false);
+    // server, urgent: a far point's need ring read and built inside one call, then dropped again
+    const p1 = sim.player(1).pos, far = { x: 1300, z: 0 };
+    sim.tiled.update([p1, far], 0, { urgent: [p1, far] });
+    expect(sim.tiled.ready([far])).toBe(true);
+    sim.step(new Map());
+    expect(asleep()).toEqual(quiet);
+    for (let i = 0; i < 30; i++) {
+      sim.tiled.update([p1], 3, { urgent: [p1] });
+      sim.step(new Map());
+      expect(asleep(), `urgent drop, tick ${i}`).toEqual(quiet);
+    }
+    expect(sim.tiled.loaded('6_0')).toBe(false);
+    // client: whole chunks added and removed (TiledWorld.addChunk / removeChunk) far away
+    for (const k of ['7_0', '7_-1']) sim.tiled.addChunk(w.tiles.find((t) => `${t.ix}_${t.iz}` === k)!);
+    sim.step(new Map());
+    expect(asleep()).toEqual(quiet);
+    for (const k of ['7_0', '7_-1']) sim.tiled.removeChunk(k);
+    sim.step(new Map());
+    expect(asleep()).toEqual(quiet);
+  }, 120_000);
 
   test('a helicopter at 38 m/s for 60 s never flies over ground that is not loaded, and its need ring is never loaded inside a tick', async () => {
     const s = await server(30); // a slow disk: half a second per tile

@@ -2,7 +2,7 @@ import type RAPIER from '@dimforge/rapier3d-compat';
 import { CHUNK_SIZE, chunkKey, type WorldManifestV3 } from '../assets/manifest';
 import { heightAt, type TerrainGrid } from '../assets/terrain';
 import { TUNING } from '../physics/tuning';
-import { boundaryWall, type PhysicsWorld } from '../physics/world';
+import { boundaryWall, removeFixedBody, type PhysicsWorld } from '../physics/world';
 import { ActiveSet, type ActiveDistances } from './active';
 import { ChunkDirectory } from './directory';
 import { TerrainFields } from './fields';
@@ -14,7 +14,12 @@ type XZ = { x: number; z: number };
 /** The part of a boundary edge inside one chunk; y0/y1 interpolated between the manifest's ring heights. */
 type Segment = { x0: number; y0: number; z0: number; x1: number; y1: number; z1: number };
 /** A loaded chunk: its colliders (pieces and walls; the tile itself is not kept, the pools copy its objects). */
-type Loaded = { ix: number; iz: number; colliders: RAPIER.Collider[] };
+/**
+ * A loaded chunk: its pieces and walls on a fixed body of its own (null if it has neither). One body per chunk, not one
+ * for all: in rapier 0.21 adding or removing a collider on a fixed body wakes every body resting on that body's other
+ * colliders, so a shared body would wake every resting car, bike and lamp on each chunk load or unload anywhere.
+ */
+type Loaded = { ix: number; iz: number; body: RAPIER.RigidBody | null };
 
 /** Tiles fetched at once by loadAll. */
 const LOAD_ALL_PARALLEL = 8;
@@ -30,7 +35,7 @@ const LOAD_ALL_PARALLEL = 8;
 export type Pace = { urgent: readonly XZ[] };
 
 /** A chunk built a piece at a time (paced): its colliders so far, disabled until the chunk is complete. */
-type Build = { tile: SimTile; colliders: RAPIER.Collider[]; scratch: Int32Array<ArrayBuffer> | null };
+type Build = { tile: SimTile; body: RAPIER.RigidBody | null; colliders: RAPIER.Collider[]; scratch: Int32Array<ArrayBuffer> | null };
 
 /**
  * ms after which a chunk that failed (paced) is tried again: after the 1st, 2nd, 3rd failure, then the last one again.
@@ -58,8 +63,6 @@ export class TiledWorld {
   readonly active: ActiveSet;
   /** Called after a chunk was added (with its tile) and before one is removed (its physics still there). */
   onChunk: (key: string, added: boolean, tile?: SimTile) => void = () => {};
-  /** The fixed body all pieces and walls belong to. */
-  private readonly body: RAPIER.RigidBody;
   private readonly chunks = new Map<string, Loaded>();
   /** Per chunk key, the boundary ring's parts inside it. */
   private readonly walls = new Map<string, Segment[]>();
@@ -99,7 +102,6 @@ export class TiledWorld {
     this.dir = new ChunkDirectory(manifest.chunks);
     this.active = new ActiveSet(this.dir, distances);
     this.fields = new TerrainFields(pw, { openings: manifest.transit?.openings });
-    this.body = pw.world.createRigidBody(pw.rapier.RigidBodyDesc.fixed());
     for (const s of ringSegments(manifest.boundary)) {
       const key = chunkKey((s.x0 + s.x1) / 2, (s.z0 + s.z1) / 2);
       let list = this.walls.get(key);
@@ -126,24 +128,26 @@ export class TiledWorld {
     const key = this.check(tile);
     this.cancel(key);
     const { rapier: R, world } = this.pw;
-    const colliders: RAPIER.Collider[] = [];
+    const walls = this.walls.get(key) ?? [];
+    let body: RAPIER.RigidBody | null = null;
     let field = false;
     try {
       this.fields.add(tile.ix, tile.iz, tile.terrain);
       field = true;
+      if (tile.pieces.length + walls.length > 0) body = world.createRigidBody(R.RigidBodyDesc.fixed());
       if (tile.pieces.length > 0) {
         const scratch = new Int32Array(tile.vertices.length / 3).fill(-1);
         for (const p of tile.pieces) {
           const mesh = compactMesh(tile.vertices, p.idx, scratch);
           // (the same collider for the same triangles on client and server)
-          colliders.push(world.createCollider(R.ColliderDesc.trimesh(mesh.vertices, mesh.indices, R.TriMeshFlags.DELETE_DEGENERATE_TRIANGLES), this.body));
+          world.createCollider(R.ColliderDesc.trimesh(mesh.vertices, mesh.indices, R.TriMeshFlags.DELETE_DEGENERATE_TRIANGLES), body!);
         }
       }
-      for (const s of this.walls.get(key) ?? []) {
+      for (const s of walls) {
         const { bottom, height } = wallSpan(s, tile.terrain);
-        colliders.push(world.createCollider(boundaryWall(s.x0, s.z0, s.x1, s.z1, bottom, height), this.body));
+        world.createCollider(boundaryWall(s.x0, s.z0, s.x1, s.z1, bottom, height), body!);
       }
-      this.chunks.set(key, { ix: tile.ix, iz: tile.iz, colliders });
+      this.chunks.set(key, { ix: tile.ix, iz: tile.iz, body });
       this.onChunk(key, true, tile);
     } catch (err) {
       // never half a chunk: take out what was built, and what the listener took (its physics still there, as on removal)
@@ -154,7 +158,7 @@ export class TiledWorld {
           console.error(`tiled world: chunk ${key}: rolling back its objects failed`, undo);
         }
       }
-      for (const c of colliders) world.removeCollider(c, false);
+      if (body) removeFixedBody(this.pw, body); // (its colliders with it)
       if (field) this.fields.remove(tile.ix, tile.iz); // (only the field this call added)
       throw new ChunkUnavailable(key, `tiled world: chunk ${key}: ${err instanceof Error ? err.message : String(err)}`, { cause: err });
     }
@@ -202,21 +206,23 @@ export class TiledWorld {
     const { rapier: R, world } = this.pw, t = b.tile;
     let field = false;
     try {
+      const walls = this.walls.get(key) ?? [];
+      if (!b.body && t.pieces.length + walls.length > 0) b.body = world.createRigidBody(R.RigidBodyDesc.fixed());
       if (b.colliders.length < t.pieces.length) {
         b.scratch ??= new Int32Array(t.vertices.length / 3).fill(-1);
         const mesh = compactMesh(t.vertices, t.pieces[b.colliders.length]!.idx, b.scratch);
-        b.colliders.push(world.createCollider(R.ColliderDesc.trimesh(mesh.vertices, mesh.indices, R.TriMeshFlags.DELETE_DEGENERATE_TRIANGLES).setEnabled(false), this.body));
+        b.colliders.push(world.createCollider(R.ColliderDesc.trimesh(mesh.vertices, mesh.indices, R.TriMeshFlags.DELETE_DEGENERATE_TRIANGLES).setEnabled(false), b.body!));
         return false;
       }
       this.building.delete(key);
       this.fields.add(t.ix, t.iz, t.terrain);
       field = true;
-      for (const s of this.walls.get(key) ?? []) {
+      for (const s of walls) {
         const { bottom, height } = wallSpan(s, t.terrain);
-        b.colliders.push(world.createCollider(boundaryWall(s.x0, s.z0, s.x1, s.z1, bottom, height), this.body));
+        b.colliders.push(world.createCollider(boundaryWall(s.x0, s.z0, s.x1, s.z1, bottom, height), b.body!));
       }
       for (const c of b.colliders) c.setEnabled(true);
-      this.chunks.set(key, { ix: t.ix, iz: t.iz, colliders: b.colliders });
+      this.chunks.set(key, { ix: t.ix, iz: t.iz, body: b.body });
       this.onChunk(key, true, t);
       this.recovered(key);
       return true;
@@ -229,7 +235,7 @@ export class TiledWorld {
           console.error(`tiled world: chunk ${key}: rolling back its objects failed`, undo);
         }
       }
-      for (const c of b.colliders) world.removeCollider(c, false);
+      if (b.body) removeFixedBody(this.pw, b.body); // (its colliders with it)
       if (field) this.fields.remove(t.ix, t.iz);
       throw new ChunkUnavailable(key, `tiled world: chunk ${key}: ${err instanceof Error ? err.message : String(err)}`, { cause: err });
     }
@@ -240,7 +246,7 @@ export class TiledWorld {
     const b = this.building.get(key);
     if (!b) return;
     this.building.delete(key);
-    for (const c of b.colliders) this.pw.world.removeCollider(c, false);
+    if (b.body) removeFixedBody(this.pw, b.body); // (its disabled pieces with it)
   }
 
   /** Removes chunk `key` (onChunk first, then its colliders and field); no-op if it is not loaded. A build in progress is taken out. */
@@ -249,7 +255,7 @@ export class TiledWorld {
     const c = this.chunks.get(key);
     if (!c) return;
     this.onChunk(key, false);
-    for (const col of c.colliders) this.pw.world.removeCollider(col, false);
+    if (c.body) removeFixedBody(this.pw, c.body); // (its pieces and walls with it)
     this.fields.remove(c.ix, c.iz);
     this.chunks.delete(key);
   }
@@ -387,7 +393,7 @@ export class TiledWorld {
         if (t) {
           this.fetched.delete(k);
           if (!this.guard(k, () => this.check(t))) continue;
-          this.building.set(k, { tile: t, colliders: [], scratch: null });
+          this.building.set(k, { tile: t, body: null, colliders: [], scratch: null });
         }
         const job = this.building.get(k)!;
         this.guard(k, () => { while (!this.buildStep(k, job) && this.now() < end); });

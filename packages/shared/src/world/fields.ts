@@ -1,7 +1,7 @@
 import type RAPIER from '@dimforge/rapier3d-compat';
 import { CHUNK_SIZE } from '../assets/manifest';
 import { heightAt, terrainNormal, type TerrainGrid } from '../assets/terrain';
-import { terrainCollider, watchBodies, type Area, type PhysicsWorld } from '../physics/world';
+import { removeFixedBody, terrainCollider, watchBodies, type Area, type PhysicsWorld } from '../physics/world';
 import { openingTest } from '../transit';
 
 /**
@@ -15,7 +15,12 @@ import { openingTest } from '../transit';
  */
 export const FIELD_HYSTERESIS = 3;
 
-type Field = { ix: number; iz: number; grid: TerrainGrid; collider: RAPIER.Collider | null };
+/**
+ * A chunk's field: its heightfield collider on a fixed body of its own (none without terrain). One body per field: in
+ * rapier 0.21 adding or removing a collider on a fixed body wakes every body resting on that body's other colliders,
+ * so a body shared by all fields would wake every resting car and bike on each chunk load or unload anywhere.
+ */
+type Field = { ix: number; iz: number; grid: TerrainGrid; collider: RAPIER.Collider | null; body: RAPIER.RigidBody | null };
 
 /** Numeric chunk key (|ix|, |iz| < 32768: ±6500 km). */
 const slot = (ix: number, iz: number): number => (ix + 32768) * 65536 + (iz + 32768);
@@ -41,7 +46,6 @@ const within = (g: TerrainGrid, x: number, z: number): boolean =>
  * createPhysicsWorld's one whole-grid heightfield, not both.
  */
 export class TerrainFields {
-  private readonly body: RAPIER.RigidBody;
   private readonly byChunk = new Map<number, Field>();
   private readonly byHandle = new Map<number, Field>();
   /**
@@ -72,7 +76,6 @@ export class TerrainFields {
         this.orphans.delete(h);
       },
     });
-    this.body = pw.world.createRigidBody(R.RigidBodyDesc.fixed());
     const open = opts.openings?.length ? openingTest(opts.openings) : () => false;
     pw.terrain = { isField: (h) => this.byHandle.has(h), open, area: (h) => this.area(h) };
     const { COMPUTE_IMPULSE, EMPTY } = R.SolverFlags;
@@ -96,10 +99,9 @@ export class TerrainFields {
     const k = slot(ix, iz);
     if (this.byChunk.has(k)) throw new Error(`terrain fields: chunk ${name(ix, iz)} is already loaded`);
     const R = this.pw.rapier;
-    const collider = terrain.cols >= 2 && terrain.rows >= 2
-      ? this.pw.world.createCollider(terrainCollider(terrain).setActiveHooks(R.ActiveHooks.FILTER_CONTACT_PAIRS), this.body)
-      : null;
-    const f: Field = { ix, iz, grid: terrain, collider };
+    const body = terrain.cols >= 2 && terrain.rows >= 2 ? this.pw.world.createRigidBody(R.RigidBodyDesc.fixed()) : null;
+    const collider = body ? this.pw.world.createCollider(terrainCollider(terrain).setActiveHooks(R.ActiveHooks.FILTER_CONTACT_PAIRS), body) : null;
+    const f: Field = { ix, iz, grid: terrain, collider, body };
     this.byChunk.set(k, f);
     if (collider) this.byHandle.set(collider.handle, f);
   }
@@ -112,7 +114,7 @@ export class TerrainFields {
     if (f.collider) {
       const h = f.collider.handle;
       this.byHandle.delete(h);
-      this.pw.world.removeCollider(f.collider, false);
+      removeFixedBody(this.pw, f.body!); // (its collider with it)
       for (const [b, o] of this.owner) if (o === h) this.pending.add(b);
     }
   }

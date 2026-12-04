@@ -4,7 +4,7 @@ import type { TileObjects } from '../world/objtile';
 import { RiddenBike, bikeColliderRadius } from './bike';
 import { BIKE_SPECS, BIKE_TYPES, type BikeType } from './biketypes';
 import { TUNING } from './tuning';
-import { BIKE_GROUPS, CAR_GROUPS, PROP_GROUPS, staticWorldFilter, type PhysicsWorld } from './world';
+import { BIKE_GROUPS, CAR_GROUPS, PROP_GROUPS, removeFixedBody, staticWorldFilter, type PhysicsWorld } from './world';
 
 /**
  * Ground under the wheels (y) and heading (forward = (sin h, cos h)). fall: lying on its left side (1, rider's left),
@@ -630,31 +630,35 @@ export function surfaceBelow(pw: PhysicsWorld, x: number, z: number, fromY: numb
 
 /** Bike rack hoops as fixed street furniture (one collider per hoop), per loaded chunk (addChunk, removeChunk). */
 export class BikeRacks {
-  private readonly body: RAPIER.RigidBody;
-  /** Hoop colliders per chunk key. */
-  private readonly chunks = new Map<string, RAPIER.Collider[]>();
+  /**
+   * Per chunk key: the fixed body its hoops belong to (none for a chunk without racks). One body per chunk: in rapier
+   * 0.21 adding or removing a collider on a fixed body wakes every body resting on that body's other colliders, so a
+   * body shared by all chunks would wake every resting bike on each chunk load or unload anywhere.
+   */
+  private readonly chunks = new Map<string, RAPIER.RigidBody | null>();
 
-  constructor(private readonly pw: PhysicsWorld) {
-    this.body = pw.world.createRigidBody(pw.rapier.RigidBodyDesc.fixed());
-  }
+  constructor(private readonly pw: PhysicsWorld) {}
 
   /** The racks of chunk `key`'s tile (y: the ground under each). Throws if the chunk has them already. */
   addChunk(key: string, racks: TileObjects['racks']): void {
     if (this.chunks.has(key)) throw new Error(`bike racks: chunk ${key} is already loaded`);
-    this.chunks.set(key, racks.map((r) => this.hoop(r, r.y)));
+    const body = racks.length > 0 ? this.pw.world.createRigidBody(this.pw.rapier.RigidBodyDesc.fixed()) : null;
+    for (const r of racks) this.hoop(r, r.y, body!);
+    this.chunks.set(key, body);
   }
 
-  /** Removes chunk `key`'s racks (no-op if it has none). */
+  /** Removes chunk `key`'s racks (no-op if it has none): its body, and its hoops with it. */
   removeChunk(key: string): void {
-    for (const c of this.chunks.get(key) ?? []) this.pw.world.removeCollider(c, false);
+    const body = this.chunks.get(key);
+    if (body) removeFixedBody(this.pw, body);
     this.chunks.delete(key);
   }
 
-  private hoop(r: { x: number; z: number; heading: number; kind: number }, y: number): RAPIER.Collider {
+  private hoop(r: { x: number; z: number; heading: number; kind: number }, y: number, body: RAPIER.RigidBody): RAPIER.Collider {
     const [hx, hy, hz] = RACK_HALF[r.kind === 1 ? 1 : 0];
     return this.pw.world.createCollider(
       this.pw.rapier.ColliderDesc.cuboid(hx, hy, hz).setTranslation(r.x, y + hy, r.z).setRotation(yawQuat(r.heading)).setCollisionGroups(PROP_GROUPS),
-      this.body,
+      body,
     );
   }
 }

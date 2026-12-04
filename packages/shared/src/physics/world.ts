@@ -169,6 +169,24 @@ export type Area = { x0: number; z0: number; x1: number; z1: number };
  * has no soft bodies, so a step never creates or removes a body or collider; createRigidBody/createCollider and the
  * remove calls keep the wrapper maps up to date themselves. The remap therefore only runs while soft bodies exist.
  */
+/**
+ * Removes fixed body `body` with its colliders (a chunk's ground: see TiledWorld, TerrainFields, StreetProps,
+ * BikeRacks), without the scan rapier.js 0.21's RigidBodySet.remove ends with: it unmaps the body's own colliders one
+ * by one and then walks every collider wrapper of the world for ones removed otherwise (unmapRemovedColliders), which
+ * for a fixed body finds nothing more; with the trains' ~23 000 colliders that walk took ~1 ms per body.
+ */
+export function removeFixedBody(pw: PhysicsWorld, body: RAPIER.RigidBody): void {
+  const cs = pw.world.colliders as unknown as { unmapRemovedColliders(): void };
+  const own = Object.hasOwn(cs, 'unmapRemovedColliders'), was = cs.unmapRemovedColliders;
+  cs.unmapRemovedColliders = () => {};
+  try {
+    pw.world.removeRigidBody(body);
+  } finally {
+    if (own) cs.unmapRemovedColliders = was;
+    else delete (cs as { unmapRemovedColliders?: unknown }).unmapRemovedColliders;
+  }
+}
+
 function skipSoftBodyRemap(world: RAPIER.World): void {
   const remap = world.mapNewSoftBodies.bind(world);
   world.mapNewSoftBodies = () => {

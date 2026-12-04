@@ -14,7 +14,11 @@ import { WorldSim, type SimEvent } from './world-sim';
  * handle (the order bodies are created in), and every third step each player's encoded snapshot. Any change in the
  * passes (proximity, resets, getIn, spawn test, owners, settle) that changes a result changes the digest.
  */
-const GOLDEN = { digest: '29cb5c838e6e3af2', enters: 20, mounts: 9, lamps: 1, resets: 20 };
+// (re-recorded in Task 2 fix round 3, from d8a31ff's 29cb5c838e6e3af2: every chunk's ground has a fixed body of its
+// own now, which shifts the absolute body handles. With each handle replaced by its rank among the bodies present, the
+// digest of the code before and after that change is the same, 49d6708dc306d14f: events, poses, displaced sets,
+// snapshots and the creation order are unchanged.)
+const GOLDEN = { digest: 'c1dad1d2d884ca99', enters: 20, mounts: 9, lamps: 1, resets: 20 };
 
 describe('results pinned against the scanning implementation', () => {
   test('busy scenario: events, displaced sets, poses, body handles and snapshot bytes', async () => {
