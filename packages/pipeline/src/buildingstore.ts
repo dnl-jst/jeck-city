@@ -163,6 +163,11 @@ class TileCache {
     return this.held.size;
   }
 
+  /** The key tile `tile`'s cache file was built under (its meshes are a function of it). */
+  key(tile: number): string {
+    return this.keys[tile]!;
+  }
+
   /** The tile's meshes from its cache file, checked against the key the store was built with. */
   async read(tile: number): Promise<BuildingMesh[]> {
     const changed = `building cache ${this.files[tile]} changed since the store was built (another run?)`;
@@ -283,6 +288,16 @@ export class BuildingStore {
     const r = this.records[i];
     if (!r) throw new Error(`BuildingStore: no record ${i}`);
     return (await this.cache.get(r.tile))[this.slots[i]!]!;
+  }
+
+  /**
+   * A key of record i's mesh without loading it: its tile's cache key (raw tile, the tiles before it, terrain, datum,
+   * boundary, code: the cache file is a function of it) and its slot in that file.
+   */
+  inputKey(i: number): string {
+    const r = this.records[i];
+    if (!r) throw new Error(`BuildingStore: no record ${i}`);
+    return `${this.cache.key(r.tile)}/${this.slots[i]!}`;
   }
 
   /** All full meshes in record order, one tile at a time (tiles are not added to the held ones). */

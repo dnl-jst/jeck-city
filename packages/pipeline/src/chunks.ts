@@ -10,6 +10,8 @@ import type { Pt } from './osm.js';
 import type { Mesh } from './streets.js';
 import { TerrainFile } from './terrain/file.js';
 import { type Heights, TerrainSampler } from './terrain/height.js';
+import { Hasher } from './build/chunkinputs.js';
+import type { NoteFile } from './build/notes.js';
 
 export const STREET_MESHES = ['road', 'sidewalk', 'curb', 'trackbed', 'tram', 'green', 'squares', 'markings', 'parking', 'water', 'bridge', 'steel'] as const;
 export type StreetName = (typeof STREET_MESHES)[number];
@@ -33,7 +35,25 @@ export type BuildingBatch = {
   indices: Uint32Array;
   ranges: { id: string; firstVertex: number; vertexCount: number }[];
 };
-export type ChunkGeometry = { key: string; ix: number; iz: number; buildings?: BuildingBatch; streets: Partial<Record<StreetName, Mesh>>; ground?: GroundMesh };
+/**
+ * One chunk as chunkGeometries yields it. With a ChunkReuse: `input` is its input hash (see glbInput), `kept` the noted
+ * files of a chunk that was not built (its GLB is there as noted; [] for a chunk that has none), and `empty` marks a
+ * chunk that was built and turned out to have nothing to draw (no GLB: noted with no files).
+ */
+export type ChunkGeometry = {
+  key: string; ix: number; iz: number; buildings?: BuildingBatch; streets: Partial<Record<StreetName, Mesh>>; ground?: GroundMesh;
+  input?: string; kept?: readonly NoteFile[]; empty?: true;
+};
+
+/** Building chunks only where their GLB changed (see build/notes.ts): what chunkGeometries needs to skip one. */
+export type ChunkReuse = {
+  /** Every input hash starts with it (buildBase: code, dependencies, formats). */
+  base: string;
+  /** More of chunk `key`'s input: what the caller does to its geometry before encoding it (the openings punched into it). */
+  extra?: (key: string) => string;
+  /** The files chunk `key`, built from `input`, has, if they are all there as noted; undefined: build it. */
+  keep(key: string, input: string): Promise<readonly NoteFile[] | undefined>;
+};
 
 /** Where the chunks get their buildings (a BuildingStore): light records for the keys, full meshes per chunk. */
 export type BuildingSource = {
@@ -41,9 +61,11 @@ export type BuildingSource = {
   /** Indices of the records whose centroid lies in chunk `key`, in record order. */
   inChunk(key: string): readonly number[];
   mesh(i: number): Promise<BuildingMesh>;
+  /** A key that changes whenever mesh(i) would (without loading it): needed to skip chunks (ChunkReuse). */
+  inputKey?(i: number): string;
 };
 
-/** A BuildingSource over meshes already in memory. */
+/** A BuildingSource over meshes already in memory (inputKey: a hash of the mesh). */
 export function meshSource(meshes: BuildingMesh[]): BuildingSource {
   const byChunk = new Map<string, number[]>();
   meshes.forEach((m, i) => {
@@ -52,7 +74,11 @@ export function meshSource(meshes: BuildingMesh[]): BuildingSource {
     if (list) list.push(i);
     else byChunk.set(key, [i]);
   });
-  return { records: meshes, inChunk: (key) => byChunk.get(key) ?? [], mesh: async (i) => meshes[i]! };
+  const inputKey = (i: number) => {
+    const m = meshes[i]!;
+    return new Hasher().str(m.id).num(m.centroid.x, m.centroid.z, m.base, m.buildingSeed, m.flags).arr(m.positions).arr(m.normals).arr(m.facadeUv).arr(m.kind).digest();
+  };
+  return { records: meshes, inChunk: (key) => byChunk.get(key) ?? [], mesh: async (i) => meshes[i]!, inputKey };
 }
 
 class BatchBuilder {
@@ -151,12 +177,17 @@ export function splitMesh(m: Mesh, area?: Rect): Map<string, Mesh> {
  * `draped`: flat street meshes draped onto `terrain` chunk by chunk (drapeChunk; needs `terrain` and `area`) in place
  * of the same name in `streets`; the draped triangles per name are added up in `drapedTriangles`. A chunk that only
  * such a mesh might reach (its triangles' bounding boxes) is left out when no draped triangle falls into it.
+ * `reuse`: each chunk's input hash (glbInput) is computed before anything of it is built; a chunk `reuse.keep` has
+ * files for is yielded with `kept` and nothing built (no building mesh loaded, nothing draped), and a chunk left out
+ * for having no draped triangle is yielded with `empty` (so that it can be noted). Needs `terrain` to be a TerrainFile
+ * (or absent) and the building source's inputKey.
  */
 export async function* chunkGeometries(buildings: BuildingSource, streets: Partial<StreetMeshes>, overrides: Overrides = {}, area?: Rect,
   terrain?: TerrainGrid | TerrainFile, extra: Partial<StreetMeshes> = {}, draped: Partial<Record<StreetName, FlatSource>> = {},
-  drapedTriangles: Partial<Record<StreetName, number>> = {}): AsyncGenerator<ChunkGeometry> {
+  drapedTriangles: Partial<Record<StreetName, number>> = {}, reuse?: ChunkReuse): AsyncGenerator<ChunkGeometry> {
   const sources = STREET_MESHES.map((name) => draped[name]);
   if (sources.some(Boolean) && (!terrain || !area)) throw new Error('chunkGeometries: draping needs terrain and area');
+  if (reuse && ((terrain && !(terrain instanceof TerrainFile)) || !buildings.inputKey)) throw new Error('chunkGeometries: reuse needs a terrain file and building input keys');
   const keys = new Set<string>();
   for (const b of buildings.records) {
     if (b.id in overrides) continue; // TODO: insert the replacement GLB from overrides[b.id] into this chunk
@@ -192,6 +223,18 @@ export async function* chunkGeometries(buildings: BuildingSource, streets: Parti
   for (const { key, ix, iz } of order) {
     const c: ChunkGeometry = { key, ix, iz, streets: {} };
     const list = buildings.inChunk(key).filter((i) => !(buildings.records[i]!.id in overrides));
+    if (reuse) {
+      c.input = glbInput(reuse, { key, ix, iz, certain: certain.has(key), grounded: grounded.has(key), area, buildings, list, terrain: terrain as TerrainFile | undefined, sources, own: own.map((m) => m.get(key)), more: more.map((m) => m.get(key)) });
+      const kept = await reuse.keep(key, c.input);
+      if (kept) {
+        for (let i = 0; i < STREET_MESHES.length; i++) {
+          own[i]!.delete(key);
+          more[i]!.delete(key);
+        }
+        yield { key, ix, iz, streets: {}, input: c.input, kept };
+        continue;
+      }
+    }
     if (list.length) {
       const batch = new BatchBuilder();
       for (const i of list) batch.add(await buildings.mesh(i));
@@ -208,10 +251,61 @@ export async function* chunkGeometries(buildings: BuildingSource, streets: Parti
       more[i]!.delete(key);
       if (have || deck) c.streets[name] = have && deck ? concatMeshes([have, deck]) : (have ?? deck)!;
     });
-    if (!certain.has(key) && Object.keys(c.streets).length === 0) continue;
+    if (!certain.has(key) && Object.keys(c.streets).length === 0) {
+      if (reuse) yield { key, ix, iz, streets: {}, input: c.input!, empty: true };
+      continue;
+    }
     if (terrain && grounded.has(key)) c.ground = groundMesh(win ?? (terrain as TerrainGrid), ix, iz)!;
     yield c;
   }
+}
+
+/**
+ * The input hash of chunk `key`'s GLB: everything chunkGeometries builds it from, read before anything is built.
+ * - its buildings (id and the source's inputKey, in order: a BuildingStore's key is the building cache key of the
+ *   LoD2 tile with the building's slot, and the cache file is a function of that key);
+ * - per street mesh: the flat source triangles it drapes here (their three vertices with uv and mark, in bucket order),
+ *   or the split meshes it takes as they are, and the deck pieces appended;
+ * - the terrain cells any of that reads: the chunk's square and every draped source triangle's bounding box (draping
+ *   samples only inside a source triangle; the ground reads the square and one cell around it), with the grid's frame;
+ * - whether it is certain to exist and has ground, the area (street triangles are cropped by centroid to it), the
+ *   caller's `extra` and the base.
+ */
+function glbInput(reuse: ChunkReuse, o: {
+  key: string; ix: number; iz: number; certain: boolean; grounded: boolean; area: Rect | undefined; buildings: BuildingSource; list: readonly number[];
+  terrain: TerrainFile | undefined; sources: readonly (FlatSource | undefined)[]; own: readonly (Mesh | undefined)[]; more: readonly (Mesh | undefined)[];
+}): string {
+  const h = new Hasher().str(reuse.base).str('glb').str(o.key).num(o.certain ? 1 : 0, o.grounded ? 1 : 0);
+  h.num(...(o.area ? [o.area.minX, o.area.minZ, o.area.maxX, o.area.maxZ] : [NaN]));
+  h.num(o.list.length);
+  for (const i of o.list) h.str(o.buildings.records[i]!.id).str(o.buildings.inputKey!(i));
+  const x0 = o.ix * CHUNK_SIZE, z0 = o.iz * CHUNK_SIZE;
+  const r = { minX: x0, minZ: z0, maxX: x0 + CHUNK_SIZE, maxZ: z0 + CHUNK_SIZE };
+  const mesh = (m: Mesh | undefined) => (m ? h.str('mesh').arr(m.positions).arr(m.uv).arr(m.indices).arr(m.mark) : h.str('none'));
+  STREET_MESHES.forEach((name, n) => {
+    h.str(name);
+    const src = o.sources[n];
+    if (src) {
+      const m = src.mesh, tris = src.trianglesByChunk.get(o.key) ?? new Uint32Array(0);
+      const v = new Float32Array(tris.length * 3 * 6);
+      tris.forEach((t, j) => {
+        for (let k = 0; k < 3; k++) {
+          const p = m.indices[t * 3 + k]!, at = (j * 3 + k) * 6;
+          const x = m.positions[p * 3]!, z = m.positions[p * 3 + 2]!;
+          v.set([x, m.positions[p * 3 + 1]!, z, m.uv[p * 2]!, m.uv[p * 2 + 1]!, m.mark ? m.mark[p]! : 0], at);
+          if (x < r.minX) r.minX = x;
+          if (x > r.maxX) r.maxX = x;
+          if (z < r.minZ) r.minZ = z;
+          if (z > r.maxZ) r.maxZ = z;
+        }
+      });
+      h.str(m.mark ? 'draped marked' : 'draped').arr(v);
+    } else mesh(o.own[n]);
+    mesh(o.more[n]);
+  });
+  h.str(o.terrain ? o.terrain.regionHash(r, 1) : 'no terrain');
+  h.str(reuse.extra?.(o.key) ?? '');
+  return h.digest();
 }
 
 /** All chunks at once, from meshes in memory (see chunkGeometries). */

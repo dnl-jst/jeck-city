@@ -8,7 +8,7 @@ import {
 import { BuildingStore, type BuildingRecord } from './buildingstore.js';
 import { parsePipelineArgs, type PipelineArgs, UsageError } from './args.js';
 import { CODE_ROOTS, codeHash } from './codehash.js';
-import { buildCollision, chunkGeometries, encodeChunkGlb, STREET_MESHES, worldRect, type Overrides, type Rect, type StreetMeshes, type StreetName } from './chunks.js';
+import { buildCollision, chunkGeometries, STREET_MESHES, worldRect, type Overrides, type Rect, type StreetMeshes, type StreetName } from './chunks.js';
 import { readDgmTile, TERRAIN_SIGMA } from './dgm.js';
 import { buildT0 } from './terrain/dgmstream.js';
 import { TerrainFile } from './terrain/file.js';
@@ -21,10 +21,13 @@ import { insideAnyFootprint } from './footprint.js';
 import { prepareModel, prepareProp, type PreparedModel } from './models.js';
 import { shipCharacterModels } from './characters.js';
 import { shipCarModels, withHeli } from './ship-cars.js';
-import { beginWorldWrite, FULL_RUN_FILES, writeWorldIndex } from './worldindex.js';
+import { beginWorldWrite, finishWorldWrite, FULL_RUN_FILES, writeWorldIndex } from './worldindex.js';
+import { buildBase, Hasher } from './build/chunkinputs.js';
+import { glbReuse, writeChunkGlbs, writeSimFiles, type ChunkRun } from './build/chunkfiles.js';
+import { areaKey, FileNotes, folderOutput, TEMP_FILE } from './build/notes.js';
 import { MAP_OVERVIEW_FILE, MAP_TILE, mapOverview, mapTileFile, mapTiles } from './tiles/maptiles.js';
 import { assignObjects, type PlannedObjects } from './tiles/objects.js';
-import { buildSimTiles, tileCollision, worldManifest, type TileStats } from './tiles/simtiles.js';
+import { tileCollision, worldManifest, type TileStats } from './tiles/simtiles.js';
 import { DGM_TILES, LOD2_TILES, TRANSIT_ROUTES_FILE } from './fetch.js';
 import { GTFS_ZIP, readRawLock, requireTimetable } from './raw/lock.js';
 import { unpackGtfs } from './raw/gtfs-zip.js';
@@ -69,6 +72,8 @@ const BUILDING_CACHE = 'data/cache/buildings';
  * below this one, removed at its end; after an abort the next run removes it (see withRunDir).
  */
 const TERRAIN_DIR = 'data/cache/terrain';
+/** The notes of what each chunk's files were built from, one file per world area (see build/notes.ts). */
+const NOTES_DIR = 'data/cache/builds';
 const PARKING_SEED = 2613766;
 const BIKE_SEED = 5032024;
 const SCOOTER_SEED = 2025611;
@@ -249,28 +254,37 @@ async function buildWorld(args: PipelineArgs, timetable: Timetable, terrainDir: 
   const graph = buildRoadGraph(f);
   const spawn = placeSpawn(SPAWN_AT, SPAWN_LOOK_AT, f.boundary, buildings);
 
-  // (no index.json from here until the run has finished: see beginWorldWrite)
-  await beginWorldWrite(outDir, FULL_RUN_FILES);
+  // (no index.json from here until the run has finished: see beginWorldWrite; the files of the last run stay)
+  await beginWorldWrite(outDir);
+  // only the chunks whose inputs changed are built: each chunk's files are noted under the hash of their inputs
+  const notes = await FileNotes.open(NOTES_DIR, areaKey(f.boundary));
+  const run: ChunkRun = { notes, out: folderOutput(outDir), base: await buildBase() };
+  console.log(`notes: ${notes.size} in ${notes.path}`);
 
-  /** The chunk GLBs written (key → file and size). */
-  const chunks: { key: string; file: string; bytes: number }[] = [];
-  // one chunk at a time: build → punch → encode → write, then let it go
+  // one chunk at a time: build → punch → encode → write, then let it go (or keep it as noted)
   const drapedTriangles: Partial<Record<StreetName, number>> = {};
-  for await (const c of chunkGeometries(store, streets, overrides, area, t3, decks, flatSources, drapedTriangles)) {
-    const file = `chunk_${c.key}.glb`;
-    // (triangles belong to the chunk of their centroid and may reach a little beyond its square)
-    const x0 = c.ix * CHUNK_SIZE - 10, z0 = c.iz * CHUNK_SIZE - 10, x1 = x0 + CHUNK_SIZE + 20, z1 = z0 + CHUNK_SIZE + 20;
-    if (holeBox.some((b) => b.maxX >= x0 && b.minX <= x1 && b.maxZ >= z0 && b.minZ <= z1)) {
+  // (triangles belong to the chunk of their centroid and may reach a little beyond its square)
+  const punched = (ix: number, iz: number) => {
+    const x0 = ix * CHUNK_SIZE - 10, z0 = iz * CHUNK_SIZE - 10, x1 = x0 + CHUNK_SIZE + 20, z1 = z0 + CHUNK_SIZE + 20;
+    return holeBox.some((b) => b.maxX >= x0 && b.minX <= x1 && b.maxZ >= z0 && b.minZ <= z1);
+  };
+  const holesHash = new Hasher().json(holes).digest();
+  const glbRun = await writeChunkGlbs(chunkGeometries(store, streets, overrides, area, t3, decks, flatSources, drapedTriangles, glbReuse(run, (key) => {
+    const [ix, iz] = key.split('_').map(Number) as [number, number];
+    return punched(ix, iz) ? `punched ${holesHash}` : '';
+  })), run, (c) => {
+    if (punched(c.ix, c.iz)) {
       if (c.ground) c.ground = punchMesh(c.ground, holes);
       for (const name of STREET_MESHES) if (c.streets[name]) c.streets[name] = punchMesh(c.streets[name], holes);
     }
-    const glb = await encodeChunkGlb(c);
-    await writeFile(join(outDir, file), glb);
-    chunks.push({ key: c.key, file, bytes: glb.byteLength });
-  }
+    return c;
+  });
+  /** The chunk GLBs of the world (key → file and size). */
+  const chunks = glbRun.chunks;
+  console.log(`chunk GLBs: ${glbRun.built.length} built (geometry ${(glbRun.buildMs / 1000).toFixed(1)} s, encoding and writing ${(glbRun.encodeMs / 1000).toFixed(1)} s), ${glbRun.kept} kept as noted; ${chunks.length} in the world`);
   console.log(`buildings: ${store.tileLoads} tile loads for the chunks`);
   store.release();
-  for (const name of DRAPED) console.log(`drape ${name}: ${flatStreets[name].indices.length / 3} → ${drapedTriangles[name] ?? 0} triangles (${decks[name].indices.length / 3} on bridges)`);
+  for (const name of DRAPED) console.log(`drape ${name}: ${flatStreets[name].indices.length / 3} → ${drapedTriangles[name] ?? 0} triangles in the chunks built (${decks[name].indices.length / 3} on bridges)`);
 
   const models: WorldManifestV3['models'] = [];
   const modelCollision: Float32Array[] = [];
@@ -391,7 +405,7 @@ async function buildWorld(args: PipelineArgs, timetable: Timetable, terrainDir: 
     attribution: ATTRIBUTION,
   };
   const objects: PlannedObjects = {
-    lamps: lamps.map((p) => [r2(p.x), r2(p.z)]),
+    lamps: nudgeLamp(lamps.map((p) => [r2(p.x), r2(p.z)]), process.env.NN_PIPELINE_NUDGE_LAMP),
     trees: trees.map((p) => [r2(p.x), r2(p.z)]),
     tramStops: graph.stops.map((s) => {
       const p = placeShelter(s.pos, f);
@@ -408,8 +422,16 @@ async function buildWorld(args: PipelineArgs, timetable: Timetable, terrainDir: 
     ],
     parked: withHeli(parkedCars(carSpots, PARKING_SEED).map((p) => ({ ...p, x: r2(p.x), z: r2(p.z), heading: r3(p.heading) }))),
   };
-  await writeTiles(outDir, { terrain, collisionBin, transitBin: transitFiles?.collision ?? null, world, objects, map, chunks });
+  const manifest = await writeTiles(outDir, run, { terrain, collisionBin, transitBin: transitFiles?.collision ?? null, world, objects, map, chunks });
   t3.close();
+  await notes.flush({ prune: true });
+  // the files of the last run this one did not write or keep (chunks, models and map tiles no longer in the world)
+  const produced = new Set([
+    ...manifest.chunks.flatMap((c) => [c.glb?.file, c.sim.file, c.obj?.file].filter((x): x is string => !!x)),
+    ...manifest.models.map((m) => m.file), ...manifest.mapTiles.tiles.map((t) => t.file), manifest.mapTiles.overview.file,
+  ]);
+  const removed = await finishWorldWrite(outDir, FULL_RUN_FILES, produced, TEMP_FILE);
+  if (removed.length) console.log(`removed ${removed.length} files of the last run: ${removed.slice(0, 10).join(', ')}${removed.length > 10 ? ', …' : ''}`);
   await writeWorldIndex(outDir); // (last write: the dev script restarts the game server when index.json changes)
   console.log(`manifest: ${chunks.length} chunk GLBs, ${objects.shops.length} shops, ${objects.tramStops.length} tram stops, ${objects.parked.length} parked cars`);
 
@@ -439,10 +461,10 @@ type WorldFields = Omit<WorldManifestV3, 'version' | 'chunkSize' | 'chunks' | 's
  * objects the client draws (its draw side reads them for chunks it does not simulate), the map in 1 km tiles plus its overview, and
  * the manifest (MANIFEST_FILE, version 3) with the chunk directory.
  */
-async function writeTiles(outDir: string, o: {
+async function writeTiles(outDir: string, run: ChunkRun, o: {
   terrain: TerrainSampler; collisionBin: ArrayBuffer; transitBin: ArrayBuffer | null; world: WorldFields; objects: PlannedObjects; map: MapData;
   chunks: readonly { key: string; file: string; bytes: number }[];
-}): Promise<void> {
+}): Promise<WorldManifestV3> {
   const t0 = performance.now();
   // the city's collision and the Stadtbahn's, each on the 1 cm lattice (encoded), merged
   let city: CollisionAsset = decodeCollision(o.collisionBin);
@@ -453,15 +475,11 @@ async function writeTiles(outDir: string, o: {
   const { chunks: objects, spawnBike } = assignObjects(o.objects);
   const glbs = new Map(o.chunks.map((c) => [c.key, { file: c.file, bytes: c.bytes }]));
   const stats: TileStats = { tiles: 0, bytes: 0, largest: null, poseMs: 0, worlds: 0, objTiles: 0, objBytes: 0 };
-  const entries: WorldManifestV3['chunks'] = [];
   const t1 = performance.now();
-  for await (const { entry, data, obj } of buildSimTiles({ terrain: o.terrain.file, collision: collision.chunks, objects, glbs }, stats)) {
-    await writeFile(join(outDir, entry.sim.file), new Uint8Array(data));
-    if (entry.obj && obj) await writeFile(join(outDir, entry.obj.file), new Uint8Array(obj));
-    entries.push(entry);
-  }
+  const tileRun = await writeSimFiles({ terrain: o.terrain.file, collision: collision.chunks, objects, glbs }, run, stats);
+  const entries = tileRun.entries;
   const sum = (k: 'cars' | 'bikes' | 'lamps') => entries.reduce((n, e) => n + e[k], 0);
-  console.log(`tiles: ${stats.tiles} sim tiles, ${mb(stats.bytes)} (largest ${stats.largest?.file} ${mb(stats.largest?.bytes ?? 0)}) in ${((performance.now() - t1) / 1000).toFixed(1)} s, object poses ${(stats.poseMs / 1000).toFixed(1)} s (${stats.worlds} chunk worlds); ${sum('cars')} cars, ${sum('bikes')} bikes, ${sum('lamps')} lamps; ${stats.objTiles} objects files, ${mb(stats.objBytes)}`);
+  console.log(`tiles: ${entries.length} sim tiles, ${tileRun.kept} kept as noted, ${tileRun.built.length} built in ${((performance.now() - t1) / 1000).toFixed(1)} s: ${mb(stats.bytes)} (largest ${stats.largest?.file ?? '–'} ${mb(stats.largest?.bytes ?? 0)}), object poses ${(stats.poseMs / 1000).toFixed(1)} s (${stats.worlds} chunk worlds), ${stats.objTiles} objects files, ${mb(stats.objBytes)}; ${sum('cars')} cars, ${sum('bikes')} bikes, ${sum('lamps')} lamps in the world`);
 
   const tiles: WorldManifestV3['mapTiles']['tiles'] = [];
   let mapBytes = 0;
@@ -482,6 +500,27 @@ async function writeTiles(outDir: string, o: {
     mapTiles: { size: MAP_TILE, tiles, overview: { file: MAP_OVERVIEW_FILE, bytes: Buffer.byteLength(overview) } },
   });
   await writeFile(join(outDir, MANIFEST_FILE), JSON.stringify(manifest));
+  return manifest;
+}
+
+/**
+ * A hook for measuring incremental builds (one object changed, nothing else): `NN_PIPELINE_NUDGE_LAMP=x,z,dx,dz` moves
+ * the planned lamp nearest to (x, z) by (dx, dz) metres, after all planning (nothing else is placed around it), so
+ * only its chunk's tile changes. Unset: the lamps as planned.
+ */
+function nudgeLamp(lamps: [number, number][], spec: string | undefined): [number, number][] {
+  if (!spec) return lamps;
+  const v = spec.split(',').map(Number);
+  if (v.length !== 4 || !v.every(Number.isFinite)) throw new Error(`NN_PIPELINE_NUDGE_LAMP=${spec}: expected x,z,dx,dz`);
+  const [x, z, dx, dz] = v as [number, number, number, number];
+  let best = -1;
+  lamps.forEach((l, i) => {
+    if (best < 0 || Math.hypot(l[0] - x, l[1] - z) < Math.hypot(lamps[best]![0] - x, lamps[best]![1] - z)) best = i;
+  });
+  if (best < 0) return lamps;
+  const [lx, lz] = lamps[best]!;
+  console.log(`NN_PIPELINE_NUDGE_LAMP: lamp ${best} (${lx}, ${lz}) moved to (${r2(lx + dx)}, ${r2(lz + dz)})`);
+  return lamps.map((l, i) => (i === best ? [r2(lx + dx), r2(lz + dz)] : l));
 }
 
 /** The last line of a run: `world hash <12 hex>`, the hash of the index.json just written (CI and humans compare it). */

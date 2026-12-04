@@ -2,7 +2,8 @@ import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promis
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { beginWorldWrite, buildWorldIndex, contentHash, FULL_RUN_FILES, OLD_FORMAT_FILES, writeWorldIndex } from './worldindex.js';
+import { TEMP_FILE } from './build/notes.js';
+import { beginWorldWrite, buildWorldIndex, contentHash, finishWorldWrite, FULL_RUN_FILES, OLD_FORMAT_FILES, writeWorldIndex } from './worldindex.js';
 
 let dir: string;
 beforeEach(async () => { dir = await mkdtemp(join(tmpdir(), 'worldindex-')); });
@@ -44,25 +45,30 @@ describe('world index', () => {
   });
 });
 
-describe('beginWorldWrite', () => {
-  it('removes index.json and the files matching the pattern, keeps everything else, and creates a missing folder', async () => {
+describe('beginWorldWrite and finishWorldWrite', () => {
+  it('beginWorldWrite removes only index.json (the files of the previous run stay) and creates a missing folder', async () => {
     for (const f of ['index.json', 'manifest.json', 'sim_0_0.bin', 'chunk_0_0.glb', 'model_dom.glb', 'transit_1_2.glb', 'bike_1.glb']) await writeFile(join(dir, f), 'x');
-    await beginWorldWrite(dir, /^(chunk|model|transit)_.*\.glb$/);
-    expect((await readdir(dir)).sort()).toEqual(['bike_1.glb', 'manifest.json', 'sim_0_0.bin']);
+    await beginWorldWrite(dir);
+    expect((await readdir(dir)).sort()).toEqual(['bike_1.glb', 'chunk_0_0.glb', 'manifest.json', 'model_dom.glb', 'sim_0_0.bin', 'transit_1_2.glb']);
     // a folder without an index (or not there at all) is fine
-    await beginWorldWrite(dir, /^transit_.*\.glb$/);
-    await beginWorldWrite(join(dir, 'new', 'world'), /^transit_.*\.glb$/);
+    await beginWorldWrite(dir);
+    await beginWorldWrite(join(dir, 'new', 'world'));
     expect(await readdir(join(dir, 'new', 'world'))).toEqual([]);
   });
 
-  it('the full run removes the sim tiles, objects files, map tiles and GLBs (their set changes with the world) and every file of the old format', async () => {
-    const files = ['index.json', 'manifest.json', 'map_0_-1.json', 'map_overview.json', 'sim_0_0.bin', 'sim_-3_12.bin', 'obj_0_0.bin', 'obj_-3_12.bin', 'chunk_-1_2.glb', 'model_dom.glb', 'transit_1_2.glb',
-      'bike_1.glb', 'car_heli.glb', 'rack_hoop.glb', 'character_man.glb', 'roadgraph.json', 'notes.txt', ...OLD_FORMAT_FILES];
+  it('finishWorldWrite removes the chunk, model, map files the run did not produce, every file of the old format and the temp files', async () => {
+    const files = ['manifest.json', 'map_0_-1.json', 'map_1_-1.json', 'map_overview.json', 'sim_0_0.bin', 'sim_-3_12.bin', 'obj_0_0.bin', 'obj_-3_12.bin', 'chunk_-1_2.glb', 'chunk_0_0.glb',
+      'model_dom.glb', 'model_old.glb', 'transit_1_2.glb', 'bike_1.glb', 'car_heli.glb', 'rack_hoop.glb', 'character_man.glb', 'roadgraph.json', 'notes.txt', '.chunk_0_0.glb.0a1b2c3d.part',
+      '.keep.part', ...OLD_FORMAT_FILES];
     for (const f of files) await writeFile(join(dir, f), 'x');
-    await beginWorldWrite(dir, FULL_RUN_FILES);
-    expect((await readdir(dir)).sort()).toEqual(['bike_1.glb', 'car_heli.glb', 'character_man.glb', 'manifest.json', 'notes.txt', 'rack_hoop.glb', 'roadgraph.json']);
+    const produced = new Set(['map_0_-1.json', 'map_overview.json', 'sim_0_0.bin', 'obj_0_0.bin', 'chunk_0_0.glb', 'model_dom.glb', 'transit_1_2.glb']);
+    const removed = await finishWorldWrite(dir, FULL_RUN_FILES, produced, TEMP_FILE);
+    expect((await readdir(dir)).sort()).toEqual(['.keep.part', 'bike_1.glb', 'car_heli.glb', 'character_man.glb', 'chunk_0_0.glb', 'manifest.json', 'map_0_-1.json', 'map_overview.json',
+      'model_dom.glb', 'notes.txt', 'obj_0_0.bin', 'rack_hoop.glb', 'roadgraph.json', 'sim_0_0.bin', 'transit_1_2.glb']);
+    expect(removed).toEqual(['.chunk_0_0.glb.0a1b2c3d.part', 'chunk_-1_2.glb', 'collision.bin', 'manifest3.json', 'map.json', 'map_1_-1.json', 'model_old.glb', 'obj_-3_12.bin', 'sim_-3_12.bin', 'terrain.bin', 'transit-collision.bin']);
     expect([...OLD_FORMAT_FILES].sort()).toEqual(['collision.bin', 'manifest3.json', 'map.json', 'terrain.bin', 'transit-collision.bin']);
     // (exact names only: a file that merely contains one is kept)
     for (const f of ['old-terrain.bin', 'collision.bin.bak', 'xmap.json', 'obj_0_0.bin.bak', 'xobj_0_0.bin', 'obj_a_0.bin', 'obj_0_0_0.bin']) expect(FULL_RUN_FILES.test(f), f).toBe(false);
+    for (const f of ['chunk_0_0.glb.0a1b2c3d.part', '.chunk_0_0.glb.0a1b2c3.part', '.x.0A1B2C3D.part', '.keep.part']) expect(TEMP_FILE.test(f), f).toBe(false);
   });
 });

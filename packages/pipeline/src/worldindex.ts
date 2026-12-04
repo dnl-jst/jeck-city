@@ -38,20 +38,35 @@ export async function writeWorldIndex(dir: string): Promise<WorldIndex> {
 export const OLD_FORMAT_FILES = ['collision.bin', 'terrain.bin', 'transit-collision.bin', 'map.json', 'manifest3.json'] as const;
 
 /**
- * What a full run removes before it writes: the files whose set changes with the world (the chunk, model and
- * Stadtbahn GLBs, the sim tiles and objects files, the map tiles map_<kx>_<kz>.json and map_overview.json), which it writes anew, and
- * OLD_FORMAT_FILES, which it no longer writes (left in the folder they would be listed in index.json). The manifest,
- * roadgraph.json and the vehicle and figure models are overwritten.
+ * The files of a world folder whose set changes with the world (the chunk, model and Stadtbahn GLBs, the sim tiles and
+ * objects files, the map tiles map_<kx>_<kz>.json and map_overview.json) and OLD_FORMAT_FILES, which no run writes
+ * any more: after a run, finishWorldWrite removes those of them the run did not produce (left in the folder they would
+ * be listed in index.json). The manifest, roadgraph.json and the vehicle and figure models are overwritten.
  */
 export const FULL_RUN_FILES = /^((chunk|model|transit)_.*\.glb|(sim|obj)_-?\d+_-?\d+\.bin|map_.+\.json|collision\.bin|terrain\.bin|transit-collision\.bin|map\.json|manifest3\.json)$/;
 
 /**
  * Before the first write into a world folder: removes its index.json (a folder without a finished run never carries
- * an index: an aborted run leaves none, and the index is written last) and the old files matching `stale` (the run
- * writes their current set, e.g. FULL_RUN_FILES). Creates the folder if needed.
+ * an index: an aborted run leaves none, and the index is written last). Creates the folder if needed. The files of
+ * the previous run stay: chunks whose inputs did not change are kept as they are (see build/notes.ts).
  */
-export async function beginWorldWrite(dir: string, stale: RegExp): Promise<void> {
+export async function beginWorldWrite(dir: string): Promise<void> {
   await mkdir(dir, { recursive: true });
   await rm(join(dir, WORLD_INDEX_FILE), { force: true });
-  for (const file of await readdir(dir)) if (stale.test(file)) await rm(join(dir, file));
+}
+
+/**
+ * After a run, before its index: removes the files matching `stale` that are not in `produced` (the world's files of
+ * this run, from its manifest) and the temp files matching `temp` (left by an aborted write). Only names matching
+ * those exact patterns in `dir` itself are touched. Returns the names removed.
+ */
+export async function finishWorldWrite(dir: string, stale: RegExp, produced: ReadonlySet<string>, temp: RegExp): Promise<string[]> {
+  const removed: string[] = [];
+  for (const file of (await readdir(dir)).sort()) {
+    if ((stale.test(file) && !produced.has(file)) || temp.test(file)) {
+      await rm(join(dir, file));
+      removed.push(file);
+    }
+  }
+  return removed;
 }

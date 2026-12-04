@@ -273,6 +273,27 @@ export class TerrainFile {
     return this.reductions().borderMin;
   }
 
+  /**
+   * A hash of everything a height query inside `rect` can read: the grid's frame and decoding (x0, z0, cols, rows, datum,
+   * base) and the stored cells windowBounds(rect, marginCells) covers, with `rect` first clamped into the grid (a
+   * position outside it reads the cells at its edge). Two files with the same region hash give the same heights there.
+   */
+  regionHash(rect: { minX: number; minZ: number; maxX: number; maxZ: number }, marginCells: number): string {
+    const clampX = (v: number) => Math.min(Math.max(v, this.x0), this.x0 + this.cols - 1);
+    const clampZ = (v: number) => Math.min(Math.max(v, this.z0), this.z0 + this.rows - 1);
+    const b = this.windowBounds({ minX: clampX(rect.minX), minZ: clampZ(rect.minZ), maxX: clampX(rect.maxX), maxZ: clampZ(rect.maxZ) }, marginCells);
+    const h = createHash('sha256');
+    h.update(new Uint8Array(Float64Array.from([this.x0, this.z0, this.cols, this.rows, this.datum, this.base, b.c0, b.r0, b.c1, b.r1]).buffer));
+    if (b.c0 <= b.c1 && b.r0 <= b.r1) {
+      const w = b.c1 - b.c0 + 1, bytes = new Uint8Array(2 * w);
+      for (let r = b.r0; r <= b.r1; r++) {
+        this.readCells(r, b.c0, w, bytes);
+        h.update(bytes);
+      }
+    }
+    return h.digest('hex').slice(0, 32);
+  }
+
   /** SHA-256 (hex) of the file's bytes. */
   contentHash(): string {
     if (this.hash) return this.hash;
