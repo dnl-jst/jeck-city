@@ -4,6 +4,7 @@ import { CAR_TYPES, MANIFEST_FILE, parseManifestV3, type WorldManifestV3 } from 
 import type { PlannedObjects } from './tiles/objects.js';
 import { prepareProp } from './models.js';
 import { writeWorldIndex } from './worldindex.js';
+import { folderOutput, type WorldOutput } from './build/notes.js';
 
 /** Car models, built by their build.py (data/models/cars/README.md). */
 export const CAR_MODELS = 'data/models/cars';
@@ -19,14 +20,14 @@ export function withHeli(parked: PlannedObjects['parked']): PlannedObjects['park
   return parked.some((c) => c.type === HELI_SPOT.type) ? parked : [...parked, HELI_SPOT];
 }
 
-/** Re-encodes <type>.glb and its distance version <type>_lod.glb (meshopt) into `outDir`; returns the manifest entries. */
-export async function shipCarModels(outDir: string, srcDir = CAR_MODELS): Promise<WorldManifestV3['carModels']> {
+/** Re-encodes <type>.glb and its distance version <type>_lod.glb (meshopt) into `world`; returns the manifest entries. */
+export async function shipCarModels(world: WorldOutput, srcDir = CAR_MODELS): Promise<WorldManifestV3['carModels']> {
   const out: WorldManifestV3['carModels'] = [];
   for (const type of CAR_TYPES) {
     let bytes = 0;
     for (const suffix of ['', '_lod']) {
       const glb = await prepareProp(await readFile(join(srcDir, type, `${type}${suffix}.glb`)));
-      await writeFile(join(outDir, `car_${type}${suffix}.glb`), glb);
+      await world.write(`car_${type}${suffix}.glb`, glb);
       bytes += glb.byteLength;
     }
     out.push({ type, file: `car_${type}.glb`, lod: `car_${type}_lod.glb`, bytes });
@@ -43,7 +44,7 @@ if (import.meta.url === `file://${resolve(process.argv[1] ?? '')}`) {
   const dir = process.argv[2] ?? 'apps/client/public/world';
   const path = join(dir, MANIFEST_FILE);
   const manifest = parseManifestV3(JSON.parse(await readFile(path, 'utf8')));
-  manifest.carModels = await shipCarModels(dir);
+  manifest.carModels = await shipCarModels(folderOutput(dir));
   await writeFile(path, JSON.stringify(manifest));
   await writeWorldIndex(dir); // (last write: the content hashes changed)
   console.log(`car models: ${manifest.carModels.map((c) => `${c.type} ${(c.bytes / 1024).toFixed(0)} KB`).join(', ')}`);
