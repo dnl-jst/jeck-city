@@ -39,11 +39,11 @@ export const OLD_FORMAT_FILES = ['collision.bin', 'terrain.bin', 'transit-collis
 
 /**
  * What a full run removes before it writes: the files whose set changes with the world (the chunk, model and
- * Stadtbahn GLBs, the sim tiles, the map tiles map_<kx>_<kz>.json and map_overview.json), which it writes anew, and
+ * Stadtbahn GLBs, the sim tiles and objects files, the map tiles map_<kx>_<kz>.json and map_overview.json), which it writes anew, and
  * OLD_FORMAT_FILES, which it no longer writes (left in the folder they would be listed in index.json). The manifest,
  * roadgraph.json and the vehicle and figure models are overwritten.
  */
-export const FULL_RUN_FILES = /^((chunk|model|transit)_.*\.glb|sim_-?\d+_-?\d+\.bin|map_.+\.json|collision\.bin|terrain\.bin|transit-collision\.bin|map\.json|manifest3\.json)$/;
+export const FULL_RUN_FILES = /^((chunk|model|transit)_.*\.glb|(sim|obj)_-?\d+_-?\d+\.bin|map_.+\.json|collision\.bin|terrain\.bin|transit-collision\.bin|map\.json|manifest3\.json)$/;
 
 /**
  * Before the first write into a world folder: removes its index.json (a folder without a finished run never carries

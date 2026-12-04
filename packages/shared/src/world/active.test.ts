@@ -3,7 +3,7 @@ import { ActiveSet } from './active';
 import { ChunkDirectory, type ChunkEntry } from './directory';
 
 const entry = (ix: number, iz: number): ChunkEntry => ({
-  key: `${ix}_${iz}`, ix, iz, glb: null, sim: { file: `sim_${ix}_${iz}.bin`, bytes: 0 }, cars: 0, bikes: 0, lamps: 0,
+  key: `${ix}_${iz}`, ix, iz, glb: null, sim: { file: `sim_${ix}_${iz}.bin`, bytes: 0 }, obj: null, cars: 0, bikes: 0, lamps: 0,
 });
 
 /** Chunks −5..5 × −5..5. */

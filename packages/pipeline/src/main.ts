@@ -420,7 +420,7 @@ async function buildWorld(args: PipelineArgs, timetable: Timetable, terrainDir: 
     sizes.push([file, size]);
     total += size;
   }
-  const groups = [['chunk_*.glb', /^chunk_/], ['sim_*.bin', /^sim_/], ['map_*.json', /^map_-?\d/]] as const;
+  const groups = [['chunk_*.glb', /^chunk_/], ['sim_*.bin', /^sim_/], ['obj_*.bin', /^obj_/], ['map_*.json', /^map_-?\d/]] as const;
   for (const [file, size] of sizes.filter(([n]) => !groups.some(([, re]) => re.test(n)))) console.log(`  ${file.padEnd(22)} ${mb(size)}`);
   for (const [label, re] of groups) {
     const bytes = sizes.filter(([n]) => re.test(n)).map(([, s]) => s);
@@ -435,7 +435,8 @@ type WorldFields = Omit<WorldManifestV3, 'version' | 'chunkSize' | 'chunks' | 's
 
 /**
  * The tiled world: one sim_<ix>_<iz>.bin per chunk of the directory (terrain, the collision with the Stadtbahn's merged
- * in, prepared as the server builds it, objects with their final poses), the map in 1 km tiles plus its overview, and
+ * in, prepared as the server builds it, objects with their final poses) and an obj_<ix>_<iz>.bin for every chunk with
+ * objects the client draws (its draw side reads them for chunks it does not simulate), the map in 1 km tiles plus its overview, and
  * the manifest (MANIFEST_FILE, version 3) with the chunk directory.
  */
 async function writeTiles(outDir: string, o: {
@@ -451,15 +452,16 @@ async function writeTiles(outDir: string, o: {
   console.log(`tiles: collision prepared in ${(prepMs / 1000).toFixed(1)} s: ${collision.triangles} triangles in ${collision.chunks.size} chunks (${collision.dropped} zero-area after the 1 cm rounding dropped)`);
   const { chunks: objects, spawnBike } = assignObjects(o.objects);
   const glbs = new Map(o.chunks.map((c) => [c.key, { file: c.file, bytes: c.bytes }]));
-  const stats: TileStats = { tiles: 0, bytes: 0, largest: null, poseMs: 0, worlds: 0 };
+  const stats: TileStats = { tiles: 0, bytes: 0, largest: null, poseMs: 0, worlds: 0, objTiles: 0, objBytes: 0 };
   const entries: WorldManifestV3['chunks'] = [];
   const t1 = performance.now();
-  for await (const { entry, data } of buildSimTiles({ terrain: o.terrain.file, collision: collision.chunks, objects, glbs }, stats)) {
+  for await (const { entry, data, obj } of buildSimTiles({ terrain: o.terrain.file, collision: collision.chunks, objects, glbs }, stats)) {
     await writeFile(join(outDir, entry.sim.file), new Uint8Array(data));
+    if (entry.obj && obj) await writeFile(join(outDir, entry.obj.file), new Uint8Array(obj));
     entries.push(entry);
   }
   const sum = (k: 'cars' | 'bikes' | 'lamps') => entries.reduce((n, e) => n + e[k], 0);
-  console.log(`tiles: ${stats.tiles} sim tiles, ${mb(stats.bytes)} (largest ${stats.largest?.file} ${mb(stats.largest?.bytes ?? 0)}) in ${((performance.now() - t1) / 1000).toFixed(1)} s, object poses ${(stats.poseMs / 1000).toFixed(1)} s (${stats.worlds} chunk worlds); ${sum('cars')} cars, ${sum('bikes')} bikes, ${sum('lamps')} lamps`);
+  console.log(`tiles: ${stats.tiles} sim tiles, ${mb(stats.bytes)} (largest ${stats.largest?.file} ${mb(stats.largest?.bytes ?? 0)}) in ${((performance.now() - t1) / 1000).toFixed(1)} s, object poses ${(stats.poseMs / 1000).toFixed(1)} s (${stats.worlds} chunk worlds); ${sum('cars')} cars, ${sum('bikes')} bikes, ${sum('lamps')} lamps; ${stats.objTiles} objects files, ${mb(stats.objBytes)}`);
 
   const tiles: WorldManifestV3['mapTiles']['tiles'] = [];
   let mapBytes = 0;

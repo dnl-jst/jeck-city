@@ -1,5 +1,6 @@
 import {
-  CHUNK_SIZE, compactMesh, createPhysicsWorld, dropZeroAreaTriangles, encodeSimTile, parkedPose, parseManifestV3, prepareCollision, simTileFile,
+  CHUNK_SIZE, compactMesh, createPhysicsWorld, drawnObjects, dropZeroAreaTriangles, encodeObjTile, encodeSimTile, objTileFile, parkedPose, parseManifestV3,
+  prepareCollision, simTileFile,
   surfaceBelow, TERRAIN_RING, terrainCollider, TUNING, VEHICLE_REST_Y, type ChunkEntry, type CollisionAsset, type Piece, type PhysicsWorld,
   type Prepared, type TerrainGrid, type TileObjects, type WorldManifestV3,
 } from '@nn/shared';
@@ -106,8 +107,8 @@ export type TileInput = {
   glbs: ReadonlyMap<string, { file: string; bytes: number }>;
 };
 
-/** Measurements of a buildSimTiles run (filled while it runs). */
-export type TileStats = { tiles: number; bytes: number; largest: { file: string; bytes: number } | null; poseMs: number; worlds: number };
+/** Measurements of a buildSimTiles run (filled while it runs); objTiles, objBytes: the objects files. */
+export type TileStats = { tiles: number; bytes: number; largest: { file: string; bytes: number } | null; poseMs: number; worlds: number; objTiles: number; objBytes: number };
 
 /** The chunk directory's keys: every chunk with a GLB, collision or an object, sorted by iz, then ix (this order defines the ids). */
 export function directoryKeys(input: TileInput): string[] {
@@ -119,12 +120,13 @@ const noObjects = (): TileObjects => ({ lamps: [], trees: [], parked: [], bikes:
 
 /**
  * One sim tile per chunk of the directory, in directory order: its terrain (tileTerrain), collision and the objects
- * with their final poses (poseObjects). Bikes and racks need the static surface below them: for a chunk that has any,
+ * with their final poses (poseObjects); and its objects file (`obj`: what the client draws of those objects,
+ * drawnObjects; null for a chunk without any). Both depend on the chunk alone. Bikes and racks need the static surface below them: for a chunk that has any,
  * one Rapier world holds the collision pieces and terrain fields of the chunk and its eight neighbours (those that can be
  * under one of its bikes or racks: the same colliders the server would build there from the tiles), freed right after.
  * The terrain windows are kept for the next row of chunks only.
  */
-export async function* buildSimTiles(input: TileInput, stats?: TileStats): AsyncGenerator<{ entry: ChunkEntry; data: ArrayBuffer }> {
+export async function* buildSimTiles(input: TileInput, stats?: TileStats): AsyncGenerator<{ entry: ChunkEntry; data: ArrayBuffer; obj: ArrayBuffer | null }> {
   const file = input.terrain;
   const keys = directoryKeys(input);
   const inDirectory = new Set(keys);
@@ -160,15 +162,24 @@ export async function* buildSimTiles(input: TileInput, stats?: TileStats): Async
       if (pw) stats.worlds++;
     }
     const col = input.collision.get(key);
-    const data = encodeSimTile({ ix, iz, terrain, pieces: col?.pieces ?? [], vertices: col?.vertices ?? new Float32Array(0), objects: posed }, file.base);
+    const data = encodeSimTile({ ix, iz, terrain, pieces: col?.pieces ?? [], vertices: col?.vertices ?? new Float32Array(0), objects: posed });
     const sim = { file: simTileFile(ix, iz), bytes: data.byteLength };
+    const drawn = drawnObjects(posed);
+    const obj = drawn ? encodeObjTile(ix, iz, drawn) : null;
     if (stats) {
       stats.tiles++;
       stats.bytes += data.byteLength;
       if (!stats.largest || data.byteLength > stats.largest.bytes) stats.largest = sim;
+      if (obj) {
+        stats.objTiles++;
+        stats.objBytes += obj.byteLength;
+      }
     }
-    const entry: ChunkEntry = { key, ix, iz, glb: input.glbs.get(key) ?? null, sim, cars: posed.parked.length, bikes: posed.bikes.length, lamps: posed.lamps.length };
-    yield { entry, data };
+    const entry: ChunkEntry = {
+      key, ix, iz, glb: input.glbs.get(key) ?? null, sim, obj: obj ? { file: objTileFile(ix, iz), bytes: obj.byteLength } : null,
+      cars: posed.parked.length, bikes: posed.bikes.length, lamps: posed.lamps.length,
+    };
+    yield { entry, data, obj };
   }
 }
 

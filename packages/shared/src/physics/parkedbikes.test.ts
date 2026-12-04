@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'vitest';
 import type { CollisionAsset } from '../assets/collision';
 import { heightAt, type TerrainGrid } from '../assets/terrain';
-import type { TileObjects } from '../world/simtile';
+import type { TileObjects } from '../world/objtile';
 import { RiddenBike } from './bike';
 import { BikeRacks, dismountSpot, ParkedBikes, surfaceBelow } from './parkedbikes';
 import { Vehicle } from './vehicle';

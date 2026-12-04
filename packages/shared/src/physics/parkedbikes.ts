@@ -1,6 +1,6 @@
 import type RAPIER from '@dimforge/rapier3d-compat';
 import { SortedIds, SpatialGrid } from '../world/grid';
-import type { TileObjects } from '../world/simtile';
+import type { TileObjects } from '../world/objtile';
 import { RiddenBike, bikeColliderRadius } from './bike';
 import { BIKE_SPECS, BIKE_TYPES, type BikeType } from './biketypes';
 import { TUNING } from './tuning';

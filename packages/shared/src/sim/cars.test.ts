@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'vitest';
 import { VEHICLE_REST_Y } from '../physics/vehicle';
 import { createPhysicsWorld } from '../physics/world';
-import type { TileObjects } from '../world/simtile';
+import type { TileObjects } from '../world/objtile';
 import { CAR_PHYSICS_FAR, CAR_PHYSICS_NEAR, CarPool } from './cars';
 import { TiledWorld } from '../world/tiled-world';
 import { fixturePlan, fixtureWorld } from './fixture.test-util';

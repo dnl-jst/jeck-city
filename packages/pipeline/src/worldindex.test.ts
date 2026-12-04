@@ -55,14 +55,14 @@ describe('beginWorldWrite', () => {
     expect(await readdir(join(dir, 'new', 'world'))).toEqual([]);
   });
 
-  it('the full run removes the sim tiles, map tiles and GLBs (their set changes with the world) and every file of the old format', async () => {
-    const files = ['index.json', 'manifest.json', 'map_0_-1.json', 'map_overview.json', 'sim_0_0.bin', 'sim_-3_12.bin', 'chunk_-1_2.glb', 'model_dom.glb', 'transit_1_2.glb',
+  it('the full run removes the sim tiles, objects files, map tiles and GLBs (their set changes with the world) and every file of the old format', async () => {
+    const files = ['index.json', 'manifest.json', 'map_0_-1.json', 'map_overview.json', 'sim_0_0.bin', 'sim_-3_12.bin', 'obj_0_0.bin', 'obj_-3_12.bin', 'chunk_-1_2.glb', 'model_dom.glb', 'transit_1_2.glb',
       'bike_1.glb', 'car_heli.glb', 'rack_hoop.glb', 'character_man.glb', 'roadgraph.json', 'notes.txt', ...OLD_FORMAT_FILES];
     for (const f of files) await writeFile(join(dir, f), 'x');
     await beginWorldWrite(dir, FULL_RUN_FILES);
     expect((await readdir(dir)).sort()).toEqual(['bike_1.glb', 'car_heli.glb', 'character_man.glb', 'manifest.json', 'notes.txt', 'rack_hoop.glb', 'roadgraph.json']);
     expect([...OLD_FORMAT_FILES].sort()).toEqual(['collision.bin', 'manifest3.json', 'map.json', 'terrain.bin', 'transit-collision.bin']);
     // (exact names only: a file that merely contains one is kept)
-    for (const f of ['old-terrain.bin', 'collision.bin.bak', 'xmap.json']) expect(FULL_RUN_FILES.test(f), f).toBe(false);
+    for (const f of ['old-terrain.bin', 'collision.bin.bak', 'xmap.json', 'obj_0_0.bin.bak', 'xobj_0_0.bin', 'obj_a_0.bin', 'obj_0_0_0.bin']) expect(FULL_RUN_FILES.test(f), f).toBe(false);
   });
 });

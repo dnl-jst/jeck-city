@@ -6,7 +6,8 @@ import { createPhysicsWorld, type PhysicsWorld } from '../physics/world';
 import type { ChunkEntry } from './directory';
 import { chunkPieces, prepareCollision } from './prepare';
 import { syntheticMesh } from './prepare.test-util';
-import { simTileFile, type SimTile, type TileObjects } from './simtile';
+import type { TileObjects } from './objtile';
+import { simTileFile, type SimTile } from './simtile';
 import { ChunkUnavailable, memorySource, type TileSource } from './source';
 import { TiledWorld } from './tiled-world';
 
@@ -26,7 +27,7 @@ function synthWorld(): { manifest: WorldManifestV3; tiles: SimTile[]; t: Terrain
   });
   tiles.push({ ix: 3, iz: 3, terrain: { x0: 600, z0: 600, cols: 0, rows: 0, datum: 0, heights: new Float32Array(0) }, pieces: [], vertices: new Float32Array(0), objects: { ...NONE, lamps: [{ x: 650, y: 3, z: 650 }] } });
   const chunks: ChunkEntry[] = tiles.map((x) => ({
-    key: `${x.ix}_${x.iz}`, ix: x.ix, iz: x.iz, glb: null, sim: { file: simTileFile(x.ix, x.iz), bytes: 0 }, cars: 0, bikes: 0, lamps: x.objects.lamps.length,
+    key: `${x.ix}_${x.iz}`, ix: x.ix, iz: x.iz, glb: null, sim: { file: simTileFile(x.ix, x.iz), bytes: 0 }, obj: null, cars: 0, bikes: 0, lamps: x.objects.lamps.length,
   })).sort((a, b) => a.iz - b.iz || a.ix - b.ix);
   const ring: [number, number][] = [[-390, -190], [390, -190], [390, 390], [-390, 390]];
   const manifest: WorldManifestV3 = {

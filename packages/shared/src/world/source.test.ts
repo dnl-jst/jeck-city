@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'vitest';
 import { ChunkDirectory, type ChunkEntry } from './directory';
-import { encodeSimTile, simTileFile, type SimTile, type TileObjects } from './simtile';
+import type { TileObjects } from './objtile';
+import { encodeSimTile, simTileFile, type SimTile } from './simtile';
 import { fileSource, memorySource } from './source';
 
 const NONE: TileObjects = { lamps: [], trees: [], parked: [], bikes: [], racks: [], shops: [], tramStops: [] };
@@ -11,7 +12,7 @@ function tile(ix: number, iz: number, lamps = 0): SimTile {
 }
 
 const entry = (ix: number, iz: number, lamps = 0): ChunkEntry => ({
-  key: `${ix}_${iz}`, ix, iz, glb: null, sim: { file: simTileFile(ix, iz), bytes: 0 }, cars: 0, bikes: 0, lamps,
+  key: `${ix}_${iz}`, ix, iz, glb: null, sim: { file: simTileFile(ix, iz), bytes: 0 }, obj: null, cars: 0, bikes: 0, lamps,
 });
 
 describe('tile sources', () => {
@@ -23,7 +24,7 @@ describe('tile sources', () => {
   });
 
   test('fileSource reads the directory entry’s file and decodes it; a missing or broken file rejects naming the chunk', async () => {
-    const files = new Map<string, ArrayBuffer>([[simTileFile(0, 0), encodeSimTile(tile(0, 0, 3), 0)], [simTileFile(1, 0), new ArrayBuffer(7)]]);
+    const files = new Map<string, ArrayBuffer>([[simTileFile(0, 0), encodeSimTile(tile(0, 0, 3))], [simTileFile(1, 0), new ArrayBuffer(7)]]);
     const asked: string[] = [];
     const read = async (f: string) => {
       asked.push(f);
@@ -42,12 +43,12 @@ describe('tile sources', () => {
   });
 
   test('fileSource rejects a tile whose header names another chunk', async () => {
-    const s = fileSource(async () => encodeSimTile(tile(4, 4), 0), new ChunkDirectory([entry(0, 0)]));
+    const s = fileSource(async () => encodeSimTile(tile(4, 4)), new ChunkDirectory([entry(0, 0)]));
     await expect(s.load('0_0')).rejects.toThrow(/0_0.*4_4/);
   });
 
   test('fileSource with readNow has loadNow: the same tile at once, the same errors (thrown, naming the chunk); without it none', () => {
-    const files = new Map<string, ArrayBuffer>([[simTileFile(0, 0), encodeSimTile(tile(0, 0, 3), 0)], [simTileFile(1, 0), new ArrayBuffer(7)]]);
+    const files = new Map<string, ArrayBuffer>([[simTileFile(0, 0), encodeSimTile(tile(0, 0, 3))], [simTileFile(1, 0), new ArrayBuffer(7)]]);
     const readNow = (f: string) => {
       const b = files.get(f);
       if (!b) throw new Error(`ENOENT ${f}`);
@@ -59,7 +60,7 @@ describe('tile sources', () => {
     expect(() => s.loadNow!('1_0')).toThrow(/1_0/);
     expect(() => s.loadNow!('2_0')).toThrow(/2_0.*ENOENT/);
     expect(() => s.loadNow!('9_9')).toThrow(/9_9/);
-    files.set(simTileFile(3, 0), encodeSimTile(tile(4, 4), 0));
+    files.set(simTileFile(3, 0), encodeSimTile(tile(4, 4)));
     expect(() => s.loadNow!('3_0')).toThrow(/3_0.*4_4/);
     expect(fileSource(async (f) => readNow(f), dir).loadNow).toBeUndefined();
   });

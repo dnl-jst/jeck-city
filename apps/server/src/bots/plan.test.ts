@@ -91,7 +91,7 @@ describe('planBots', () => {
 
 /** A directory entry with c cars and b bikes at (ix, iz). */
 const entry = (ix: number, iz: number, cars: number, bikes: number): ChunkEntry =>
-  ({ key: `${ix}_${iz}`, ix, iz, glb: null, sim: { file: `sim_${ix}_${iz}.bin`, bytes: 1 }, cars, bikes, lamps: 0 });
+  ({ key: `${ix}_${iz}`, ix, iz, glb: null, sim: { file: `sim_${ix}_${iz}.bin`, bytes: 1 }, obj: null, cars, bikes, lamps: 0 });
 
 describe('pickCentres', () => {
   const chunks: ChunkEntry[] = [];

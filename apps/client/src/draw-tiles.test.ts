@@ -10,7 +10,7 @@ import { tileFiles } from './tile-world.test-util';
 
 const empty = (): TileObjects => ({ lamps: [], trees: [], parked: [], bikes: [], racks: [], shops: [], tramStops: [] });
 const entry = (ix: number, iz: number, glb = true, cars = 0): ChunkEntry => ({
-  key: `${ix}_${iz}`, ix, iz, glb: glb ? { file: `chunk_${ix}_${iz}.glb`, bytes: 1 } : null, sim: { file: `sim_${ix}_${iz}.bin`, bytes: 1 }, cars, bikes: 0, lamps: 0,
+  key: `${ix}_${iz}`, ix, iz, glb: glb ? { file: `chunk_${ix}_${iz}.glb`, bytes: 1 } : null, sim: { file: `sim_${ix}_${iz}.bin`, bytes: 1 }, obj: null, cars, bikes: 0, lamps: 0,
 });
 const tile = (ix: number, iz: number, o: TileObjects = empty()): SimTile => ({
   ix, iz, terrain: { x0: 0, z0: 0, cols: 0, rows: 0, datum: 0, heights: new Float32Array(0) }, pieces: [], vertices: new Float32Array(0), objects: o,

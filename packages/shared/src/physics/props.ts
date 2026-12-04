@@ -1,6 +1,6 @@
 import type RAPIER from '@dimforge/rapier3d-compat';
 import { SortedIds } from '../world/grid';
-import type { TileObjects } from '../world/simtile';
+import type { TileObjects } from '../world/objtile';
 import { TUNING } from './tuning';
 import { LYING_PROP_GROUPS, onAfterStep, onBeforeStep, PROP_GROUPS, watchBodies, type PhysicsWorld } from './world';
 

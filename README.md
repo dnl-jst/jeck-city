@@ -47,7 +47,11 @@ Die Stadt ist in Chunks von 200 × 200 m geteilt. Ein voller Lauf schreibt in de
   und das Chunk-Verzeichnis: je Chunk seine Dateien und die Zahl seiner Autos, Räder und Laternen (daraus die IDs);
 - `sim_<ix>_<iz>.bin`: je Chunk die Kachel der Simulation – Gelände (mit 8 m Rand), Kollision (Stadt und Stadtbahn,
   fertig zerlegt), Laternen, Bäume, Autos, Räder, Ständer, Läden und Haltestellen mit ihrer fertigen Lage. Server und
-  Client lesen dieselben Kacheln, beide nur die um die Spieler (der Server die um alle verbundenen Spieler);
+  Client lesen dieselben Kacheln, beide nur die um die Spieler (der Server die um alle verbundenen Spieler). Eine
+  Kachel hängt nur von ihrem Chunk ab (das Gelände speichert seine eigene Grundhöhe);
+- `obj_<ix>_<iz>.bin`: je Chunk mit etwas, das der Client aus den Kacheln zeichnet, nur diese Dinge (Laternen, Bäume,
+  Ständer, Ladenschilder, Haltestellen) – ein paar KB statt der ganzen Kachel. Der Client lädt sie für Chunks, die er
+  zeichnet, aber nicht simuliert; der Server liest sie nicht;
 - `chunk_<ix>_<iz>.glb`, `model_*.glb`, `transit_<ix>_<iz>.glb`: was gezeichnet wird;
 - `map_<kx>_<kz>.json` (1 km) und `map_overview.json`: die Karte (Minikarte, Straßenname, große Karte);
 - die Fahrzeug-, Ständer- und Figurenmodelle, `roadgraph.json` und zuletzt `index.json` (Hash jeder Datei).

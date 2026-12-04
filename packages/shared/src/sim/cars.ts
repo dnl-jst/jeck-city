@@ -4,7 +4,7 @@ import { Vehicle, VEHICLE_REST_Y } from '../physics/vehicle';
 import { watchBodies, type PhysicsWorld } from '../physics/world';
 import type { StationId } from '../net/constants';
 import { SortedIds, SpatialGrid } from '../world/grid';
-import type { TileObjects } from '../world/simtile';
+import type { TileObjects } from '../world/objtile';
 import { headingOf, type CarPose } from './rules';
 
 /** A parked car gets a physics body within this distance (m) of any focus. */

@@ -9,7 +9,8 @@ import { tilesOf } from '../physics/seam.test-util';
 import type { Transit } from '../transit';
 import { ChunkDirectory, type ChunkEntry } from '../world/directory';
 import { chunkPieces, prepareCollision } from '../world/prepare';
-import { simTileFile, type SimTile, type TileObjects } from '../world/simtile';
+import type { TileObjects } from '../world/objtile';
+import { simTileFile, type SimTile } from '../world/simtile';
 import { fileSource, memorySource } from '../world/source';
 import { parkedPose } from './rules';
 import { WorldSim, type TiledWorldSource } from './world-sim';
@@ -135,7 +136,7 @@ export function fixtureWorld(a: FixturePlan = fixturePlan()): TiledWorldSource &
       ix, iz, pieces: c.pieces, vertices: c.vertices, objects,
       terrain: terrain.get(key) ?? { x0: ix * CHUNK_SIZE, z0: iz * CHUNK_SIZE, cols: 0, rows: 0, datum: t.datum, heights: new Float32Array(0) },
     });
-    chunks.push({ key, ix, iz, glb: null, sim: { file: simTileFile(ix, iz), bytes: 0 }, cars: idx.car.length, bikes: idx.bike.length, lamps: idx.lamp.length });
+    chunks.push({ key, ix, iz, glb: null, sim: { file: simTileFile(ix, iz), bytes: 0 }, obj: null, cars: idx.car.length, bikes: idx.bike.length, lamps: idx.lamp.length });
     for (const kind of ['car', 'bike', 'lamp'] as const) {
       first[kind].set(key, next[kind]);
       idx[kind].forEach((i, k) => (ids[kind][i] = next[kind] + k));

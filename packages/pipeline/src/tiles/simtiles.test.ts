@@ -3,8 +3,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
-  chunkKey, chunkPieces, ChunkDirectory, CHUNK_SIZE, decodeSimTile, heightAt as sharedHeightAt, MAX_PIECE_TRIANGLES, parkedPose,
-  parseManifestV3, prepareCollision, simTileFile, surfaceBelow, TERRAIN_RING, type ChunkEntry, type SimTile,
+  chunkKey, chunkPieces, ChunkDirectory, CHUNK_SIZE, decodeObjTile, decodeSimTile, drawnObjects, heightAt as sharedHeightAt, MAX_PIECE_TRIANGLES,
+  objTileFile, parkedPose, parseManifestV3, prepareCollision, simTileFile, surfaceBelow, TERRAIN_RING, type ChunkEntry, type SimTile,
 } from '@nn/shared';
 import { testWorld } from '../../../shared/src/physics/world.test-util';
 import { assignObjects } from './objects.js';
@@ -13,11 +13,12 @@ import { synthWorld, type SynthWorld } from './world.test-util.js';
 
 let dir: string;
 let small: SynthWorld, large: SynthWorld;
-let built: Map<string, { entry: ChunkEntry; data: ArrayBuffer; tile: SimTile }>;
-let builtLarge: Map<string, { entry: ChunkEntry; data: ArrayBuffer; tile: SimTile }>;
+type Built = { entry: ChunkEntry; data: ArrayBuffer; obj: ArrayBuffer | null; tile: SimTile };
+let built: Map<string, Built>;
+let builtLarge: Map<string, Built>;
 
-async function buildAll(w: SynthWorld): Promise<Map<string, { entry: ChunkEntry; data: ArrayBuffer; tile: SimTile }>> {
-  const out = new Map<string, { entry: ChunkEntry; data: ArrayBuffer; tile: SimTile }>();
+async function buildAll(w: SynthWorld): Promise<Map<string, Built>> {
+  const out = new Map<string, Built>();
   const input = { terrain: w.file, collision: tileCollision(w.collision).chunks, objects: assignObjects(w.objects).chunks, glbs: w.glbs };
   for await (const t of buildSimTiles(input)) out.set(t.entry.key, { ...t, tile: decodeSimTile(t.data) });
   return out;
@@ -179,6 +180,14 @@ describe('sim tiles: directory', () => {
     expect(built.get('2_0')!.entry.glb).toBeNull();
     expect(built.get('1_1')!.entry.glb).toEqual({ file: 'chunk_1_1.glb', bytes: 1008 });
     for (const { entry, data } of built.values()) expect(entry.sim).toEqual({ file: simTileFile(entry.ix, entry.iz), bytes: data.byteLength });
+    // the objects file: what the client draws of the tile's objects (drawnObjects), for every chunk that has any
+    for (const { entry, obj, tile } of built.values()) {
+      const drawn = drawnObjects(tile.objects);
+      expect(entry.obj).toEqual(drawn ? { file: objTileFile(entry.ix, entry.iz), bytes: obj!.byteLength } : null);
+      expect(obj === null ? null : decodeObjTile(obj)).toEqual(drawn ? { ix: entry.ix, iz: entry.iz, objects: drawn } : null);
+    }
+    expect([...built.values()].filter((b) => b.obj).map((b) => b.entry.key)).toEqual(['0_0', '1_0', '1_1', '1_2', '2_2']); // (lamps, trees, the stop, the signed shop and the racks lie there)
+    expect([built.get('2_0')!.entry.obj, built.get('2_1')!.entry.obj]).toEqual([null, null]); // (a parked car only)
     const d = new ChunkDirectory([...built.values()].map((b) => b.entry));
     expect(d.total('bike')).toBe(small.objects.bikes.length);
     // a chunk without a GLB but with objects or collision only
@@ -193,10 +202,12 @@ describe('sim tiles: directory', () => {
 });
 
 describe('sim tiles: independence from the area', () => {
-  it('the same chunk in a small and in a larger world gives the same bytes', () => {
-    expect(large.file.base).toBe(small.file.base); // (D3: a tile stores the terrain file's base)
+  it('the same chunk in a small and in a larger world with a lower minimum elsewhere gives the same bytes', () => {
+    expect(large.file.base).toBeLessThan(small.file.base - 10); // (the pit at (−150, −150): only in the larger world)
     expect(builtLarge.size).toBe(25);
     expect(new Uint8Array(builtLarge.get('1_1')!.data)).toEqual(new Uint8Array(built.get('1_1')!.data));
+    expect(new Uint8Array(builtLarge.get('1_1')!.obj!)).toEqual(new Uint8Array(built.get('1_1')!.obj!));
+    expect(builtLarge.get('1_1')!.entry).toEqual(built.get('1_1')!.entry);
     // the outer chunks of the small world are cut at its edge, so only the centre is comparable
     expect(new Uint8Array(builtLarge.get('0_1')!.data)).not.toEqual(new Uint8Array(built.get('0_1')!.data));
   });

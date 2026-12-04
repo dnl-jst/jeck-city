@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { NodeIO } from '@gltf-transform/core';
 import { EXTMeshoptCompression } from '@gltf-transform/extensions';
 import { MeshoptDecoder } from 'meshoptimizer';
-import { decodeSimTile, MANIFEST_FILE, parseWorldIndex, WORLD_INDEX_FILE, worldHash, type SimTile, type TerrainGrid, type WorldIndex } from '@nn/shared';
+import { decodeObjTile, decodeSimTile, MANIFEST_FILE, parseWorldIndex, WORLD_INDEX_FILE, worldHash, type SimTile, type TerrainGrid, type TileObjects, type WorldIndex } from '@nn/shared';
 import { buildWorldIndex } from '../worldindex.js';
 
 export type FileDiff = { name: string; kind: 'missing-a' | 'missing-b' | 'different'; detail?: string };
@@ -56,6 +56,7 @@ async function explain(name: string, pa: string, pb: string): Promise<string | u
   try {
     if (name === MANIFEST_FILE) return explainManifest(await readFile(pa, 'utf8'), await readFile(pb, 'utf8'));
     if (/^sim_-?\d+_-?\d+\.bin$/.test(name)) return explainSimTile(await readFile(pa), await readFile(pb), name);
+    if (/^obj_-?\d+_-?\d+\.bin$/.test(name)) return explainObjTile(await readFile(pa), await readFile(pb), name);
     if (name.endsWith('.glb')) return await explainGlb(await readFile(pa), await readFile(pb));
   } catch (err) {
     return `(could not compare the contents: ${err instanceof Error ? err.message : String(err)})`;
@@ -95,11 +96,26 @@ function explainSimTile(a: Buffer, b: Buffer, name: string): string {
   const sameCollision = sa.vertices.length === sb.vertices.length && sa.vertices.every((v, i) => v === sb.vertices[i])
     && JSON.stringify(sa.pieces.map((p) => [p.x0, p.z0, p.size, [...p.idx]])) === JSON.stringify(sb.pieces.map((p) => [p.x0, p.z0, p.size, [...p.idx]]));
   if (!sameCollision) parts.push(counts(sa) === counts(sb) ? `collision: same counts (${counts(sa)}), contents differ` : `collision: A ${counts(sa)}, B ${counts(sb)}`);
+  parts.push(...explainObjects(sa.objects, sb.objects));
+  return parts.length ? parts.join('; ') : 'same decoded contents, different bytes';
+}
+
+/** Per object kind that differs: its counts, or "contents differ" at the same count. */
+function explainObjects(a: TileObjects, b: TileObjects): string[] {
+  const parts: string[] = [];
   for (const kind of ['lamps', 'trees', 'parked', 'bikes', 'racks', 'shops', 'tramStops'] as const) {
-    const oa = sa.objects[kind], ob = sb.objects[kind];
+    const oa = a[kind], ob = b[kind];
     if (oa.length !== ob.length) parts.push(`${kind}: A ${oa.length}, B ${ob.length}`);
     else if (JSON.stringify(oa) !== JSON.stringify(ob)) parts.push(`${kind}: ${oa.length}, contents differ`);
   }
+  return parts;
+}
+
+/** Two objects files (obj_<ix>_<iz>.bin) as explainSimTile explains their objects. */
+function explainObjTile(a: Buffer, b: Buffer, name: string): string {
+  const oa = decodeObjTile(toArrayBuffer(a), name), ob = decodeObjTile(toArrayBuffer(b), name);
+  const parts = oa.ix !== ob.ix || oa.iz !== ob.iz ? [`chunk ${oa.ix}_${oa.iz} vs ${ob.ix}_${ob.iz}`] : [];
+  parts.push(...explainObjects(oa.objects, ob.objects));
   return parts.length ? parts.join('; ') : 'same decoded contents, different bytes';
 }
 

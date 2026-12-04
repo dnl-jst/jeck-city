@@ -7,9 +7,12 @@ import type { PlannedObjects } from './objects.js';
 
 // A small synthetic world for the tile tests (test code only, outside the code hash).
 
-/** Smooth terrain as a function of the world position; the lowest point (30 m) is the pit at (300, 300). */
+/**
+ * Smooth terrain as a function of the world position, with a pit (30 m) at (300, 300) and a deeper one (12.34 m) at
+ * (−150, −150): only a world that reaches beyond chunks 0..2 holds the deeper one, so its terrain's minimum is lower.
+ */
 export const terrainHeight = (x: number, z: number): number =>
-  x === 300 && z === 300 ? 30 : 40 + 3 * Math.sin(x / 37) * Math.cos(z / 23) + 0.004 * x - 0.003 * z;
+  x === 300 && z === 300 ? 30 : x === -150 && z === -150 ? 12.34 : 40 + 3 * Math.sin(x / 37) * Math.cos(z / 23) + 0.004 * x - 0.003 * z;
 
 export type SynthWorld = {
   file: TerrainFile;

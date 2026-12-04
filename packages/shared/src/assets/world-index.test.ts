@@ -53,6 +53,7 @@ describe('world index', () => {
       'manifest.json.br', 'chunk_0_0.glb', 'transit_0_0.glb', 'map_0_0.json', 'map_overview.json',
       'roadgraph.json', 'car_smart.glb', 'sim_0_0.bin.br', 'sim_0_0.bin.gz', 'sim_a_0.bin', 'sim_0.bin', 'sim_0_0_0.bin', 'xsim_0_0.bin',
       'tiles/sim_0_0.bin', 'sim_+1_0.bin', 'index.json.br',
+      'obj_0_0.bin', 'obj_-3_12.bin', // (the objects files: the client draws from them, the server reads the sim tiles)
     ];
     for (const f of others) expect(isServerWorldFile(f), f).toBe(false);
     expect(MANIFEST_FILE).toBe('manifest.json');

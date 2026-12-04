@@ -174,6 +174,7 @@ function chunkEntry(v: unknown, p: string): ChunkEntry {
     key, ix, iz,
     glb: c.glb === null ? null : fileRef(c.glb, `${p}.glb`),
     sim: fileRef(c.sim, `${p}.sim`),
+    obj: c.obj === null ? null : fileRef(c.obj, `${p}.obj`),
     cars: count(c.cars, `${p}.cars`), bikes: count(c.bikes, `${p}.bikes`), lamps: count(c.lamps, `${p}.lamps`),
   };
 }

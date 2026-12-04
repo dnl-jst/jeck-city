@@ -21,12 +21,11 @@ function fixtureDir(plan?: FixturePlan): string {
   const dir = mkdtempSync(join(tmpdir(), 'nn-tiles-'));
   dirs.push(dir);
   const w = fixtureWorld(plan);
-  const base = w.tiles.reduce((m, t) => t.terrain.heights.reduce((n, h) => Math.min(n, h), m), 0);
   const files: Record<string, Uint8Array> = {};
   const chunks = w.manifest.chunks.map((e, i) => {
     const t = w.tiles[i]!;
     expect(`${t.ix}_${t.iz}`).toBe(e.key);
-    const b = new Uint8Array(encodeSimTile(t, base));
+    const b = new Uint8Array(encodeSimTile(t));
     files[simTileFile(t.ix, t.iz)] = b;
     return { ...e, sim: { file: simTileFile(t.ix, t.iz), bytes: b.byteLength } };
   });
