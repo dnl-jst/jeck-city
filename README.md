@@ -25,9 +25,11 @@ zwischengespeichert und neu gebaut, sobald sich Rohdaten, Gelände oder der Code
 Fahrten aus dem Fahrplan (`data/cache/gtfs-trips.json`, auch abhängig vom Spielgebiet). Ist der Spiegel nicht
 erreichbar, versucht es die Pipeline dreimal und bricht dann mit „mirror unreachable … try again later“ ab: später
 erneut starten, **nicht** `npm run raw:update`. Die letzte Zeile eines Laufs nennt den Welt-Hash (`world hash …`).
-Während eines Laufs hat der Zielordner keine `index.json`; ein abgebrochener Lauf hinterlässt keine. Dateien des
-Formats vor den Kacheln (`collision.bin`, `terrain.bin`, `transit-collision.bin`, `map.json`, `manifest3.json`) löscht
-ein voller Lauf aus dem Zielordner.
+Während eines Laufs hat der Zielordner keine `index.json`; ein abgebrochener Lauf hinterlässt keine. Die Dateien des
+letzten Laufs bleiben liegen (unveränderte Chunks werden nicht neu geschrieben, siehe unten); was der Lauf nicht mehr
+erzeugt – Chunk-, Modell- und Kartendateien, die es nicht mehr gibt, und die Dateien des Formats vor den Kacheln
+(`collision.bin`, `terrain.bin`, `transit-collision.bin`, `map.json`, `manifest3.json`) –, löscht er am Ende, bevor er
+die `index.json` schreibt.
 
 ```
 npm run pipeline -- --out <ordner>                   # Welt woanders hin schreiben (unbekannte Argumente: Exit 2)
@@ -38,6 +40,18 @@ node scripts/pipeline-peak.mjs [--max <MB>] --       # Pipeline mit Laufzeit und
 Die Pipeline ist deterministisch: Dieselben Rohdaten ergeben Byte für Byte dieselbe Welt (denselben Welt-Hash). Die
 Stadtbahn allein lässt sich nicht mehr neu bauen: Ihre Kollision steckt mit der der Stadt in den Kacheln, also immer
 ein voller Lauf.
+
+**Nur Geändertes bauen.** Jeder Chunk wird in `data/cache/builds/<Gebiet>.json` (eine Datei je Spielgebiet, Schlüssel
+ist ein Hash der Grenze) mit dem Hash seiner Eingaben vermerkt, getrennt für die GLB (`glb <ix>_<iz>`) und für Kachel
+samt Objektdatei (`tile <ix>_<iz>`), zusammen mit dem Hash jeder geschriebenen Datei. Stimmt der Hash und liegen die
+Dateien mit genau diesen Hashes im Zielordner, wird der Chunk nicht gebaut (keine Gebäude geladen, nichts gedrapt,
+nichts geschrieben). Eingaben der GLB: ihre Gebäude (Schlüssel des Gebäude-Caches), die flachen Straßendreiecke, die sie
+drapt, Wasser, Brücken und Decks, die Geländezellen darunter, die Treppenöffnungen. Eingaben der Kachel: ihre geplanten
+Objekte, ihre fertig zerlegte Kollision, ihr Gelände mit Rand und – wenn Räder oder Ständer darauf stehen – Kollision und
+Gelände der acht Nachbarn. Dazu jeweils der Code der Pipeline und von `packages/shared`, die Abhängigkeiten laut Lock
+(ohne die eigene Version) und die Formatversionen: Eine Code-Änderung baut alles neu. Ein Vermerk wird erst gesetzt,
+wenn seine Dateien vollständig geschrieben sind. Die Planung und die Kollisionsschritte laufen weiter für die ganze
+Welt; ein Lauf ohne Änderung dauert deshalb noch ≈ 5 Minuten statt ≈ 8–9 (gemessen 294 s gegenüber 563 s kalt).
 
 ### Die Welt
 
