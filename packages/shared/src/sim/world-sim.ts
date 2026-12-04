@@ -323,7 +323,11 @@ export class WorldSim {
     for (const id of now) if (!this.held.has(id)) this.freeze(id, true);
   }
 
-  /** Holds (on) or releases player `id`; a car they drive is locked where it is meanwhile (no gravity into missing ground). */
+  /**
+   * Holds (on) or releases player `id`. A car they drive is locked where it is meanwhile (no gravity into missing
+   * ground): a wall for everyone else, who bumps into it as into a parked car that does not budge. A bike they ride needs
+   * nothing: it is kinematic and moves only by its rider's input, which a held player does not get.
+   */
   private freeze(id: PlayerId, on: boolean): void {
     if (on) this.held.add(id);
     else this.held.delete(id);
@@ -464,8 +468,9 @@ export class WorldSim {
     }
     for (const [id, pl, input] of order) {
       if (!this.held.has(id)) this.applyInput(id, pl, input, ev);
-      // held on foot: stays where it is, carried on by what carries it (a train's ground is the train)
-      else if (pl.car === null && pl.bike === null && !pl.pass && !pl.char.isDown()) pl.char.rest();
+      // held on foot (standing or knocked down): stays where it is, carried on by what carries it (a train's ground is
+      // the train)
+      else if (pl.car === null && pl.bike === null && !pl.pass) pl.char.rest();
     }
 
     if (this.tick % PROXIMITY_EVERY === 0) {

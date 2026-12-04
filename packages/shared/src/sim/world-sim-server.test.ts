@@ -423,6 +423,33 @@ describe('WorldSim as the server loads it (paced, active players)', () => {
     expect(sim.player(2).pos.x).toBeGreaterThan(x + 2);
   }, 120_000);
 
+  test('held: a rider\'s bike stays where it is (kinematic, moved only by its rider\'s input), and a knocked-down figure lies still', async () => {
+    const s = await server();
+    const { sim, w } = s;
+    await join(s, 1, { x: 50, z: -18.5 }); // (beside the bike at (50, −20))
+    await join(s, 2, { x: 0, z: 30 });
+    await tick(s, new Map([[1, USE]]));
+    expect(sim.player(1).mode).toBe('ride');
+    for (let i = 0; i < 60; i++) await tick(s, new Map([[1, { ...N, forward: 1 }]]));
+    // a car-like knock for player 2, then both held (as WorldSim.holdUnready holds a player)
+    (sim as unknown as { list: Map<number, { char: { knock(v: { x: number; y: number; z: number }, ticks: number): void } }> }).list.get(2)!.char.knock({ x: 4, y: 2, z: 0 }, 300);
+    await tick(s);
+    const held = (sim as unknown as { held: Set<number> }).held;
+    held.add(1);
+    held.add(2);
+    const b0 = sim.player(1).pos, f0 = sim.player(2).pos;
+    expect(sim.player(2).mode).toBe('down');
+    for (let i = 0; i < 120; i++) {
+      sim.updateAround([], 3, false); // (no paced update: it would release them, nothing is missing)
+      sim.step(new Map([[1, { ...N, forward: 1 }], [2, { ...N, forward: 1 }]]));
+    }
+    const b1 = sim.player(1).pos, f1 = sim.player(2).pos;
+    expect(Math.hypot(b1.x - b0.x, b1.y - b0.y, b1.z - b0.z)).toBeLessThan(1e-6);
+    expect(Math.hypot(f1.x - f0.x, f1.y - f0.y, f1.z - f0.z)).toBeLessThan(1e-6);
+    expect([sim.player(1).mode, sim.player(2).mode]).toEqual(['ride', 'down']);
+    void w;
+  }, 60_000);
+
   test('a chunk that never loads: a player with it in the need ring but beyond GROUND_MARGIN plays on; held only within 70 m', async () => {
     const s = await server();
     const { sim } = s;
