@@ -379,6 +379,24 @@ describe('tiled: bikes and racks come and go with their chunk', () => {
     expect(bikes.ids().map((i) => bikes.pose(i))).toEqual([{ x: 0, y: 0, z: 0, heading: 0, fall: 0 }, { x: 3, y: 0, z: 0, heading: 0.5, fall: 1 }]);
   });
 
+  test('changes are kept for takeChanged only once it has been called (a pool nobody takes from, the client, collects none)', async () => {
+    const pw = await testWorld(flat());
+    const bikes = new ParkedBikes(pw, 20);
+    bikes.addChunk(10, tile());
+    const kept = () => (bikes as unknown as { changed: Set<number> }).changed.size;
+    bikes.setRider(10, 7);
+    bikes.setRider(11, 8);
+    bikes.setRider(11, null);
+    expect(bikes.displaced()).toEqual([10]);
+    expect(kept()).toBe(0);
+    // the first call: every displaced bike (a mirror starting empty has nothing else to look at)
+    expect(bikes.takeChanged()).toEqual([10]);
+    bikes.setRider(10, null);
+    bikes.setRider(11, 9);
+    expect(bikes.takeChanged()).toEqual([10, 11]);
+    expect(bikes.takeChanged()).toEqual([]);
+  });
+
   test('a streamed stand-in released over ground not loaded keeps no body there until the ground comes', async () => {
     const pw = await testWorld(flat());
     const bikes = new ParkedBikes(pw, 20);

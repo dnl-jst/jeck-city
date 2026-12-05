@@ -100,8 +100,9 @@ export class ParkedBikes {
   private readonly disp = new SortedIds();
   /** Bikes whose displaced state may have changed since the last flush (pose, fall, rider or followed). */
   private readonly dirty = new Set<number>();
-  /** Bikes flushed since the last takeChanged. */
+  /** Bikes flushed since the last takeChanged; kept only once takeChanged has been called (the client never does). */
   private changed = new Set<number>();
+  private taking = false;
   /** Bikes put into the pool so far. */
   private puts = 0;
 
@@ -119,7 +120,9 @@ export class ParkedBikes {
   /** As CarPool.takeChanged: the bikes whose displaced state, rider or pose may have changed since the last call. */
   takeChanged(): number[] {
     this.flush();
-    const out = [...this.changed].sort((a, b) => a - b);
+    // (the first call: the displaced ones, all a mirror that starts empty must look at; changes are kept from now on)
+    const out = this.taking ? [...this.changed].sort((a, b) => a - b) : [...this.disp.list];
+    this.taking = true;
     this.changed = new Set();
     return out;
   }
@@ -599,7 +602,7 @@ export class ParkedBikes {
       const b = this.bikes.get(id);
       if (b && (b.rider !== null || this.followed.has(id) || this.isMoved(id))) this.disp.add(id);
       else this.disp.delete(id);
-      this.changed.add(id);
+      if (this.taking) this.changed.add(id);
     }
     this.dirty.clear();
   }

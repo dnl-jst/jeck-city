@@ -58,8 +58,9 @@ export class CarPool {
   private readonly disp = new SortedIds();
   /** Cars whose displaced state may have changed since the last flush (their pose, body, occupants or followed). */
   private readonly dirty = new Set<number>();
-  /** Cars flushed since the last takeChanged. */
+  /** Cars flushed since the last takeChanged; kept only once takeChanged has been called (the client never does). */
   private changed = new Set<number>();
+  private taking = false;
   /** Cars whose body was awake (or followed) at the last sync: one that fell asleep in a step moved in it. */
   private lastAwake = new Set<number>();
   /** Cars put into the pool so far. */
@@ -88,7 +89,9 @@ export class CarPool {
    */
   takeChanged(): number[] {
     this.flush();
-    const out = [...this.changed].sort((a, b) => a - b);
+    // (the first call: the displaced ones, all a mirror that starts empty must look at; changes are kept from now on)
+    const out = this.taking ? [...this.changed].sort((a, b) => a - b) : [...this.disp.list];
+    this.taking = true;
     this.changed = new Set();
     return out;
   }
@@ -482,7 +485,7 @@ export class CarPool {
     for (const i of this.dirty) {
       if (this.cars.has(i) && (this.occupied(i) || this.followed.has(i) || this.isMoved(i))) this.disp.add(i);
       else this.disp.delete(i);
-      this.changed.add(i);
+      if (this.taking) this.changed.add(i);
     }
     this.dirty.clear();
   }

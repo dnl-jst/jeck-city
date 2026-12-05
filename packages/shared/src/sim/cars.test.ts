@@ -47,6 +47,24 @@ describe('car pool (fixture tiles)', () => {
     expect(cars.physicsCount()).toBe(0);
   });
 
+  test('changes are kept for takeChanged only once it has been called (a pool nobody takes from, the client, collects none)', async () => {
+    const { pw, cars, id } = await pool();
+    const kept = () => (cars as unknown as { changed: Set<number> }).changed.size;
+    cars.updateProximity([{ x: 0, z: 0 }]);
+    cars.setDriver(id(0), 7);
+    cars.setDriver(id(1), 8);
+    cars.setDriver(id(1), null);
+    step(pw, cars, 5);
+    expect(cars.displaced()).toEqual([id(0)]);
+    expect(kept()).toBe(0);
+    // the first call: every displaced car (a mirror starting empty has nothing else to look at)
+    expect(cars.takeChanged()).toEqual([id(0)]);
+    cars.setDriver(id(0), null);
+    cars.setDriver(id(2), 9);
+    expect(cars.takeChanged()).toEqual([id(0), id(2)].sort((a, b) => a - b));
+    expect(cars.takeChanged()).toEqual([]);
+  });
+
   test('enter/exit: driver, radio cleared, driven car kept with no focus; pose remembered after release', async () => {
     const { pw, cars, id } = await pool();
     const v = cars.enter(id(0), 7);
