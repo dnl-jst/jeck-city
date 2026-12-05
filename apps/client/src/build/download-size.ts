@@ -3,13 +3,14 @@
  *
  * Sizes are compressed estimates (gzip level 1 per file; the server sends Brotli 11, which is a little smaller), so the
  * intro's numbers are honest upper bounds. Compressed sizes are cached by file name, size and mtime: the world is
- * ≈ 1 GB and only changes when the pipeline runs.
+ * ≈ 1 GB and only changes when the pipeline runs. A world built into the bucket (`--bucket`) leaves only the server's
+ * files in the folder: a file its index.json lists but the folder lacks counts with estimatedGzip of its size there.
  */
 import { createReadStream } from 'node:fs';
 import { mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { dirname, join, relative } from 'node:path';
 import { createGzip, constants } from 'node:zlib';
-import { MANIFEST_FILE } from '../../../../packages/shared/src/assets/world-index';
+import { MANIFEST_FILE, parseWorldIndex, WORLD_INDEX_FILE } from '../../../../packages/shared/src/assets/world-index';
 
 export interface DownloadSize {
   /** Bytes until the game is playable and the city around the spawn has streamed in. */
@@ -62,6 +63,23 @@ export function startWorldFiles(manifest: ManifestLike, files: readonly string[]
     }).map((t) => t.file) ?? []),
   ]);
   return new Set(files.filter((f) => !streamed.has(f) || wanted.has(f)));
+}
+
+/**
+ * gzip level 1 size over raw size, per kind of world file, measured on the real world (stage 3, 1015 chunks; the
+ * ratios below round them up a little, so the estimate stays an upper bound for the whole world): chunk GLBs 0.722, Stadtbahn GLBs 0.392, building models 0.689, other GLBs (vehicles, figures,
+ * bikes, racks) 0.742, objects files 0.715, map tiles 0.287, roadgraph 0.179, sim tiles 0.349. Any other file counts
+ * whole.
+ */
+const GZIP_RATIO: [RegExp, number][] = [
+  [/^chunk_.*\.glb$/, 0.73], [/^transit_.*\.glb$/, 0.4], [/^model_.*\.glb$/, 0.7], [/\.glb$/, 0.75],
+  [/^obj_.*\.bin$/, 0.72], [/^sim_.*\.bin$/, 0.35], [/^map_.*\.json$/, 0.3], [/^roadgraph\.json$/, 0.2],
+];
+
+/** The estimated gzip size of the world file `name` of `bytes` raw bytes that is not in the folder (see GZIP_RATIO). */
+export function estimatedGzip(name: string, bytes: number): number {
+  const ratio = GZIP_RATIO.find(([re]) => re.test(name))?.[1] ?? 1;
+  return Math.round(bytes * ratio);
 }
 
 async function* walk(dir: string): AsyncGenerator<string> {
@@ -118,6 +136,16 @@ export async function measureDownload(publicDir: string, cacheFile: string): Pro
   await mkdir(dirname(cacheFile), { recursive: true });
   await writeFile(cacheFile, JSON.stringify(next));
   const worldFiles = files.filter((f) => f.rel.startsWith('world/')).map((f) => f.rel.slice('world/'.length));
+  // the files only in the bucket (a world built with --bucket): their size from the index, estimated as compressed
+  const present = new Set(worldFiles);
+  try {
+    const index = parseWorldIndex(JSON.parse(await readFile(join(worldDir, WORLD_INDEX_FILE), 'utf8')));
+    for (const [name, e] of Object.entries(index.files)) {
+      if (present.has(name)) continue;
+      sizes.set(`world/${name}`, estimatedGzip(name, e.bytes));
+      worldFiles.push(name);
+    }
+  } catch { /* no index (a world folder before world:index): only what is there */ }
   const atStart = startWorldFiles(manifest, worldFiles);
   let start = 0, total = 0;
   for (const [rel, gz] of sizes) {
