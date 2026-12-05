@@ -92,7 +92,8 @@ export class DrawTiles {
 
   private fetchObjects(key: string): void {
     this.objects!.load(key).then(
-      (o) => this.offer(key, o),
+      // (a sim tile decoded meanwhile was offered already and answered the load: keep its fuller objects, with the cars and bikes)
+      (o) => { if (!this.cache.has(key)) this.offer(key, o); },
       (err: unknown) => {
         const r = this.resolvers.get(key);
         this.resolvers.delete(key);

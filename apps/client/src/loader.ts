@@ -92,7 +92,7 @@ export function chunksToUnload(pos: XZ, loaded: Iterable<string>, radius = UNLOA
   return out;
 }
 
-/** ms between two tries to get the objects of a drawn chunk whose tile failed (the tile source has its own backoff). */
+/** ms between two tries to get the objects of a drawn chunk whose objects file (or sim tile) failed (the sources have their own backoff). */
 const OBJECTS_RETRY_MS = 1000;
 
 /**
@@ -113,7 +113,7 @@ export class WorldLoader {
   private readonly pending = new Set<string>();
   /** Chunks whose download failed: how often, and when they may be retried (Infinity = given up). */
   private readonly failed = new Map<string, { count: number; retryAt: number }>();
-  /** Loaded chunks whose objects did not come (their tile failed): when to ask again (ms). */
+  /** Loaded chunks whose objects did not come (their objects file or sim tile failed): when to ask again (ms). */
   private readonly noObjects = new Map<string, number>();
   private queue: string[] = [];
   /**

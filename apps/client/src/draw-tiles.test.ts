@@ -67,6 +67,21 @@ test('a drawn chunk whose sim tile the simulation is fetching waits for that til
   expect(asked).toEqual(['2_0', '1_0']);
 });
 
+test('an objects file that arrives after the chunk\'s sim tile was decoded does not replace the fuller tile objects', async () => {
+  const tiles = new DrawTiles(new ChunkDirectory([entry(0, 0, true, 1)]));
+  const car = { x: 1, y: 0, z: 1, heading: 0, type: 3, color: 5 } as TileObjects['parked'][number];
+  const full = { ...empty(), parked: [car] }, objectsOnly = empty();
+  let answer!: (o: TileObjects) => void;
+  tiles.attach({ load: () => new Promise((r) => { answer = r; }) });
+  const p = tiles.load('0_0'); // (draw-only: the objects file is asked for)
+  tiles.offer('0_0', full); // (then the chunk became simulated: its sim tile was decoded first)
+  expect(await p).toBe(full);
+  answer(objectsOnly);
+  await new Promise((r) => setTimeout(r, 0));
+  expect(await tiles.load('0_0')).toBe(full);
+  expect(tiles.object('car', 0)).toEqual(car);
+});
+
 test('drawn chunks: show/hide count revisions; near asks the directory grid only; prune forgets what nothing holds', () => {
   let now = 0;
   const chunks: ChunkEntry[] = [];

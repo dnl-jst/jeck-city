@@ -195,7 +195,7 @@ const noObjects = (): TileObjects => ({ lamps: [], trees: [], parked: [], bikes:
 
 /**
  * The objects files (obj_<ix>_<iz>.bin: what the client draws of a chunk it does not simulate), with the sim tiles'
- * download rules (ChunkFiles). They are small (median ≈ 1 KB), so they are decoded here, not in the worker. A chunk
+ * download rules (ChunkFiles). They are small (median ≈ 0.4 KB, largest ≈ 9 KB), so they are decoded here, not in the worker. A chunk
  * without an objects file has none of those objects: it resolves at once with empty lists, nothing is asked.
  */
 export class ClientObjectSource extends ChunkFiles<{ ix: number; iz: number; objects: TileObjects }> {
