@@ -295,13 +295,23 @@ export class TiledWorld {
   /**
    * Resolves once every chunk within the need distance of `points` is loaded, as later paced updates build them (the
    * caller keeps `points` among the update's points meanwhile); rejects, naming the chunk, if one of them fails to load
-   * or to build. A chunk that failed before is tried again.
+   * or to build. A chunk that failed before is tried again. `signal`: aborting it gives up the wait (rejects with its
+   * reason; nothing is kept for it).
    */
-  whenReady(points: readonly XZ[]): Promise<void> {
+  whenReady(points: readonly XZ[], signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted) return Promise.reject(signal.reason);
     const need = this.active.plan(points).need.filter((k) => !this.chunks.has(k));
     if (need.length === 0) return Promise.resolve();
     for (const k of need) this.broken.delete(k); // (asked for again)
-    return new Promise((resolve, reject) => this.waiters.push({ need, resolve, reject }));
+    return new Promise((resolve, reject) => {
+      const w: Waiter = { need, resolve, reject };
+      this.waiters.push(w);
+      signal?.addEventListener('abort', () => {
+        const before = this.waiters.length;
+        this.waiters = this.waiters.filter((x) => x !== w);
+        if (this.waiters.length < before) reject(signal.reason); // (not settled yet)
+      }, { once: true });
+    });
   }
 
   /**

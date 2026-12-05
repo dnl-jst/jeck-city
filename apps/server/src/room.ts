@@ -39,6 +39,12 @@ const LOAD_SLICE_MS = 20;
  * piece or one chunk's completion on it. The need ring of every player is loaded at once regardless (TiledWorld's Pace).
  */
 export const LOAD_BUDGET_MS = 3;
+/**
+ * ms a join or dev teleport waits for the ground around its spot (NippesRoom.groundWaitMs). A tile that fails rejects the
+ * wait at once (retried later: 1, 3, then every 10 s); this only ends a read that never settles (a stalled disk or
+ * mount). Above the client's own tile timeout (20 s): a join slower than that is not worth waiting for.
+ */
+export const GROUND_WAIT_MS = 30_000;
 /** Messages per second before Colyseus drops a client: inputs come at 60 Hz, radio and pings rarely. */
 const MAX_MESSAGES_PER_S = 5 * TICK_HZ;
 
@@ -70,6 +76,9 @@ const finite = (v: unknown): v is number => typeof v === 'number' && Number.isFi
 /** An untrusted character variant: an index into CHARACTER_VARIANTS, anything else is the first one. */
 const parseVariant = (v: unknown): number => (Number.isInteger(v) && (v as number) >= 0 && (v as number) < CHARACTER_VARIANTS.length ? (v as number) : 0);
 
+/** A join's or teleport's ground did not come within NippesRoom.groundWaitMs. */
+class GroundTimeout extends Error {}
+
 /**
  * The one room, 'nippes': the authoritative WorldSim at 60 Hz, one input queue per player, join checks
  * (version, name, rate) and the slow schema state. Built through nippesRoom(deps).
@@ -92,6 +101,8 @@ export abstract class NippesRoom extends Room<{ state: NippesState }> {
   private loaded = false;
   /** Where a join or teleport waits for the ground (kept loaded with the players' surroundings until placed there). */
   private readonly pending = new Set<{ x: number; z: number }>();
+  /** How long a join or teleport waits for its ground (GROUND_WAIT_MS; tests shorten it). */
+  groundWaitMs = GROUND_WAIT_MS;
 
   async onCreate(): Promise<void> {
     const { cfg, world } = this.deps;
@@ -175,9 +186,11 @@ export abstract class NippesRoom extends Room<{ state: NippesState }> {
 
   async onJoin(client: Client, _options: unknown, auth: Auth): Promise<void> {
     // the ground around the spawn first (the ticks load it; at once while every tile is loaded); slot and figure after
-    // it, in one go. A client that went away meanwhile is removed again by Colyseus (onDrop after this resolves).
-    const releases = [await this.holdGround(this.sim.spawn)];
+    // it, in one go. A client that went away meanwhile is removed again by Colyseus (onDrop after this resolves). Ground
+    // that does not come within groundWaitMs rejects the join (503).
+    const releases: (() => void)[] = [];
     try {
+      releases.push(await this.holdGround(this.sim.spawn));
       // and around the spot the figure will be put on (up to SPAWN_MAX_DIST from the spawn: its ring can need more)
       let spot = this.sim.spawnSpot();
       while (!this.sim.tiled.ready([spot])) {
@@ -186,20 +199,31 @@ export abstract class NippesRoom extends Room<{ state: NippesState }> {
       }
       // (exactly the spot whose ring was awaited: placed there, not looked for again)
       this.seatAt(client, auth, spot);
+    } catch (e) {
+      if (!(e instanceof GroundTimeout)) throw e;
+      log('warn', 'join rejected', { ipHash: auth.ipHash, reason: e.message });
+      // (the client shows its join error and tries again)
+      throw new ServerError(503, e.message);
     } finally {
       for (const r of releases) r();
     }
   }
 
-  /** Waits (through the ticks' loading) until the need ring around `p` is there; keeps it loaded until release() is called. */
+  /**
+   * Waits (through the ticks' loading) until the need ring around `p` is there; keeps it loaded until release() is called.
+   * Rejects (nothing kept) if a tile there fails, or with a GroundTimeout after groundWaitMs.
+   */
   private async holdGround(p: { x: number; z: number }): Promise<() => void> {
-    const held = { x: p.x, z: p.z };
+    const held = { x: p.x, z: p.z }, give = new AbortController(), ms = this.groundWaitMs;
+    const timer = setTimeout(() => give.abort(new GroundTimeout(`ground not loaded in time (${ms / 1000} s) at ${Math.round(p.x)}, ${Math.round(p.z)}`)), ms);
     this.pending.add(held);
     try {
-      await this.sim.readyAround([held]);
+      await this.sim.readyAround([held], give.signal);
     } catch (e) {
       this.pending.delete(held);
       throw e;
+    } finally {
+      clearTimeout(timer);
     }
     return () => this.pending.delete(held);
   }
@@ -241,6 +265,7 @@ export abstract class NippesRoom extends Room<{ state: NippesState }> {
     try {
       release = await this.holdGround({ x, z });
     } catch (e) {
+      // (a tile failed, or the ground did not come within groundWaitMs: the teleport is dropped)
       log('warn', 'teleport: tiles not loaded', { slot: seat.slot, error: String(e) });
       return;
     }

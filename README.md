@@ -162,7 +162,9 @@ Solange der Server die Welt lädt, antwortet `/healthz` mit HTTP 503 und `"loadi
 liest er nur `index.json` und `manifest.json` (unter einer Sekunde); die Kacheln lädt er erst, wenn Spieler in der Nähe
 sind (bis 160 m sofort, bis 260 m in Zeitscheiben von 3 ms je Tick), und gibt sie wieder frei, wenn niemand mehr
 innerhalb von 400 m ist. Ein Spieler, der beitritt oder (im Entwicklungsmodus) teleportiert wird, erscheint erst, wenn
-der Boden um ihn geladen ist.
+der Boden um ihn geladen ist. Kommt der nicht binnen 30 s (eine Kachel, deren Lesen hängt), wird der Beitritt abgelehnt
+(der Client zeigt seinen Verbindungsfehler und versucht es erneut) und ein Teleport verworfen; eine Kachel, die sich nicht
+lesen lässt, lehnt den Beitritt sofort ab.
 
 **Den Weltordner nie unter einem laufenden Server ändern.** Der Server liest `index.json` nur beim Start und prüft jede
 später gelesene Kachel gegen deren Hash. Wird der Ordner überschrieben, während er läuft (`npm run pipeline` neben

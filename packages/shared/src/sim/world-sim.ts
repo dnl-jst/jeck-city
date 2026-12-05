@@ -343,12 +343,12 @@ export class WorldSim {
 
   /**
    * Resolves once the need chunks around `points` are loaded, as later paced updateAround calls build them (the server:
-   * a join or teleport target, kept among the update's points meanwhile); rejects naming a chunk that failed. At once
-   * with active 'all'.
+   * a join or teleport target, kept among the update's points meanwhile); rejects naming a chunk that failed, or with
+   * the reason of `signal` once it is aborted (the wait given up). At once with active 'all'.
    */
-  readyAround(points: readonly XZ[]): Promise<void> {
+  readyAround(points: readonly XZ[], signal?: AbortSignal): Promise<void> {
     if (this.active === 'all') return Promise.resolve();
-    return this.tiled.whenReady(points);
+    return this.tiled.whenReady(points, signal);
   }
 
   /**

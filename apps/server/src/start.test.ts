@@ -427,5 +427,65 @@ describe('server start on a tile world', () => {
         await srv.stop();
       }
     });
+
+    /** What a room keeps for a join's or teleport's wait: its points, and the tiled world's waiters. */
+    const waits = (srv: { room: unknown }) => {
+      const r = srv.room as { pending: Set<unknown>; sim: { tiled: unknown } };
+      return { pending: r.pending.size, waiters: (r.sim.tiled as { waiters: unknown[] }).waiters.length };
+    };
+
+    it('a join whose ground never comes (a tile read that never settles) is rejected after groundWaitMs; nothing waits on', async () => {
+      const dir = fixtureDir(longStrip());
+      const g = gated();
+      const srv = await startServer(config(dir), { wrapTiles: g.wrap });
+      try {
+        expect(srv.room.groundWaitMs).toBe(30_000);
+        srv.room.groundWaitMs = 500;
+        g.hold('0_0'); // (never released while the join waits)
+        const t0 = Date.now();
+        const err = await joinAs(srv.port, 'Anna').catch((e: unknown) => e);
+        expect(Date.now() - t0).toBeGreaterThanOrEqual(450);
+        expect(err).toBeInstanceOf(Error);
+        // a rejection the client shows as its join error (and tries again): not a name, version, rate or full answer
+        expect((err as { code?: number }).code).toBe(503);
+        expect(String((err as Error).message)).toMatch(/ground not loaded in time/);
+        expect(srv.room.playerCount()).toBe(0);
+        expect([...srv.room.sim.players()]).toEqual([]);
+        expect(waits(srv)).toEqual({ pending: 0, waiters: 0 });
+        expect((await health(srv.port)).players).toBe(0);
+        // once the tile comes, a join succeeds
+        g.release('0_0');
+        const a = await joinAs(srv.port, 'Bert');
+        expect(srv.room.playerCount()).toBe(1);
+        await a.leave();
+      } finally {
+        await srv.stop();
+      }
+    });
+
+    it('a teleport whose ground never comes is dropped after groundWaitMs: the figure stays, nothing waits on, a later one works', async () => {
+      const dir = fixtureDir(longStrip());
+      const g = gated();
+      const srv = await startServer(config(dir), { wrapTiles: g.wrap });
+      try {
+        const a = await joinAs(srv.port, 'Anna');
+        const sim = srv.room.sim, slot = srv.room.slotOf(a.sessionId)!;
+        const at = { ...sim.player(slot).pos };
+        srv.room.groundWaitMs = 500;
+        g.hold('7_0');
+        a.send('devTeleport', { x: 1400, z: 0 });
+        await until(() => waits(srv).pending === 1);
+        await until(() => waits(srv).pending === 0, 3000);
+        expect(waits(srv)).toEqual({ pending: 0, waiters: 0 });
+        expect(Math.hypot(sim.player(slot).pos.x - at.x, sim.player(slot).pos.z - at.z)).toBeLessThan(5);
+        expect([...sim.players()]).toEqual([slot]);
+        a.send('devTeleport', { x: 2400, z: 0 });
+        await until(() => Math.abs(sim.player(slot).pos.x - 2400) < 1);
+        g.release('7_0');
+        await a.leave();
+      } finally {
+        await srv.stop();
+      }
+    });
   });
 });
