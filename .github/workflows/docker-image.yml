@@ -64,6 +64,16 @@ jobs:
       - id: variant
         run: echo "world_files=${{ vars.WORLD_URL != '' && 'server' || 'full' }}" >> "$GITHUB_OUTPUT"
 
+      # WORLD_URL variant: the code is checked BEFORE the world is built, since that build uploads into the bucket and
+      # lists the world there: a run whose typecheck or tests fail never uploads a world. (The tests that read the
+      # built world skip here: there is none yet on this runner; they run after the build, below.)
+      - name: Typecheck (before the world goes into the bucket)
+        if: steps.variant.outputs.world_files == 'server'
+        run: npm run typecheck
+      - name: Tests (before the world goes into the bucket)
+        if: steps.variant.outputs.world_files == 'server'
+        run: npm test
+
       # Both print run time and peak RSS and fail when the peak RSS exceeds the pipeline's 4 GB budget.
       - name: Build the world (apps/client/public/world)
         if: steps.variant.outputs.world_files == 'full'
@@ -92,8 +102,15 @@ jobs:
           path: data/raw
           key: raw-${{ hashFiles('data/raw.lock.json') }}
 
-      - run: npm run typecheck
-      - run: npm test
+      - if: steps.variant.outputs.world_files == 'full'
+        run: npm run typecheck
+      - if: steps.variant.outputs.world_files == 'full'
+        run: npm test
+      # WORLD_URL variant: the tests once more, now with the built world (manifest and sim tiles, all they read), so the
+      # world-reading ones run too. A world failing them is listed in the bucket, but no image naming it is pushed.
+      - name: Tests with the built world
+        if: steps.variant.outputs.world_files == 'server'
+        run: npm test
 
       # Full image only: compressing the >1 GB world takes most of the image build. The pipeline is deterministic, so
       # between runs nearly every world file is unchanged: the compressed variants are kept in .precompress-cache (by
