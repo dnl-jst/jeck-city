@@ -1,7 +1,7 @@
 import { beforeAll, describe, expect, test } from 'vitest';
 import { NEUTRAL_INPUT } from '../net/codec';
 import { Interest } from '../net/interest';
-import { countAccesses, countingSim, COUNT_OBJECTS } from './counting.test-util';
+import { countAccesses, countingSim, countWorldReads, COUNT_OBJECTS } from './counting.test-util';
 import { fixturePlan, fixtureWorld, type FixturePlan, type WorldIds } from './fixture.test-util';
 import { ResetTimers } from './resets';
 import { snapshotFor, snapshotRound } from './snapshot';
@@ -9,14 +9,26 @@ import { WorldSim } from './world-sim';
 
 /** At most this many pool entries per operation on the counting world (it holds 2 × COUNT_OBJECTS objects). */
 const LIMIT = 500;
+/** At most this many entries of the chunk directory's list read per operation (the counting world has 676 chunks; a ring of the want distance, 260 m, holds ≤ 16). */
+const CHUNK_LIMIT = 200;
+/** At most this many entries the pools' spatial grids look at per operation (a 150 m query over the counting world's density: ≈ 200 per pool). */
+const GRID_LIMIT = 1000;
 
 describe(`no pass over the world (${COUNT_OBJECTS} cars and ${COUNT_OBJECTS} bikes, every chunk loaded)`, () => {
-  let sim: WorldSim, plan: FixturePlan, ids: WorldIds, count: ReturnType<typeof countAccesses>;
+  let sim: WorldSim, plan: FixturePlan, ids: WorldIds, count: ReturnType<typeof countAccesses>, reads: ReturnType<typeof countWorldReads>;
   const counts: Record<string, number> = {};
+  /** Pool entries `fn` touched; besides, it called no ids(), read < CHUNK_LIMIT entries of the directory's list and its grid queries looked at < GRID_LIMIT entries. */
   const measure = (name: string, fn: () => void) => {
     count.reset();
+    reads.reset();
     fn();
     counts[name] = count.n();
+    const r = reads.n();
+    counts[`${name}: directory entries`] = r.chunks;
+    counts[`${name}: grid entries`] = r.gridVisited;
+    expect(r.ids, `${name}: ids() calls`).toBe(0);
+    expect(r.chunks, `${name}: directory entries read`).toBeLessThan(CHUNK_LIMIT);
+    expect(r.gridVisited, `${name}: grid entries looked at`).toBeLessThan(GRID_LIMIT);
     return count.n();
   };
 
@@ -26,6 +38,7 @@ describe(`no pass over the world (${COUNT_OBJECTS} cars and ${COUNT_OBJECTS} bik
     sim.addPlayer(1, { x: 0, z: 0 });
     for (let t = 0; t < 130; t++) sim.step(new Map());
     count = countAccesses(sim);
+    reads = countWorldReads(sim);
   }, 120_000);
 
   test('a tick (with the proximity update and the reset check), a snapshot round, a reset pass', () => {
@@ -53,6 +66,51 @@ describe(`no pass over the world (${COUNT_OBJECTS} cars and ${COUNT_OBJECTS} bik
     void ids;
     console.log('pool entries per operation', JSON.stringify(counts));
   });
+});
+
+describe(`no pass over the world while chunks are built and dropped (active 'players', paced as the server's ticks)`, () => {
+  test('a tick touches the pool entries of the chunks it adds or drops, a ring of the directory, no ids()', async () => {
+    const { sim } = await countingSim('players');
+    const dir = sim.tiled.dir;
+    expect(dir.chunks.length).toBeGreaterThanOrEqual(625);
+    sim.addPlayer(1, { x: 0, z: 0 });
+    const count = countAccesses(sim), reads = countWorldReads(sim);
+    const objects = (keys: Iterable<string>) => { let n = 0; for (const k of keys) { const e = dir.entry(k)!; n += e.cars + e.bikes; } return n; };
+    let worst = { pool: 0, perObject: 0, chunks: 0, grid: 0 }, added = 0, dropped = 0;
+    // one server tick: the paced update (the room's updateAround with its pending points, 3 ms), then the step
+    const tick = async (pending: { x: number; z: number }[]) => {
+      const before = new Set(sim.tiled.keys());
+      count.reset();
+      reads.reset();
+      sim.updateAround(pending, 3, true);
+      sim.step(new Map());
+      const pool = count.n(), r = reads.n(), after = new Set(sim.tiled.keys());
+      const changed = [...after].filter((k) => !before.has(k)), gone = [...before].filter((k) => !after.has(k));
+      added += changed.length;
+      dropped += gone.length;
+      const moved = objects(changed) + objects(gone);
+      expect(r.ids, 'ids() calls').toBe(0);
+      expect(r.chunks, 'directory entries read').toBeLessThan(CHUNK_LIMIT);
+      expect(r.gridVisited, 'grid entries looked at').toBeLessThan(GRID_LIMIT);
+      // a chunk's objects come and go with it (a few map operations each); nothing else of the world is touched
+      expect(pool, `pool entries (${changed.length} chunks added, ${gone.length} dropped)`).toBeLessThan(LIMIT + 10 * moved);
+      worst = { pool: Math.max(worst.pool, pool), perObject: Math.max(worst.perObject, moved > 0 ? (pool - LIMIT) / moved : 0), chunks: Math.max(worst.chunks, r.chunks), grid: Math.max(worst.grid, r.gridVisited) };
+      await sim.tiled.settled();
+    };
+    for (let t = 0; t < 30; t++) await tick([]); // the spawn's want ring
+    // a teleport target 1.5 km off (the room keeps it pending until its ring is ready), then given up: built, then dropped
+    const far = { x: 1500, z: 1500 };
+    for (let t = 0; t < 400 && !sim.tiled.ready([far]); t++) await tick([far]);
+    expect(sim.tiled.ready([far])).toBe(true);
+    for (let t = 0; t < 30; t++) await tick([far]);
+    const there = dir.near(far.x, far.z, 260).filter((e) => sim.tiled.loaded(e.key)).length;
+    expect(there).toBeGreaterThan(4);
+    for (let t = 0; t < 400 && dir.near(far.x, far.z, 260).some((e) => sim.tiled.loaded(e.key)); t++) await tick([]);
+    expect(dir.near(far.x, far.z, 260).some((e) => sim.tiled.loaded(e.key))).toBe(false);
+    expect(added).toBeGreaterThan(8);
+    expect(dropped).toBeGreaterThanOrEqual(there);
+    console.log('paced ticks: chunks added', added, 'dropped', dropped, 'worst', JSON.stringify(worst));
+  }, 120_000);
 });
 
 /** 40 lamps in a row at z = 6, a car below each: shoved into them, they lie and sleep; a player 30 m off. */

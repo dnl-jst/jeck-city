@@ -25,10 +25,13 @@ export function countingPlan(): FixturePlan {
   return a;
 }
 
-/** The counting world as a sim with every chunk loaded (active 'all'), its plan and the ids of the plan's objects. */
-export async function countingSim(): Promise<{ sim: WorldSim; plan: FixturePlan; ids: WorldIds }> {
+/**
+ * The counting world as a sim, its plan and the ids of the plan's objects: every chunk loaded (active 'all', default),
+ * or loaded around the players (active 'players': at first the spawn's need ring).
+ */
+export async function countingSim(active: 'all' | 'players' = 'all'): Promise<{ sim: WorldSim; plan: FixturePlan; ids: WorldIds }> {
   const plan = countingPlan(), w = fixtureWorld(plan);
-  return { sim: await WorldSim.create(w, { active: 'all' }), plan, ids: w.ids };
+  return { sim: await WorldSim.create(w, { active }), plan, ids: w.ids };
 }
 
 /**
@@ -55,4 +58,36 @@ export function countAccesses(sim: WorldSim): { n(): number; reset(): void } {
   wrap(pools.bikes.bikes);
   wrap(pools.props.lamps);
   return { n: () => n, reset: () => { n = 0; } };
+}
+
+/**
+ * Counts what else a pass over the world would touch: the elements of the chunk directory's list read (dir.chunks:
+ * index reads and each element an iteration yields), the entries the pools' spatial grids looked at (their `visited`)
+ * and the calls of the pools' ids(). n() is the sum of each since the last reset().
+ */
+export function countWorldReads(sim: WorldSim): { n(): { chunks: number; gridVisited: number; ids: number }; reset(): void } {
+  let chunks = 0, ids = 0;
+  const dir = sim.tiled.dir, list = dir.chunks;
+  const proxy = new Proxy(list, {
+    get(t, k, r) {
+      if (typeof k === 'string' && /^\d+$/.test(k)) chunks++;
+      if (k === Symbol.iterator) return function* () { for (const e of t) { chunks++; yield e; } };
+      if (k === 'map' || k === 'filter' || k === 'forEach' || k === 'some' || k === 'every' || k === 'find') {
+        return (...a: unknown[]) => { chunks += t.length; return (t[k] as (...x: unknown[]) => unknown).apply(t, a); };
+      }
+      return Reflect.get(t, k, r);
+    },
+  });
+  Object.defineProperty(dir, 'chunks', { value: proxy, configurable: true });
+  const pools = sim as unknown as { cars: { grid: { visited: number }; ids(): readonly number[] }; bikes: { grid: { visited: number }; ids(): readonly number[] } };
+  for (const p of [pools.cars, pools.bikes]) {
+    const f = p.ids.bind(p);
+    p.ids = () => { ids++; return f(); };
+  }
+  const visited = () => pools.cars.grid.visited + pools.bikes.grid.visited;
+  let v0 = visited();
+  return {
+    n: () => ({ chunks, gridVisited: visited() - v0, ids }),
+    reset: () => { chunks = 0; ids = 0; v0 = visited(); },
+  };
 }
