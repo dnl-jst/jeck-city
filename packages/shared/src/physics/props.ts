@@ -242,7 +242,11 @@ export class StreetProps {
     this.placePost(i);
   }
 
-  /** A post collider for lamp i on its chunk's body, at its home spot; the lamp counts as standing. */
+  /**
+   * A post collider for lamp i on its chunk's body, at its home spot; the lamp counts as standing. Adding it (and
+   * removing it in leavePost) wakes, in rapier 0.21, every body resting on that chunk's other trunks and posts – a
+   * local wake, unlike the per-world one the per-chunk bodies avoid.
+   */
   private placePost(i: number): void {
     const l = this.lamps.get(i)!, h = l.home, body = this.chunks.get(this.lampChunk.get(i)!)!.body!;
     const c = this.pw.world.createCollider(this.lampCollider().setTranslation(h.x, h.y + T.lampHeight / 2, h.z).setCollisionGroups(PROP_GROUPS), body);

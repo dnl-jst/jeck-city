@@ -643,8 +643,8 @@ export class BikeRacks {
   addChunk(key: string, racks: TileObjects['racks']): void {
     if (this.chunks.has(key)) throw new Error(`bike racks: chunk ${key} is already loaded`);
     const body = racks.length > 0 ? this.pw.world.createRigidBody(this.pw.rapier.RigidBodyDesc.fixed()) : null;
+    this.chunks.set(key, body); // before the hoops: if one throws, removeChunk still takes the body and those made
     for (const r of racks) this.hoop(r, r.y, body!);
-    this.chunks.set(key, body);
   }
 
   /** Removes chunk `key`'s racks (no-op if it has none): its body, and its hoops with it. */

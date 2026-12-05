@@ -435,4 +435,26 @@ describe('tiled: bikes and racks come and go with their chunk', () => {
     pw.world.forEachCollider(() => n++);
     expect(n).toBe(n0);
   });
+
+  test('a hoop that throws while a chunk is added: removeChunk still takes the chunk’s body and hoops', async () => {
+    const pw = await testWorld(flat());
+    const racks = new BikeRacks(pw);
+    const count = () => {
+      let b = 0, c = 0;
+      pw.world.forEachRigidBody(() => b++);
+      pw.world.forEachCollider(() => c++);
+      return { b, c };
+    };
+    const before = count();
+    const create = pw.world.createCollider.bind(pw.world);
+    let calls = 0;
+    pw.world.createCollider = ((desc, parent) => {
+      if (++calls === 2) throw new Error('hoop failed');
+      return create(desc, parent);
+    }) as typeof pw.world.createCollider;
+    expect(() => racks.addChunk('0_0', [{ x: 1, y: 0.12, z: 1, heading: 0, kind: 0 }, { x: 2, y: 0.12, z: 1, heading: 0, kind: 1 }])).toThrow(/hoop failed/);
+    pw.world.createCollider = create;
+    racks.removeChunk('0_0');
+    expect(count()).toEqual(before);
+  });
 });
