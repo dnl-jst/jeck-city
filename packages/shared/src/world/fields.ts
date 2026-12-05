@@ -100,7 +100,14 @@ export class TerrainFields {
     if (this.byChunk.has(k)) throw new Error(`terrain fields: chunk ${name(ix, iz)} is already loaded`);
     const R = this.pw.rapier;
     const body = terrain.cols >= 2 && terrain.rows >= 2 ? this.pw.world.createRigidBody(R.RigidBodyDesc.fixed()) : null;
-    const collider = body ? this.pw.world.createCollider(terrainCollider(terrain).setActiveHooks(R.ActiveHooks.FILTER_CONTACT_PAIRS), body) : null;
+    let collider: RAPIER.Collider | null = null;
+    try {
+      if (body) collider = this.pw.world.createCollider(terrainCollider(terrain).setActiveHooks(R.ActiveHooks.FILTER_CONTACT_PAIRS), body);
+    } catch (err) {
+      // (nothing of the chunk is recorded yet, so no remove() would find the body: take it out here)
+      removeFixedBody(this.pw, body!);
+      throw err;
+    }
     const f: Field = { ix, iz, grid: terrain, collider, body };
     this.byChunk.set(k, f);
     if (collider) this.byHandle.set(collider.handle, f);
