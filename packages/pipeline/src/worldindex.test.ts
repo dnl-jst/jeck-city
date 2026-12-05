@@ -3,7 +3,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { TEMP_FILE } from './build/notes.js';
-import { beginWorldWrite, buildWorldIndex, contentHash, finishWorldWrite, FULL_RUN_FILES, OLD_FORMAT_FILES, writeWorldIndex } from './worldindex.js';
+import { isServerWorldFile } from '@nn/shared';
+import { beginWorldWrite, buildWorldIndex, contentHash, finishWorldWrite, FULL_RUN_FILES, OLD_FORMAT_FILES, PIPELINE_FILES, removeClientFiles, writeWorldIndex } from './worldindex.js';
 
 let dir: string;
 beforeEach(async () => { dir = await mkdtemp(join(tmpdir(), 'worldindex-')); });
@@ -70,5 +71,17 @@ describe('beginWorldWrite and finishWorldWrite', () => {
     // (exact names only: a file that merely contains one is kept)
     for (const f of ['old-terrain.bin', 'collision.bin.bak', 'xmap.json', 'obj_0_0.bin.bak', 'xobj_0_0.bin', 'obj_a_0.bin', 'obj_0_0_0.bin']) expect(FULL_RUN_FILES.test(f), f).toBe(false);
     for (const f of ['chunk_0_0.glb.0a1b2c3d.part', '.chunk_0_0.glb.0a1b2c3.part', '.x.0A1B2C3D.part', '.keep.part']) expect(TEMP_FILE.test(f), f).toBe(false);
+  });
+});
+
+describe('removeClientFiles (after a bucket run)', () => {
+  it('keeps index.json, the manifest and the sim tiles, removes every other file a run writes, and nothing else', async () => {
+    const server = ['index.json', 'manifest.json', 'sim_0_0.bin', 'sim_-3_12.bin'];
+    const client = ['chunk_0_0.glb', 'obj_0_0.bin', 'model_dom.glb', 'transit_1_2.glb', 'map_0_0.json', 'map_overview.json', 'roadgraph.json',
+      'bike_cargo.glb', 'rack_hoop.glb', 'character_a.glb', 'car_taxi.glb', 'car_taxi_lod.glb', 'terrain.bin'];
+    const other = ['README.txt', 'manifest.json.bak', '.chunk_0_0.glb.0badcafe.part', 'sim_0_0.bin.br'];
+    for (const n of [...server, ...client, ...other]) await writeFile(join(dir, n), n);
+    expect(await removeClientFiles(dir, PIPELINE_FILES, isServerWorldFile)).toEqual([...client].sort());
+    expect((await readdir(dir)).sort()).toEqual([...server, ...other].sort());
   });
 });

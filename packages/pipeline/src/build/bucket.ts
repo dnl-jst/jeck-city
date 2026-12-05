@@ -5,7 +5,7 @@ import { brotliDecompress } from 'node:zlib';
 import { isServerWorldFile, objectKey, WORLD_INDEX_FILE, type WorldIndex } from '@nn/shared';
 import { encode, listWorld, putObject } from '../publish/publish.js';
 import type { ObjectStore } from '../publish/store.js';
-import { contentHash, finishWorldWrite } from '../worldindex.js';
+import { contentHash, finishWorldWrite, PIPELINE_FILES, removeClientFiles } from '../worldindex.js';
 import { copyNote, folderOutput, notesText, parseNotes, TEMP_FILE, type Note, type NoteFile, type Notes, type WorldOutput } from './notes.js';
 
 // Building straight into the bucket (`npm run pipeline -- --bucket`): every finished file is uploaded under its content
@@ -164,7 +164,8 @@ export class StoreNotes implements Notes {
  * failure), saves the notes (dropping chunks no longer in the world), makes the index of the files written or kept
  * (those matching `stale` only if in `produced`, as finishWorldWrite decides for a folder), removes the local files of
  * the last run this one did not produce (finishWorldWrite), lists the world in the bucket (listWorld: worlds/<hash>.json
- * last) and only then writes the local index.json.
+ * last), removes every local world file the server does not read (removeClientFiles: what is left of an earlier local
+ * run) and only then writes the local index.json: the folder ends with exactly index.json and the server's files.
  */
 export async function finishBucketWorld(o: { out: BucketOutput; notes: StoreNotes; dir: string; produced: ReadonlySet<string>; stale: RegExp }):
   Promise<{ worldHash: string; index: WorldIndex; removed: string[] }> {
@@ -181,6 +182,8 @@ export async function finishBucketWorld(o: { out: BucketOutput; notes: StoreNote
   const bytes = Buffer.from(JSON.stringify(index));
   const removed = await finishWorldWrite(o.dir, o.stale, o.produced, TEMP_FILE);
   const worldHash = await listWorld(o.out.store, index, bytes);
+  // the folder keeps only the server's files: a client file of an earlier local run would not match this index
+  removed.push(...await removeClientFiles(o.dir, PIPELINE_FILES, isServerWorldFile));
   await writeFile(join(o.dir, WORLD_INDEX_FILE), bytes); // (last: a local index.json means the world is in the bucket)
   return { worldHash, index, removed };
 }

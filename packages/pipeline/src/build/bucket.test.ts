@@ -1,4 +1,4 @@
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { cpSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { brotliDecompressSync } from 'node:zlib';
@@ -75,6 +75,8 @@ async function buildInto(run: ChunkRun, v: Variant, afterGlbs?: () => void | Pro
   const tiles = await writeSimFiles({ terrain: world.file, collision: tileCollision(world.collision).chunks, objects: assignObjects(objects).chunks, glbs }, run);
   await run.out.write('model_x.glb', Buffer.from('glTF model '.repeat(200)));
   await run.out.write('map_0_0.json', Buffer.from(JSON.stringify({ roads: [[0, 0, 600, 600]] })));
+  await run.out.write('car_x.glb', Buffer.from('glTF car '.repeat(100)));
+  await run.out.write('roadgraph.json', Buffer.from(JSON.stringify({ nodes: [], edges: [] })));
   await run.out.write('manifest.json', Buffer.from(JSON.stringify({ chunks: tiles.entries })));
   const produced = new Set([
     ...glb.chunks.map((c) => c.file), ...tiles.entries.flatMap((e) => [e.sim.file, ...(e.obj ? [e.obj.file] : [])]), 'model_x.glb', 'map_0_0.json',
@@ -152,6 +154,22 @@ describe('building into the bucket', () => {
     expect(localFiles(dir)).toEqual(Object.keys(index.files).filter(isServerWorldFile).concat('index.json').sort());
     for (const name of localFiles(dir).filter((n) => n !== 'index.json')) expect(readFileSync(join(dir, name)).equals(readFileSync(join(reference.dir, name))), name).toBe(true);
     expect(r.stats.uploaded).toBe(new Set(Object.entries(index.files).map(([n, e]) => objectKey(n, e.hash))).size);
+  });
+
+  it('into a folder holding a complete local world: afterwards only the server files and the index are there, all of the new world', async () => {
+    const mem = memoryStore();
+    const dir = fresh();
+    cpSync(reference.dir, dir, { recursive: true });
+    // an outdated local copy of a GLB and an objects file (from an older local run), and a file the pipeline never writes
+    writeFileSync(join(dir, 'chunk_1_1.glb'), 'old glTF');
+    writeFileSync(join(dir, 'obj_1_1.bin'), 'old');
+    writeFileSync(join(dir, 'README.txt'), 'mine');
+    const r = await bucketBuild(dir, mem);
+    expect(r.worldHash).toBe(reference.hash);
+    const index = refIndex();
+    expect(localFiles(dir)).toEqual([...Object.keys(index.files).filter(isServerWorldFile), 'index.json', 'README.txt'].sort());
+    for (const name of localFiles(dir).filter(isServerWorldFile).filter((n) => n !== 'index.json')) expect(contentHash(readFileSync(join(dir, name))), name).toBe(index.files[name]!.hash);
+    expect(readFileSync(join(dir, 'README.txt'), 'utf8')).toBe('mine');
   });
 
   it('keeps its notes in the store under builds/: a second run builds nothing and uploads no object and no notes', async () => {

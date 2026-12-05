@@ -249,7 +249,9 @@ einem frischen Rechner (der Action) baut keinen Chunk, den der Bucket schon hat.
 geschrieben, wenn alle Dateien, die er nennt, dort liegen; `worlds/<welt-hash>.json` zuletzt, nachdem eine letzte
 Auflistung jedes Objekt der Welt gefunden hat. Lokal (Standard `apps/client/public/world`, oder `--out`) bleiben nur die
 Dateien, die der Server liest: `index.json`, `manifest.json` und die `sim_*.bin` – Kacheln, die nicht neu gebaut
-werden, werden dafür aus dem Bucket geholt, sonst nichts. Ein abgebrochener Lauf hinterlässt höchstens Objekte, die
+werden, werden dafür aus dem Bucket geholt, sonst nichts. Alle anderen Weltdateien eines früheren lokalen Laufs
+löscht der Lauf am Ende aus dem Ordner (sie passten nicht mehr zur neuen `index.json`). Ein Entwicklungs-Stack ohne
+`WORLD_URL` (`npm run dev`) braucht deshalb danach wieder einen lokalen Lauf ohne `--bucket`. Ein abgebrochener Lauf hinterlässt höchstens Objekte, die
 keine Welt nennt (`world:prune` räumt sie auf); der nächste Lauf lädt nur hoch, was fehlt. Die Zugangsdaten kommen aus
 der Umgebung oder aus `.env`. Die Vermerke in `data/cache/builds/` gelten dabei nur für Chunks, zu denen der Bucket
 keinen Vermerk hat, und werden nicht verändert.

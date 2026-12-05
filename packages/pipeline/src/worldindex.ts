@@ -46,6 +46,29 @@ export const OLD_FORMAT_FILES = ['collision.bin', 'terrain.bin', 'transit-collis
 export const FULL_RUN_FILES = /^((chunk|model|transit)_.*\.glb|(sim|obj)_-?\d+_-?\d+\.bin|map_.+\.json|collision\.bin|terrain\.bin|transit-collision\.bin|map\.json|manifest3\.json)$/;
 
 /**
+ * Every file a run of the pipeline writes into a world folder (FULL_RUN_FILES and those overwritten every run: the
+ * manifest, index.json, roadgraph.json, the bike, rack, figure and car models). A bucket run leaves in the folder only
+ * those of them the server reads (see removeClientFiles).
+ */
+export const PIPELINE_FILES = new RegExp(`${FULL_RUN_FILES.source}|^(manifest\\.json|index\\.json|roadgraph\\.json|(bike|rack|character|car)_[^/]+\\.glb)$`);
+
+/**
+ * After a bucket run, whose files the server does not read live only in the bucket: removes from `dir` itself every
+ * file matching `written` (the files a run writes, exactly) for which `keep` is false (isServerWorldFile), so no
+ * outdated local copy of an earlier local run stays next to the new index. Returns the names removed.
+ */
+export async function removeClientFiles(dir: string, written: RegExp, keep: (name: string) => boolean): Promise<string[]> {
+  const removed: string[] = [];
+  for (const file of (await readdir(dir)).sort()) {
+    if (written.test(file) && !keep(file)) {
+      await rm(join(dir, file));
+      removed.push(file);
+    }
+  }
+  return removed;
+}
+
+/**
  * Before the first write into a world folder: removes its index.json (a folder without a finished run never carries
  * an index: an aborted run leaves none, and the index is written last). Creates the folder if needed. The files of
  * the previous run stay: chunks whose inputs did not change are kept as they are (see build/notes.ts).
