@@ -1,11 +1,12 @@
 import type { ChatChannel } from '@nn/shared';
+import { QUICK_TAPS } from '../no-zoom';
 import { CHANNEL_LABEL, channelPlaceholder, formatLine, parseChatInput, takeChannelPrefix, type ChatLog } from './chat-log';
 
 const CSS = `
   .nn-chat-sheet { position: fixed; z-index: 28; left: 0; right: 0; top: env(safe-area-inset-top); height: 50%;
     box-sizing: border-box; padding: 6px calc(8px + env(safe-area-inset-right)) 6px calc(8px + env(safe-area-inset-left));
     display: none; flex-direction: column; gap: 6px; background: rgba(10,12,20,0.88); color: #fff;
-    font: 14px/1.35 system-ui, sans-serif; border-bottom: 1px solid rgba(255,255,255,0.25); }
+    font: 14px/1.35 system-ui, sans-serif; border-bottom: 1px solid rgba(255,255,255,0.25); touch-action: manipulation; }
   .nn-chat-sheet.nn-chat-sheet-open { display: flex; }
   .nn-chat-sheet-head { display: flex; align-items: center; gap: 6px; }
   .nn-chat-sheet-tab, .nn-chat-sheet-close, .nn-chat-sheet-send { font: inherit; color: #fff; cursor: pointer;
@@ -43,6 +44,9 @@ export class ChatSheet {
     document.head.append(style);
 
     this.el.className = 'nn-chat-sheet';
+    // its buttons act on click: a tab and "Senden" tapped within 350 ms of each other (or of the chat button) must
+    // keep their touchend, which preventPageZoom would cancel (touch-action above keeps such a double tap from zooming)
+    this.el.setAttribute(QUICK_TAPS, '');
     const head = document.createElement('div');
     head.className = 'nn-chat-sheet-head';
     for (const c of ['s', 'w'] as const) {
