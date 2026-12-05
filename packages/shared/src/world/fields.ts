@@ -1,7 +1,7 @@
 import type RAPIER from '@dimforge/rapier3d-compat';
 import { CHUNK_SIZE } from '../assets/manifest';
 import { heightAt, terrainNormal, type TerrainGrid } from '../assets/terrain';
-import { removeFixedBody, terrainCollider, watchBodies, type Area, type PhysicsWorld } from '../physics/world';
+import { removeBody, terrainCollider, watchBodies, type Area, type PhysicsWorld } from '../physics/world';
 import { openingTest } from '../transit';
 
 /**
@@ -105,7 +105,7 @@ export class TerrainFields {
       if (body) collider = this.pw.world.createCollider(terrainCollider(terrain).setActiveHooks(R.ActiveHooks.FILTER_CONTACT_PAIRS), body);
     } catch (err) {
       // (nothing of the chunk is recorded yet, so no remove() would find the body: take it out here)
-      removeFixedBody(this.pw, body!);
+      removeBody(this.pw, body!);
       throw err;
     }
     const f: Field = { ix, iz, grid: terrain, collider, body };
@@ -121,7 +121,7 @@ export class TerrainFields {
     if (f.collider) {
       const h = f.collider.handle;
       this.byHandle.delete(h);
-      removeFixedBody(this.pw, f.body!); // (its collider with it)
+      removeBody(this.pw, f.body!); // (its collider with it)
       for (const [b, o] of this.owner) if (o === h) this.pending.add(b);
     }
   }

@@ -1,7 +1,7 @@
 import type RAPIER from '@dimforge/rapier3d-compat';
 import { CAR_SPECS, type CarSpec, type CarType } from './cartypes';
 import { TUNING } from './tuning';
-import { CAR_GROUPS, OFF_TERRAIN, onBeforeStep, type PhysicsWorld } from './world';
+import { CAR_GROUPS, OFF_TERRAIN, onBeforeStep, removeBody, type PhysicsWorld } from './world';
 
 /** throttle −1..1 (negative = reverse / brake while rolling forward), steer −1..1 (positive = right). */
 export type VehicleInput = {
@@ -291,6 +291,6 @@ export class Vehicle {
   dispose(): void {
     this.unsubscribe();
     this.pw.world.removeVehicleController(this.ctrl);
-    this.pw.world.removeRigidBody(this.chassis);
+    removeBody(this.pw, this.chassis);
   }
 }

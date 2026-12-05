@@ -1,6 +1,6 @@
 import type RAPIER from '@dimforge/rapier3d-compat';
 import { TUNING } from './tuning';
-import { BIKE_GROUPS, CAR_GROUPS, CHARACTER_GROUPS, onAfterStep, TRAIN_FLOOR_GROUPS, type PhysicsWorld } from './world';
+import { BIKE_GROUPS, CAR_GROUPS, CHARACTER_GROUPS, onAfterStep, removeBody, TRAIN_FLOOR_GROUPS, type PhysicsWorld } from './world';
 
 /** forward/right in −1..1 relative to yaw; yaw h faces (sin h, cos h) in x/z; jump takes off if standing on ground. */
 export type CharacterInput = { forward: number; right: number; run: boolean; yaw: number; jump?: boolean };
@@ -386,7 +386,7 @@ export class Character {
   dispose(): void {
     this.offStep();
     this.pw.world.removeCharacterController(this.kcc);
-    this.pw.world.removeRigidBody(this.body);
+    removeBody(this.pw, this.body);
   }
 }
 

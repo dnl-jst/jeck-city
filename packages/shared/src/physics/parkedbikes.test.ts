@@ -6,7 +6,7 @@ import { RiddenBike } from './bike';
 import { BikeRacks, dismountSpot, ParkedBikes, surfaceBelow } from './parkedbikes';
 import { Vehicle } from './vehicle';
 import { type PhysicsWorld } from './world';
-import { testWorld } from './world.test-util';
+import { countColliderScans, testWorld } from './world.test-util';
 
 const KMH = 1 / 3.6;
 
@@ -128,7 +128,9 @@ describe('parked bikes', () => {
     const bikes = parked(pw, [bike(0, 0), bike(70, 0), bike(200, 0)]);
     bikes.updatePhysics(0, 0);
     expect(bikes.activeIds()).toEqual([0]);
+    const scans = countColliderScans(pw);
     bikes.updatePhysics(200, 0);
+    expect(scans.n).toBe(0); // (bike 0's body dropped by removeBody: no scan of every collider wrapper)
     expect(bikes.activeIds()).toEqual([2]);
     expect(bikes.pose(0)!.x).toBeCloseTo(0, 2);
   });

@@ -5,7 +5,7 @@ import type { TileObjects } from '../world/objtile';
 import { CAR_PHYSICS_FAR, CAR_PHYSICS_NEAR, CarPool } from './cars';
 import { TiledWorld } from '../world/tiled-world';
 import { fixturePlan, fixtureWorld } from './fixture.test-util';
-import { testWorld } from '../physics/world.test-util';
+import { countColliderScans, testWorld } from '../physics/world.test-util';
 
 /** The fixture with one more car far away, as tiles (a TiledWorld filling the pool); id: index in the plan → id. */
 async function pool() {
@@ -28,7 +28,7 @@ const step = (pw: { step(): void }, cars: CarPool, n: number) => {
 
 describe('car pool (fixture tiles)', () => {
   test('proximity: physics cars within 150 m of any focus, released beyond 200 m of all', async () => {
-    const { cars, id } = await pool();
+    const { pw, cars, id } = await pool();
     expect([CAR_PHYSICS_NEAR, CAR_PHYSICS_FAR]).toEqual([150, 200]);
     expect(cars.physicsCount()).toBe(0);
     cars.updateProximity([{ x: -100, z: -100 }]);
@@ -42,9 +42,11 @@ describe('car pool (fixture tiles)', () => {
     cars.updateProximity([{ x: 200, z: 200 }]);
     expect(cars.physicsCount()).toBe(1);
     expect(cars.vehicle(id(4))).not.toBeNull();
-    // no foci: everything without a driver goes
+    // no foci: everything without a driver goes (removeBody: no scan of every collider wrapper)
+    const scans = countColliderScans(pw);
     cars.updateProximity([]);
     expect(cars.physicsCount()).toBe(0);
+    expect(scans.n).toBe(0);
   });
 
   test('changes are kept for takeChanged only once it has been called (a pool nobody takes from, the client, collects none)', async () => {

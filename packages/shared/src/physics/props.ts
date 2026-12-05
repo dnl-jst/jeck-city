@@ -2,7 +2,7 @@ import type RAPIER from '@dimforge/rapier3d-compat';
 import { SortedIds } from '../world/grid';
 import type { TileObjects } from '../world/objtile';
 import { TUNING } from './tuning';
-import { LYING_PROP_GROUPS, onAfterStep, onBeforeStep, PROP_GROUPS, removeFixedBody, watchBodies, type PhysicsWorld } from './world';
+import { LYING_PROP_GROUPS, onAfterStep, onBeforeStep, PROP_GROUPS, removeBody, watchBodies, type PhysicsWorld } from './world';
 
 const T = TUNING.props;
 const KMH = 1 / 3.6;
@@ -132,12 +132,12 @@ export class StreetProps {
       } else if (l.body) {
         l.rest = this.lampPose(id)!;
         this.lampOf.delete(l.body.handle);
-        this.pw.world.removeRigidBody(l.body);
+        removeBody(this.pw, l.body);
         this.bodies.delete(id);
         l.body = null;
       }
     }
-    if (c.body) removeFixedBody(this.pw, c.body); // (its trunks and posts with it)
+    if (c.body) removeBody(this.pw, c.body); // (its trunks and posts with it)
     this.chunks.delete(key);
   }
 
@@ -173,9 +173,7 @@ export class StreetProps {
     if (l.body) {
       this.bodies.delete(i);
       this.lampOf.delete(l.body.handle);
-      // (rapier.js rescans every collider wrapper on removeRigidBody, ~15k here: about a millisecond, fine for a rare
-      // stand-up)
-      this.pw.world.removeRigidBody(l.body);
+      removeBody(this.pw, l.body);
       l.body = null;
     }
     l.rest = null;

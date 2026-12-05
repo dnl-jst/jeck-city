@@ -2,7 +2,7 @@ import type RAPIER from '@dimforge/rapier3d-compat';
 import { CHUNK_SIZE, chunkKey, type WorldManifestV3 } from '../assets/manifest';
 import { heightAt, type TerrainGrid } from '../assets/terrain';
 import { TUNING } from '../physics/tuning';
-import { boundaryWall, removeFixedBody, type PhysicsWorld } from '../physics/world';
+import { boundaryWall, removeBody, type PhysicsWorld } from '../physics/world';
 import { ActiveSet, type ActiveDistances } from './active';
 import { ChunkDirectory } from './directory';
 import { TerrainFields } from './fields';
@@ -158,7 +158,7 @@ export class TiledWorld {
           console.error(`tiled world: chunk ${key}: rolling back its objects failed`, undo);
         }
       }
-      if (body) removeFixedBody(this.pw, body); // (its colliders with it)
+      if (body) removeBody(this.pw, body); // (its colliders with it)
       if (field) this.fields.remove(tile.ix, tile.iz); // (only the field this call added)
       throw new ChunkUnavailable(key, `tiled world: chunk ${key}: ${err instanceof Error ? err.message : String(err)}`, { cause: err });
     }
@@ -235,7 +235,7 @@ export class TiledWorld {
           console.error(`tiled world: chunk ${key}: rolling back its objects failed`, undo);
         }
       }
-      if (b.body) removeFixedBody(this.pw, b.body); // (its colliders with it)
+      if (b.body) removeBody(this.pw, b.body); // (its colliders with it)
       if (field) this.fields.remove(t.ix, t.iz);
       throw new ChunkUnavailable(key, `tiled world: chunk ${key}: ${err instanceof Error ? err.message : String(err)}`, { cause: err });
     }
@@ -246,7 +246,7 @@ export class TiledWorld {
     const b = this.building.get(key);
     if (!b) return;
     this.building.delete(key);
-    if (b.body) removeFixedBody(this.pw, b.body); // (its disabled pieces with it)
+    if (b.body) removeBody(this.pw, b.body); // (its disabled pieces with it)
   }
 
   /** Removes chunk `key` (onChunk first, then its colliders and field); no-op if it is not loaded. A build in progress is taken out. */
@@ -255,7 +255,7 @@ export class TiledWorld {
     const c = this.chunks.get(key);
     if (!c) return;
     this.onChunk(key, false);
-    if (c.body) removeFixedBody(this.pw, c.body); // (its pieces and walls with it)
+    if (c.body) removeBody(this.pw, c.body); // (its pieces and walls with it)
     this.fields.remove(c.ix, c.iz);
     this.chunks.delete(key);
   }

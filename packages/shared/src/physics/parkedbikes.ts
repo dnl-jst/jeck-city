@@ -4,7 +4,7 @@ import type { TileObjects } from '../world/objtile';
 import { RiddenBike, bikeColliderRadius } from './bike';
 import { BIKE_SPECS, BIKE_TYPES, type BikeType } from './biketypes';
 import { TUNING } from './tuning';
-import { BIKE_GROUPS, CAR_GROUPS, PROP_GROUPS, removeFixedBody, staticWorldFilter, type PhysicsWorld } from './world';
+import { BIKE_GROUPS, CAR_GROUPS, PROP_GROUPS, removeBody, staticWorldFilter, type PhysicsWorld } from './world';
 
 /**
  * Ground under the wheels (y) and heading (forward = (sin h, cos h)). fall: lying on its left side (1, rider's left),
@@ -537,7 +537,7 @@ export class ParkedBikes {
 
   private removeBody(id: number, b: RAPIER.RigidBody): void {
     this.byHandle.delete(b.handle);
-    this.pw.world.removeRigidBody(b);
+    removeBody(this.pw, b);
     this.bodies.delete(id);
     this.lastVel.delete(id);
     this.shoved.delete(id);
@@ -653,7 +653,7 @@ export class BikeRacks {
   /** Removes chunk `key`'s racks (no-op if it has none): its body, and its hoops with it. */
   removeChunk(key: string): void {
     const body = this.chunks.get(key);
-    if (body) removeFixedBody(this.pw, body);
+    if (body) removeBody(this.pw, body);
     this.chunks.delete(key);
   }
 

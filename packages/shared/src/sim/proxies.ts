@@ -2,7 +2,7 @@ import type RAPIER from '@dimforge/rapier3d-compat';
 import { CHARACTER_CENTRE } from '../physics/character';
 import type { BikePose, ParkedBikes } from '../physics/parkedbikes';
 import { TUNING } from '../physics/tuning';
-import { CHARACTER_GROUPS, type PhysicsWorld } from '../physics/world';
+import { CHARACTER_GROUPS, removeBody, type PhysicsWorld } from '../physics/world';
 import type { CarPool, PlayerId } from './cars';
 import type { CarPose } from './rules';
 
@@ -29,7 +29,7 @@ export class Proxies {
     const { rapier: R, world } = this.pw;
     for (const [id, body] of this.walkers) {
       if (feet.has(id)) continue;
-      world.removeRigidBody(body);
+      removeBody(this.pw, body);
       this.walkers.delete(id);
     }
     for (const [id, p] of feet) {

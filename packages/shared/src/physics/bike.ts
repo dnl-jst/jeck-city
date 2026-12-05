@@ -2,7 +2,7 @@ import type RAPIER from '@dimforge/rapier3d-compat';
 import { BIKE_SPECS, type BikeSpec, type BikeType } from './biketypes';
 import { TUNING } from './tuning';
 import { CHARACTER_CENTRE } from './character';
-import { BIKE_GROUPS, CHARACTER_GROUPS, type PhysicsWorld } from './world';
+import { BIKE_GROUPS, CHARACTER_GROUPS, removeBody, type PhysicsWorld } from './world';
 
 /** pedal −1..1 (negative = brake, at a standstill push backwards), steer −1..1 (positive = right). */
 export type BikeInput = { pedal: number; steer: number; sprint: boolean; hop: boolean };
@@ -282,7 +282,7 @@ export class RiddenBike {
   /** Removes the bike from the world. The instance must not be used afterwards. */
   dispose(): void {
     this.pw.world.removeCharacterController(this.kcc);
-    this.pw.world.removeRigidBody(this.body);
+    removeBody(this.pw, this.body);
   }
 
   private place(): void {

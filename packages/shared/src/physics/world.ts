@@ -163,19 +163,19 @@ export async function createPhysicsWorld(): Promise<PhysicsWorld> {
 export type Area = { x0: number; z0: number; x1: number; z1: number };
 
 /**
- * rapier.js 0.21 ends every World.step with mapNewSoftBodies(): it walks every rigid-body and collider handle through
- * wasm→JS callbacks and filters both wrapper maps, to wrap the pieces soft-body tearing creates inside a step. With the
- * city's ~14k street props that bookkeeping cost ~4 ms per step, while the physics itself took ~0.03 ms. This world
- * has no soft bodies, so a step never creates or removes a body or collider; createRigidBody/createCollider and the
- * remove calls keep the wrapper maps up to date themselves. The remap therefore only runs while soft bodies exist.
+ * Removes rigid body `body` with its colliders and joints (fixed: a chunk's ground, see TiledWorld, TerrainFields,
+ * StreetProps, BikeRacks; dynamic or kinematic: a car, a parked bike, a lying lamp), without the scan rapier.js 0.21's
+ * RigidBodySet.remove ends with. That remove unmaps the body's own colliders and joints one by one, removes it, and then
+ * walks every collider wrapper of the world for colliders removed otherwise (unmapRemovedColliders): only a soft body's
+ * cluster proxy takes colliders along that are not its own. With no soft body in the world (this game has none) the
+ * walk finds nothing, whatever the body's type; with the trains' ~23 000 colliders it took ~1 ms per body. With soft
+ * bodies, a plain removal.
  */
-/**
- * Removes fixed body `body` with its colliders (a chunk's ground: see TiledWorld, TerrainFields, StreetProps,
- * BikeRacks), without the scan rapier.js 0.21's RigidBodySet.remove ends with: it unmaps the body's own colliders one
- * by one and then walks every collider wrapper of the world for ones removed otherwise (unmapRemovedColliders), which
- * for a fixed body finds nothing more; with the trains' ~23 000 colliders that walk took ~1 ms per body.
- */
-export function removeFixedBody(pw: PhysicsWorld, body: RAPIER.RigidBody): void {
+export function removeBody(pw: PhysicsWorld, body: RAPIER.RigidBody): void {
+  if (pw.world.softBodies.len() > 0) {
+    pw.world.removeRigidBody(body);
+    return;
+  }
   const cs = pw.world.colliders as unknown as { unmapRemovedColliders(): void };
   const own = Object.hasOwn(cs, 'unmapRemovedColliders'), was = cs.unmapRemovedColliders;
   cs.unmapRemovedColliders = () => {};
@@ -187,6 +187,13 @@ export function removeFixedBody(pw: PhysicsWorld, body: RAPIER.RigidBody): void 
   }
 }
 
+/**
+ * rapier.js 0.21 ends every World.step with mapNewSoftBodies(): it walks every rigid-body and collider handle through
+ * wasm→JS callbacks and filters both wrapper maps, to wrap the pieces soft-body tearing creates inside a step. With the
+ * city's ~14k street props that bookkeeping cost ~4 ms per step, while the physics itself took ~0.03 ms. This world
+ * has no soft bodies, so a step never creates or removes a body or collider; createRigidBody/createCollider and the
+ * remove calls keep the wrapper maps up to date themselves. The remap therefore only runs while soft bodies exist.
+ */
 function skipSoftBodyRemap(world: RAPIER.World): void {
   const remap = world.mapNewSoftBodies.bind(world);
   world.mapNewSoftBodies = () => {
