@@ -448,7 +448,8 @@ neu, deren Eingaben sich geändert haben, auf Wunsch direkt in den Bucket. Im Ei
   abgeschalteter Collider, freigeschaltet erst mit dem fertigen Chunk; Freigeben teilt sich dasselbe Budget (mindestens
   ein Chunk je Tick). Kacheln werden asynchron gelesen, Hash-Prüfung und Dekodieren laufen zwischen den Ticks (≈ 0,5 ms
   je Kachel; kein Worker). Beitritt und Teleport warten (`readyAround`), bis der Ring am Zielort steht – beim Beitritt
-  auch am Platz, den `findSpawn` dann wählt –, und der Raum tickt für alle anderen weiter. Eine Kachel, die nicht
+  auch am Platz, den `findSpawn` dann wählt –, und der Raum tickt für alle anderen weiter; höchstens 30 s
+  (`GROUND_WAIT_MS`, für ein Lesen, das nie endet), dann wird der Beitritt abgelehnt (503) und der Teleport verworfen. Eine Kachel, die nicht
   gelesen oder gebaut werden kann, wird nach 1, 3 und dann alle 10 s erneut versucht; `/healthz` meldet `chunks`,
   `needLoads`, `failing`, `held`, die Einträge des Raum-Zustands und den Speicher nach Art (V8-Heap, extern,
   ArrayBuffer, WebAssembly). Verstellte Objekte in nicht geladenen Chunks behalten Lage und Zustand ohne Körper; ihre
@@ -521,7 +522,8 @@ Entscheidungen:
   Laden nach Spielern weckte jeder Chunk irgendwo alle ruhenden Autos, Räder und Laternen (Snapshot 713 → ≈ 1310 Byte,
   liegende Laternen 11-mal je Sekunde gelöscht und neu angelegt). Jetzt hat jeder Chunk eigene feste Körper für
   Kollision und Wände, Höhenfeld, Pfosten und Ständer, die mit ihm entstehen und mit `removeRigidBody` verschwinden
-  (`removeFixedBody` überspringt dabei Rapiers Durchlauf über alle Collider: 1,16 → 0,05 ms je Chunk). Ein Test belegt,
+  (`removeBody` überspringt dabei Rapiers Durchlauf über alle Collider: 1,16 → 0,05 ms je Chunk; seit der letzten
+  Korrektur für jeden Körper, auch Autos, Räder, Laternen und Figuren: ≈ 0,5 → 0,002 ms je Körper). Ein Test belegt,
   dass ruhende Körper bei einem Spieler schlafen bleiben, während 1 km entfernt Chunks gebaut und entfernt werden. Der Digest aus
   Aufgabe 1 wurde neu aufgenommen, weil er absolute Körper-Handles enthält; mit Rängen statt Handles ist er vorher und
   nachher gleich. Bleibt lokal: Ein umgefahrener oder wieder aufgestellter Pfosten weckt, was auf den Pfosten und
@@ -545,7 +547,9 @@ Objekte):
 *Server, Start und Speicher.* Start bis `/healthz` 200: ≈ 6 s (Modus `all`, Stufe 2: 6,4 s) → 0,85 s. Leerlauf ohne Spieler
 (physischer Speicher, `footprint`): 195–222 MB statt 1,46–1,63 GB (`main`) bzw. ≈ 1,8 GB (`all`); RSS ≈ 0,4 GB. Mit 60
 Bots am Spawn 38–43 Chunks geladen, höchstens ≈ 0,4–0,5 GB Footprint und 0,6–0,8 GB RSS (`main`: 1,65–1,78 / 1,7–1,9 GB).
-Verlassen 60 Spieler den Server auf einmal, dauert der längste Tick 48–53 ms (`all`: 0,8–1,0 s). Zum Abschluss (siehe
+Verlassen 60 Spieler den Server auf einmal, dauert der längste Tick 48–53 ms (`all`: 0,8–1,0 s); seit `removeBody`
+auch bewegliche Körper ohne den Durchlauf entfernt, höchstens 9,7 ms (ein Lauf, 05.12.; derselbe Stand ohne das am selben
+Tag: 33,6 ms). Zum Abschluss (siehe
 unten): Start 0,80–1,01 s, Leerlauf 206–222 MB Footprint.
 
 *Tick-Zeit unter Last, gepaart gegen `main`* (02.12.2026, wie in Stufe 2: abwechselnd A = `main` 34500fc mit alter
@@ -609,8 +613,10 @@ Raum) und die Touch-Steuerung hat diese Stufe nicht geändert. Ursache nicht gef
 
 *Pipeline* (lokal, Standardordner): voller Lauf ohne passende Vermerke 466 s mit vorhandenem Gebäude-Cache (ruhig),
 563 s samt Neubau des Gebäude-Caches (unter Last), Spitze 1,8–2,1 GB; zweiter Lauf ohne Änderung **0 Chunks gebaut**,
-keine Chunk-Datei auch nur neu geschrieben, Welt gleich, 209 s ruhig / 294 s unter Last; eine Laterne verschoben: genau
-`sim_1_12.bin` und `obj_1_12.bin` neu (kein GLB, Manifest unverändert), 312 s unter Last. Die Schleife über die Chunks
+keine Chunk-Datei auch nur neu geschrieben, Welt gleich, 294 s unter Last; eine Laterne verschoben: genau
+`sim_1_12.bin` und `obj_1_12.bin` neu (kein GLB, Manifest unverändert), 312 s unter Last; der Lauf danach, der sie
+zurücksetzte (also eine Kachel neu baute), 209 s ruhig – ein ruhiger Lauf ganz ohne Änderung ist nicht gemessen, er
+dürfte kaum schneller sein (eine Kachel kostet unter einer Sekunde). Die Schleife über die Chunks
 fällt dabei von ≈ 190 s auf 4 s (1106 Eingabe-Hashes, 1,4 GB Dateien gelesen und geprüft). In den Bucket (Ersatz-Bucket
 auf der Platte): leerer Bucket 398 s, 3211 Objekte, 1,08 GB wie abgelegt, Spitze 2,47 GB; zweiter Lauf auf leerem
 Ordner: nichts gebaut, nichts hochgeladen, nur die 1046 `sim`-Kacheln geholt (54 MB), 231 s Rechenzeit (die Wanduhr
@@ -659,8 +665,6 @@ Folgeschritte außerhalb dieser Stufe:
   ganz laufen.
 - Typ und Farbe geparkter Autos und Räder in die Objektdatei (≈ 5 Byte je Objekt, neue Formatversion, neue Welt), damit
   entfernte Fahrzeuge in nur gezeichneten Chunks gleich richtig erscheinen.
-- Rapiers Durchlauf über alle Collider beim Entfernen *beweglicher* Körper (≈ 23 000 Collider der Züge; Spitzen von
-  20–30 ms bei vielen Beitritten) ließe sich wie bei `removeFixedBody` überspringen.
 
 *Für Daniel zur Bestätigung* (in dieser Stufe entschieden, ändern Aussagen oder Budgets dieser Spezifikation):
 - **Budget Tick-Zeit:** „nicht schlechter als `main`“ ist als „nicht nachweislich schlechter“ belegt (2 von 3 Paaren
