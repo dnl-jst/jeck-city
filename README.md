@@ -15,10 +15,17 @@ npm run typecheck
 
 `npm run pipeline` prüft zuerst `data/raw` gegen `data/raw.lock.json` und lädt, was fehlt oder nicht passt, aus dem
 öffentlichen Spiegel (ohne Zugangsdaten; beim ersten Mal 328 MB, entpackt 1,9 GB). Overpass, opengeodata.nrw.de und
-download.vrs.de fragt ein normaler Lauf nie. Ein Lauf ohne Vermerke (siehe „Nur Geändertes bauen“) dauert auf einem
-ruhigen Rechner mit vorhandenem Gebäude-Cache ≈ 7,8 Minuten (gemessen 466 s), ein Lauf ohne Änderung ≈ 3,5 Minuten
-(209 s, ebenfalls ruhig); unter Last anderer Prozesse länger (gemessen 563 s und 294 s). Er braucht höchstens 4 GB
-Arbeitsspeicher (gemessen ≈ 2,3 GB Spitze mit vorhandenem Gebäude-Cache; Node läuft mit `--max-old-space-size=4096`). Das Gelände liegt nie als ganzes Raster im Speicher: Seine Fassungen T0–T3 sind
+download.vrs.de fragt ein normaler Lauf nie. Laufzeiten (Entwicklungsrechner, Dezember 2026):
+
+| Lauf | ruhiger Rechner | unter Last anderer Prozesse |
+| --- | --- | --- |
+| voll, ohne passende Vermerke (siehe „Nur Geändertes bauen“), Gebäude-Cache vorhanden | ≈ 7,8 min (466 s) | – |
+| voll nach einer Änderung am Code der Pipeline (Gebäude-Cache wird mit neu gebaut) | – | ≈ 9,4 min (563 s) |
+| ohne Änderung (baut keinen Chunk) | ≈ 3,5 min (209 s) | ≈ 4,9 min (294 s) |
+| eine Laterne verschoben (baut eine Kachel) | – | ≈ 5,2 min (312 s) |
+
+Er braucht höchstens 4 GB Arbeitsspeicher (gemessen 1,8–2,1 GB Spitze, mit `--bucket` bis ≈ 2,5 GB; Node läuft mit
+`--max-old-space-size=4096`). Das Gelände liegt nie als ganzes Raster im Speicher: Seine Fassungen T0–T3 sind
 Geländedateien (`terrain/file.ts`) in einem eigenen Arbeitsordner je Lauf (`data/cache/terrain/<pid>-<zufall>/`, am Ende des
 Laufs gelöscht, auch bei einem Fehler; nach einem Abbruch räumt der nächste Lauf den Ordner weg), gelesen über kleine
 Fenster und Punktabfragen. Der Arbeitsordner belegt während eines Laufs bis zu ≈ 0,3 GB auf der Platte (die vier
@@ -54,7 +61,9 @@ Objekte, ihre fertig zerlegte Kollision, ihr Gelände mit Rand und – wenn Räd
 Gelände der acht Nachbarn. Dazu jeweils der Code der Pipeline und von `packages/shared`, die Abhängigkeiten laut Lock
 (ohne die eigene Version) und die Formatversionen: Eine Code-Änderung baut alles neu. Ein Vermerk wird erst gesetzt,
 wenn seine Dateien vollständig geschrieben sind. Die Planung und die Kollisionsschritte laufen weiter für die ganze
-Welt; ein Lauf ohne Änderung dauert deshalb noch ≈ 3,5 Minuten statt ≈ 7,8 (Zeiten oben). Mit `--bucket` liegen die
+Welt (am längsten: das Platzieren von Ständern, Autos, Rädern und Rollern, 83–128 s, und die Verfeinerung der
+Bordsteine samt Kollision, ≈ 65–70 s); ein Lauf ohne Änderung dauert deshalb noch ≈ 3,5 Minuten statt ≈ 8 (Zeiten
+oben), und seine Speicherspitze ist dieselbe wie die eines vollen Laufs. Mit `--bucket` liegen die
 Vermerke im Bucket (`builds/<Gebiet>.json`) und gelten für jeden Rechner, der dorthin baut (siehe „Welt im
 Objektspeicher“).
 
@@ -151,8 +160,28 @@ curl localhost:2567/healthz
 
 Solange der Server die Welt lädt, antwortet `/healthz` mit HTTP 503 und `"loading": true`; danach mit 200. Beim Start
 liest er nur `index.json` und `manifest.json` (unter einer Sekunde); die Kacheln lädt er erst, wenn Spieler in der Nähe
-sind, und gibt sie wieder frei, wenn niemand mehr dort ist. `chunks` in `/healthz` ist die Zahl der gerade geladenen
-Chunks, `needLoads` die Zahl der Chunks, die ein Tick für einen Spieler sofort selbst laden musste (sollte 0 bleiben).
+sind (bis 160 m sofort, bis 260 m in Zeitscheiben von 3 ms je Tick), und gibt sie wieder frei, wenn niemand mehr
+innerhalb von 400 m ist. Ein Spieler, der beitritt oder (im Entwicklungsmodus) teleportiert wird, erscheint erst, wenn
+der Boden um ihn geladen ist. Felder in `/healthz` dazu:
+
+- `chunks`: gerade geladene Chunks;
+- `needLoads`: Chunks, die ein Tick für einen Spieler sofort selbst laden musste, weil das Vorladen nicht nachkam
+  (sollte 0 bleiben);
+- `failing`: Chunks, deren Kachel gerade nicht gelesen oder gebaut werden kann (Hash passt nicht, Datei fehlt; neuer
+  Versuch nach 1, 3, dann alle 10 s, Log `tile failed`); `held`: Spieler, die deshalb stillstehen (nur wer einem solchen
+  Chunk näher als 70 m kommt; der Client erfährt davon nichts und springt zurück);
+- `stateCars`, `stateBikes`, `stateLamps`: verschobene oder besetzte Autos und Räder und liegende Laternen im
+  Raum-Zustand (das bekommt jeder Client);
+- `rssMb`, `heapUsedMb`, `externalMb`, `arrayBuffersMb`, `wasmMb`: Speicher des Prozesses, des JS-Heaps, außerhalb davon,
+  davon in ArrayBuffern, und der Physik (Rapier, WebAssembly);
+- `tickP95Ms`, `tickMaxMs`, `dropped`: Tick-Zeit und verworfene Schritte der letzten 600 Ticks.
+
+Speicher nach Spielern (heutige Welt, Entwicklungsrechner): leer ≈ 0,2 GB (physischer Speicher, `footprint`; RSS
+≈ 0,4 GB), mit 60 Spielern um den Spawn ≈ 40 Chunks und ≈ 0,4–0,5 GB (RSS bis ≈ 0,8 GB), 60 Spieler in fünf Gruppen
+über 3 km ≈ 136 Chunks und ≈ 0,6 GB. **Der Speicher der Physik (`wasmMb`) wächst nur:** Gehen die Spieler, kommen
+JS-Heap und Raum-Zustand zurück, der Physik-Speicher bleibt auf seinem Höchststand (nach 60 Bots ≈ 0,4 statt 0,2 GB).
+Wie hoch der wird, hängt davon ab, wie viele Chunks gleichzeitig geladen waren – bei Spielern überall in der Stadt bis
+zum Bedarf der ganzen Welt (wie `NN_ACTIVE=all`, ≈ 1,8 GB). Ein Neustart setzt ihn zurück.
 
 Umgebungsvariablen:
 
@@ -170,8 +199,8 @@ Umgebungsvariablen:
 
 Ohne Docker: ein bloßes `npm start` ohne `NODE_ENV=production` startet den Server im Entwicklungsmodus (Teleport, Fliegen, Schreib-Hooks für Tests). In Produktion immer `NODE_ENV=production` setzen; das Docker-Image tut das.
 
-Mindestgröße: 2 dedizierte vCPU mit hohem Einzelkern-Takt und 2 GB RAM für 60 Spieler; mit der großen Welt (≈ 800 MB)
-braucht der leere Server schon ≈ 1,1 GB, daher besser 4 GB. Die Simulation läuft auf einem Kern; Messwerte und Lasttest:
+Mindestgröße: 2 dedizierte vCPU mit hohem Einzelkern-Takt und 2 GB RAM für 60 Spieler; weil der Physik-Speicher bei weit
+verteilten Spielern bis ≈ 1,8 GB wachsen kann (siehe oben), besser 4 GB. Die Simulation läuft auf einem Kern; Messwerte und Lasttest:
 `docs/superpowers/notes/2026-11-15-multiplayer-loadtest.md` (`npm run loadtest`).
 
 Lasttest (`apps/server/src/bots/loadtest.ts`) gegen einen Server im Entwicklungsmodus, der mit `NN_JOIN_PER_MIN=10000`
@@ -193,6 +222,10 @@ npm run loadtest -- --url ws://localhost:2567 --bots 60 --minutes 4 --seed 1 [--
   Clients zusammen und p95 des schlechtesten Clients, beide unter 50 KB/s –, RSS-Wachstum, alle verbunden und
   `needLoads` = 0 ab dem Ende der Beitritte; „n/a“ gegen einen Server ohne dieses Feld) den Median und p99 der
   10-s-Fenster, den längsten Tick (`tickMaxMs`), die meisten geladenen Chunks und den höchsten RSS.
+
+Zum Vergleich (Entwicklungsrechner, 05.12.2026, heutige Welt): 60 Bots Tick-p95 9,1 ms, 39 Chunks, 18,5 / 21,7 KB/s;
+mit `--heli 0.2` 10,4 ms, 60 Chunks, 18,3 / 22,3 KB/s; 120 Bots 15,1 ms (Budget 16,7 ms), 35,8 / 40,3 KB/s; in jedem
+Lauf `needLoads` 0 und höchstens ≈ 0,65 GB RSS.
 
 Logs enthalten keine Klartext-IP, sondern einen gesalzenen SHA-256-Präfix.
 
@@ -250,11 +283,18 @@ geschrieben, wenn alle Dateien, die er nennt, dort liegen; `worlds/<welt-hash>.j
 Auflistung jedes Objekt der Welt gefunden hat. Lokal (Standard `apps/client/public/world`, oder `--out`) bleiben nur die
 Dateien, die der Server liest: `index.json`, `manifest.json` und die `sim_*.bin` – Kacheln, die nicht neu gebaut
 werden, werden dafür aus dem Bucket geholt, sonst nichts. Alle anderen Weltdateien eines früheren lokalen Laufs
-löscht der Lauf am Ende aus dem Ordner (sie passten nicht mehr zur neuen `index.json`). Ein Entwicklungs-Stack ohne
-`WORLD_URL` (`npm run dev`) braucht deshalb danach wieder einen lokalen Lauf ohne `--bucket`. Ein abgebrochener Lauf hinterlässt höchstens Objekte, die
-keine Welt nennt (`world:prune` räumt sie auf); der nächste Lauf lädt nur hoch, was fehlt. Die Zugangsdaten kommen aus
-der Umgebung oder aus `.env`. Die Vermerke in `data/cache/builds/` gelten dabei nur für Chunks, zu denen der Bucket
-keinen Vermerk hat, und werden nicht verändert.
+löscht der Lauf am Ende aus dem Ordner (sie passten nicht mehr zur neuen `index.json`). **Ohne `--out` ist das der
+Standardordner:** `apps/client/public/world` verliert dabei alle Chunk-GLBs, Modelle, Objekt- und Kartendateien, und
+ein Entwicklungs-Stack ohne `WORLD_URL` (`npm run dev`) zeichnet keine Stadt mehr, bis ein lokaler Lauf ohne
+`--bucket` sie wieder schreibt. Wer die lokale Welt behalten will, baut mit `--bucket --out <anderer Ordner>`.
+Ein abgebrochener Lauf hinterlässt höchstens Objekte, die keine Welt nennt (`world:prune` räumt sie auf); der nächste
+Lauf lädt nur hoch, was fehlt. Die Zugangsdaten kommen aus der Umgebung oder aus `.env`. Die Vermerke in
+`data/cache/builds/` gelten dabei nur für Chunks, zu denen der Bucket keinen Vermerk hat, und werden nicht verändert.
+
+Gemessen (Dezember 2026, heutiges Spielgebiet): Der erste Lauf in einen leeren Bucket lädt 3211 Objekte hoch (≈ 1,08 GB
+wie abgelegt; 398 s gegen einen Test-Bucket auf der Platte, Spitze 2,5 GB). Ein zweiter Lauf auf einem leeren Ordner
+gegen den vollen Bucket baut keinen Chunk, lädt nichts hoch und holt nur die 1046 `sim`-Kacheln (54 MB wie abgelegt;
+≈ 4 min Rechenzeit) – auch gegen den echten Bucket so geprüft.
 
 Eine vorhandene Welt nachträglich veröffentlichen geht weiterhin:
 
