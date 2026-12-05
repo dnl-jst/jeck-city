@@ -52,6 +52,22 @@ jobs:
           key: raw-${{ hashFiles('data/raw.lock.json') }}
           restore-keys: raw-
 
+      # The building cache (data/cache/buildings, one file per LoD2 tile, ≈ 160 MB): without it a fresh runner parses
+      # every CityGML tile again (minutes) and, since each building's input key comes from its tile's cache key, the
+      # chunks are found unchanged only once that is redone. Each file carries the key it was built under (format, Node,
+      # byte order, the code of the pipeline and @nn/shared, the locked dependencies, terrain, datum, boundary, the raw
+      # tile and those before it: packages/pipeline/src/buildingstore.ts) and is rebuilt when it does not match, so a
+      # stale cache is harmless. The key below covers the files those inputs come from; the fallback to an earlier key
+      # keeps the cache across a release (the root version in package-lock.json is not part of the files' keys).
+      - id: buildings
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            data/cache/buildings
+            !data/cache/buildings/*.part
+          key: buildings-${{ hashFiles('data/raw.lock.json', 'package-lock.json', 'packages/pipeline/src/**', 'packages/shared/src/**') }}
+          restore-keys: buildings-
+
       # scripts/pipeline-peak.mjs measures with GNU time (`/usr/bin/time -v`); installed only if the runner lacks it
       - name: GNU time for the memory check
         run: test -x /usr/bin/time || { sudo apt-get update && sudo apt-get install -y time; }
@@ -101,6 +117,14 @@ jobs:
         with:
           path: data/raw
           key: raw-${{ hashFiles('data/raw.lock.json') }}
+      # (likewise the building cache: every file in it is checked against its key before use)
+      - if: ${{ !cancelled() && steps.buildings.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            data/cache/buildings
+            !data/cache/buildings/*.part
+          key: buildings-${{ hashFiles('data/raw.lock.json', 'package-lock.json', 'packages/pipeline/src/**', 'packages/shared/src/**') }}
 
       - if: steps.variant.outputs.world_files == 'full'
         run: npm run typecheck
