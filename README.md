@@ -21,7 +21,7 @@ download.vrs.de fragt ein normaler Lauf nie. Laufzeiten (Entwicklungsrechner, De
 | --- | --- | --- |
 | voll, ohne passende Vermerke (siehe „Nur Geändertes bauen“), Gebäude-Cache vorhanden | ≈ 7,8 min (466 s) | – |
 | voll nach einer Änderung am Code der Pipeline (Gebäude-Cache wird mit neu gebaut) | – | ≈ 9,4 min (563 s) |
-| ohne Änderung (baut keinen Chunk) | ≈ 3,5 min (209 s) | ≈ 4,9 min (294 s) |
+| ohne Änderung (baut keinen Chunk) | ≈ 3,5 min (209 s; gemessen an einem Lauf, der eine Kachel neu baute) | ≈ 4,9 min (294 s) |
 | eine Laterne verschoben (baut eine Kachel) | – | ≈ 5,2 min (312 s) |
 
 Er braucht höchstens 4 GB Arbeitsspeicher (gemessen 1,8–2,1 GB Spitze, mit `--bucket` bis ≈ 2,5 GB; Node läuft mit
@@ -162,7 +162,16 @@ Solange der Server die Welt lädt, antwortet `/healthz` mit HTTP 503 und `"loadi
 liest er nur `index.json` und `manifest.json` (unter einer Sekunde); die Kacheln lädt er erst, wenn Spieler in der Nähe
 sind (bis 160 m sofort, bis 260 m in Zeitscheiben von 3 ms je Tick), und gibt sie wieder frei, wenn niemand mehr
 innerhalb von 400 m ist. Ein Spieler, der beitritt oder (im Entwicklungsmodus) teleportiert wird, erscheint erst, wenn
-der Boden um ihn geladen ist. Felder in `/healthz` dazu:
+der Boden um ihn geladen ist.
+
+**Den Weltordner nie unter einem laufenden Server ändern.** Der Server liest `index.json` nur beim Start und prüft jede
+später gelesene Kachel gegen deren Hash. Wird der Ordner überschrieben, während er läuft (`npm run pipeline` neben
+`npm run dev`, ein neu synchronisiertes `NN_WORLD_DIR`), scheitert jede Kachel, die er danach erst lädt, an dieser
+Prüfung (`failing`, Log `tile failed`): Beitritte dort werden abgelehnt, Spieler in der Nähe stehen still – bis zum
+Neustart. Nach einer neuen Welt also den Server neu starten (die Pipeline schreibt `index.json` zuletzt; erst danach ist
+der Ordner wieder vollständig).
+
+Felder in `/healthz` dazu:
 
 - `chunks`: gerade geladene Chunks;
 - `needLoads`: Chunks, die ein Tick für einen Spieler sofort selbst laden musste, weil das Vorladen nicht nachkam
