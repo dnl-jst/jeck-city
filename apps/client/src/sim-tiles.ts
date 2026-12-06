@@ -1,6 +1,6 @@
 import {
-  ChunkDirectory, ChunkUnavailable, chunkUnavailable, decodeSimTile, GROUND_MARGIN, parseManifestV3, MANIFEST_FILE, WorldSim, type SimTile, type TileObjects, type TileSource,
-  type WorldManifestV3,
+  ChunkDirectory, ChunkUnavailable, decodeObjTile, decodeSimTile, GROUND_MARGIN, parseManifestV3, MANIFEST_FILE, WorldSim, type ChunkEntry, type SimTile,
+  type TileObjects, type TileSource, type WorldManifestV3,
 } from '@nn/shared';
 import { RETRY_DELAYS_MS } from './loader';
 import type { DecodeReply, DecodeRequest } from './sim-tile-decode';
@@ -86,39 +86,45 @@ export const TILE_TIMEOUT_MS = 20_000;
 /** A tile asked for while it waits for its retry: the load rejects at once (no request is made). */
 export class TileBackoff extends ChunkUnavailable {}
 
+/** Reads a world file through WorldFiles.fetch (the signal aborts it); an HTTP error throws. */
+export const fileReader = (fetchFile: (name: string, init?: { signal?: AbortSignal }) => Promise<Response>) =>
+  async (file: string, signal: AbortSignal): Promise<ArrayBuffer> => {
+    const r = await fetchFile(file, { signal });
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    return r.arrayBuffer();
+  };
+
 /**
- * The client's sim tiles: downloaded through `read` (WorldFiles: the bucket or /world/; the signal aborts it),
- * decoded by `decode`. A tile that does not arrive within timeoutMs, or fails, is not asked for again before its
- * backoff (5, 15, 45 s, then every 45 s) is over: until then load rejects at once (TileBackoff), so the ensure calls
- * of every frame do not hammer the server. Loads of one key at the same time share one request. A tile that arrived
- * but could not be built (unusable) enters the same backoff; its count grows with each such failure in a row.
+ * One file per chunk (`what`: its name in errors), downloaded through `read` (WorldFiles: the bucket or /world/; the
+ * signal aborts it) and decoded by `decode`. A file that does not arrive within timeoutMs, or fails, is not asked for
+ * again before its backoff (5, 15, 45 s, then every 45 s) is over: until then load rejects at once (TileBackoff), so
+ * the calls of every frame do not hammer the server. Loads of one key at the same time share one request.
  */
-export class ClientTileSource implements TileSource {
-  private readonly failed = new Map<string, { count: number; retryAt: number }>();
-  private readonly loading = new Map<string, Promise<SimTile>>();
-  /** Builds in a row that failed per key (a download that succeeds does not reset it; one that builds is not reported). */
-  private readonly unbuilt = new Map<string, number>();
+class ChunkFiles<T extends { ix: number; iz: number }> {
+  protected readonly failed = new Map<string, { count: number; retryAt: number }>();
+  private readonly loading = new Map<string, Promise<T>>();
 
   constructor(
-    private readonly read: (file: string, signal: AbortSignal) => Promise<ArrayBuffer>, private readonly dir: ChunkDirectory,
-    private readonly decode: DecodeTile, private readonly now: () => number = () => performance.now(), private readonly timeoutMs = TILE_TIMEOUT_MS,
+    private readonly what: string, private readonly fileOf: (e: ChunkEntry) => string,
+    private readonly read: (file: string, signal: AbortSignal) => Promise<ArrayBuffer>, protected readonly dir: ChunkDirectory,
+    private readonly decode: (buf: ArrayBuffer, file: string) => Promise<T>, protected readonly now: () => number, private readonly timeoutMs: number,
   ) {}
 
-  load(key: string): Promise<SimTile> {
+  protected fetch(key: string): Promise<T> {
     const busy = this.loading.get(key);
     if (busy) return busy;
     const e = this.dir.entry(key);
-    if (!e) return Promise.reject(new ChunkUnavailable(key, `sim tile ${key}: not in the chunk directory`));
+    if (!e) return Promise.reject(new ChunkUnavailable(key, `${this.what} ${key}: not in the chunk directory`));
     const f = this.failed.get(key);
     if (f && this.now() < f.retryAt) {
-      return Promise.reject(new TileBackoff(key, `sim tile ${key}: failed ${f.count}×, next try in ${Math.ceil((f.retryAt - this.now()) / 1000)} s`));
+      return Promise.reject(new TileBackoff(key, `${this.what} ${key}: failed ${f.count}×, next try in ${Math.ceil((f.retryAt - this.now()) / 1000)} s`));
     }
-    const p = this.fetchTile(key, e.sim.file, e.ix, e.iz, f?.count ?? 0).finally(() => this.loading.delete(key));
+    const p = this.download(key, this.fileOf(e), e.ix, e.iz, f?.count ?? 0).finally(() => this.loading.delete(key));
     this.loading.set(key, p);
     return p;
   }
 
-  private async fetchTile(key: string, file: string, ix: number, iz: number, failures: number): Promise<SimTile> {
+  private async download(key: string, file: string, ix: number, iz: number, failures: number): Promise<T> {
     const abort = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
     const late = new Promise<never>((_, reject) => {
@@ -129,19 +135,52 @@ export class ClientTileSource implements TileSource {
     });
     const work = (async () => this.decode(await this.read(file, abort.signal), file))();
     work.catch(() => {}); // (an answer after the timeout is dropped)
-    let t: SimTile;
+    let t: T;
     try {
       t = await Promise.race([work, late]);
       if (t.ix !== ix || t.iz !== iz) throw new Error(`${file} holds chunk ${t.ix}_${t.iz}`);
     } catch (err) {
       const count = failures + 1;
       this.failed.set(key, { count, retryAt: this.now() + retryDelayMs(count) });
-      throw chunkUnavailable(key, err);
+      if (err instanceof ChunkUnavailable && err.key === key) throw err;
+      const msg = err instanceof Error ? err.message : String(err), head = `${this.what} ${key}:`;
+      throw new ChunkUnavailable(key, msg.startsWith(head) ? msg : `${head} ${msg}`, { cause: err });
     } finally {
       clearTimeout(timer);
     }
     this.failed.delete(key);
     return t;
+  }
+
+  /** The download of `key` in flight, if any (it resolves or fails as load does). */
+  pending(key: string): Promise<T> | undefined {
+    return this.loading.get(key);
+  }
+
+  /** Files whose last download failed: how often in a row, and when (now() clock) they are tried again. */
+  failing(): ReadonlyMap<string, { count: number; retryAt: number }> {
+    return this.failed;
+  }
+}
+
+/**
+ * The client's sim tiles (ChunkFiles: timeout, backoff, one request per key at a time), decoded by `decode` (the
+ * worker). A tile that arrived but could not be built (unusable) enters the same backoff; its count grows with each
+ * such failure in a row.
+ */
+export class ClientTileSource extends ChunkFiles<SimTile> implements TileSource {
+  /** Builds in a row that failed per key (a download that succeeds does not reset it; one that builds is not reported). */
+  private readonly unbuilt = new Map<string, number>();
+
+  constructor(
+    read: (file: string, signal: AbortSignal) => Promise<ArrayBuffer>, dir: ChunkDirectory, decode: DecodeTile,
+    now: () => number = () => performance.now(), timeoutMs = TILE_TIMEOUT_MS,
+  ) {
+    super('sim tile', (e) => e.sim.file, read, dir, decode, now, timeoutMs);
+  }
+
+  load(key: string): Promise<SimTile> {
+    return this.fetch(key);
   }
 
   /** The tile of `key` arrived but its chunk could not be built: a failure as a download's, with the backoff. */
@@ -150,10 +189,23 @@ export class ClientTileSource implements TileSource {
     this.unbuilt.set(key, count);
     this.failed.set(key, { count, retryAt: this.now() + retryDelayMs(count) });
   }
+}
 
-  /** Tiles whose last download failed: how often in a row, and when (now() clock) they are tried again. */
-  failing(): ReadonlyMap<string, { count: number; retryAt: number }> {
-    return this.failed;
+const noObjects = (): TileObjects => ({ lamps: [], trees: [], parked: [], bikes: [], racks: [], shops: [], tramStops: [] });
+
+/**
+ * The objects files (obj_<ix>_<iz>.bin: what the client draws of a chunk it does not simulate), with the sim tiles'
+ * download rules (ChunkFiles). They are small (median ≈ 0.4 KB, largest ≈ 9 KB), so they are decoded here, not in the worker. A chunk
+ * without an objects file has none of those objects: it resolves at once with empty lists, nothing is asked.
+ */
+export class ClientObjectSource extends ChunkFiles<{ ix: number; iz: number; objects: TileObjects }> {
+  constructor(read: (file: string, signal: AbortSignal) => Promise<ArrayBuffer>, dir: ChunkDirectory, now: () => number = () => performance.now(), timeoutMs = TILE_TIMEOUT_MS) {
+    super('objects file', (e) => e.obj!.file, read, dir, async (buf, file) => decodeObjTile(buf, file), now, timeoutMs);
+  }
+
+  async load(key: string): Promise<TileObjects> {
+    if (this.dir.entry(key)?.obj === null) return noObjects();
+    return (await this.fetch(key)).objects;
   }
 }
 
@@ -374,40 +426,21 @@ export function groundNotice(heldS: number, failing: ReadonlyMap<string, { retry
 }
 
 /**
- * `source` that first asks `take` for a tile somebody else fetched already (DrawTiles.take: a chunk drawn ahead of the
- * simulation), so that tile is downloaded and decoded once.
- */
-export function takingFirst(take: (key: string) => SimTile | undefined, source: TileSource): TileSource {
-  return {
-    load: (key) => { const t = take(key); return t ? Promise.resolve(t) : source.load(key); },
-    unusable: (key, err) => source.unusable?.(key, err),
-  };
-}
-
-/**
  * The simulation the client starts with: the version 3 manifest, then (WorldSim.create, active 'players') the sim tiles
  * needed around the manifest's spawn and `start` (a ?cam link), the ones wanted around them fetched ahead; nothing of
  * the whole world. The needed chunks are built in one go. A needed tile that fails is tried again after its backoff
  * (ClientTileSource), onRetry(text) saying when (the hold's notice); an error that names no chunk rejects.
- * fetchFile: WorldFiles.fetch. take: tiles fetched for drawing, taken before `source` downloads (takingFirst); `source`
- * is the raw download (the draw side fetches through it). now, sleep: the clock and the wait (tests).
+ * fetchFile: WorldFiles.fetch. now, sleep: the clock and the wait (tests).
  */
 export async function loadTiledSim(
   fetchFile: (name: string, init?: { signal?: AbortSignal }) => Promise<Response>, start: XZ | undefined, decode: DecodeTile,
-  opts: {
-    take?: (key: string) => SimTile | undefined; onRetry?: (text: string) => void;
-    now?: () => number; sleep?: (ms: number) => Promise<void>;
-  } = {},
+  opts: { onRetry?: (text: string) => void; now?: () => number; sleep?: (ms: number) => Promise<void> } = {},
 ): Promise<{ sim: WorldSim; manifest: WorldManifestV3; dir: ChunkDirectory; source: ClientTileSource }> {
   const now = opts.now ?? (() => performance.now());
   const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const manifest = parseManifestV3(await (await fetchFile(MANIFEST_FILE)).json());
   const dir = new ChunkDirectory(manifest.chunks);
-  const source = new ClientTileSource(async (f, signal) => {
-    const r = await fetchFile(f, { signal });
-    if (!r.ok) throw new Error(`HTTP ${r.status}`);
-    return r.arrayBuffer();
-  }, dir, decode, now);
+  const source = new ClientTileSource(fileReader(fetchFile), dir, decode, now);
   const retry = async (err: unknown): Promise<void> => {
     const keys = failedKeys(err);
     if (keys.size === 0) throw err;
@@ -418,8 +451,7 @@ export async function loadTiledSim(
     opts.onRetry?.(groundNotice(Infinity, new Map([...keys].map((k) => [k, { retryAt: now() + wait }])), now(), [...keys]));
     await sleep(wait);
   };
-  const take = opts.take;
-  const sim = await WorldSim.create({ manifest, source: take ? takingFirst(take, source) : source }, { active: 'players', streamCity: start ? [start] : [], retry });
+  const sim = await WorldSim.create({ manifest, source }, { active: 'players', streamCity: start ? [start] : [], retry });
   opts.onRetry?.('');
   return { sim, manifest, dir, source };
 }

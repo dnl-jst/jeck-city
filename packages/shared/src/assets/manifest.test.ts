@@ -6,8 +6,8 @@ const validV3 = (): WorldManifestV3 => ({
   origin: { e: 356198, n: 5647717 },
   chunkSize: 200,
   chunks: [
-    { key: '0_0', ix: 0, iz: 0, glb: { file: 'chunk_0_0.glb', bytes: 1234 }, sim: { file: 'sim_0_0.bin', bytes: 99 }, cars: 3, bikes: 0, lamps: 7 },
-    { key: '1_0', ix: 1, iz: 0, glb: null, sim: { file: 'sim_1_0.bin', bytes: 50 }, cars: 0, bikes: 2, lamps: 0 },
+    { key: '0_0', ix: 0, iz: 0, glb: { file: 'chunk_0_0.glb', bytes: 1234 }, sim: { file: 'sim_0_0.bin', bytes: 99 }, obj: { file: 'obj_0_0.bin', bytes: 12 }, cars: 3, bikes: 0, lamps: 7 },
+    { key: '1_0', ix: 1, iz: 0, glb: null, sim: { file: 'sim_1_0.bin', bytes: 50 }, obj: null, cars: 0, bikes: 2, lamps: 0 },
   ],
   spawn: { x: 1, y: 0.12, z: 2, heading: 3 },
   spawnBike: 1,
@@ -37,6 +37,9 @@ test('manifest v3 parse rejects bad versions, chunks, boundary and map tiles', (
   expect(() => parseManifestV3({ ...validV3(), version: 4 })).toThrow(/version/);
   const chunk = validV3().chunks[0]!;
   expect(() => parseManifestV3({ ...validV3(), chunks: [{ ...chunk, sim: null }] })).toThrow();
+  const { obj: _o, ...noObj } = chunk; // (stage 2's directory had no objects files: no backward compatibility)
+  expect(() => parseManifestV3({ ...validV3(), chunks: [noObj] })).toThrow(/chunks\[0\]\.obj/);
+  expect(() => parseManifestV3({ ...validV3(), chunks: [{ ...chunk, obj: { file: 'obj_0_0.bin' } }] })).toThrow(/obj/);
   expect(() => parseManifestV3({ ...validV3(), chunks: [{ ...chunk, cars: -1 }] })).toThrow();
   expect(() => parseManifestV3({ ...validV3(), chunks: [{ ...chunk, lamps: 1.5 }] })).toThrow();
   expect(() => parseManifestV3({ ...validV3(), chunks: [{ ...chunk, key: '1_1' }] })).toThrow();

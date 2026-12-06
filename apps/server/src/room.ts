@@ -1,9 +1,9 @@
 import { performance } from 'node:perf_hooks';
 import { CloseCode, Room, ServerError, type AuthContext, type Client, type RoomException, type RoomMethodName } from 'colyseus';
 import {
-  censorChat, CHARACTER_VARIANTS, CHAT_TEXTS, checkChat, checkName, decodeInputs, dedupeName, encodeSnapshot, fallOf, FixedStepper, Interest, MAX_MESSAGE_BYTES,
+  censorChat, CHARACTER_VARIANTS, CHAT_TEXTS, checkChat, checkName, decodeInputs, dedupeName, encodeSnapshot, FixedStepper, Interest, MAX_MESSAGE_BYTES,
   parseChatSend, parseStationId, PROTOCOL_VERSION, SAY_RANGE_M, SNAPSHOT_EVERY, snapshotFor, snapshotRound, TICK_HZ, WorldSim,
-  type ChatLineMsg, type PlayerId, type PlayerInput, type PropPose, type SimEvent, type SnapshotRound, type TiledWorldSource, type Weather,
+  type ChatLineMsg, type PlayerId, type PlayerInput, type SimEvent, type SnapshotRound, type TiledWorldSource, type Weather,
 } from '@nn/shared';
 import { ChatThrottle } from './chat';
 import type { Config } from './config';
@@ -12,13 +12,15 @@ import { TickStats, type Health } from './health';
 import { InputQueue } from './inputs';
 import { JoinLimiter } from './join-limit';
 import { ipHash, log } from './log';
-import { BikeSlowState, CarState, LampState, NippesState, PlayerState } from './state';
+import { memoryStats } from './memory';
+import { syncObjects } from './slow-sync';
+import { NippesState, PlayerState } from './state';
 import { SERVER_VERSION } from './version';
 
 /** Metres a player moves before the coarse map position in the slow state is rewritten. */
 const MAP_POS_STEP = 4;
 
-/** What the room is built from: the tile world (manifest and checked tile source), loaded whole when the room is created. */
+/** What the room is built from: the tile world (manifest and checked tile source). */
 export type RoomDeps = { cfg: Config; world: TiledWorldSource; worldHash: string };
 
 /** Close code for a client that broke the protocol (unknown or oversized message). */
@@ -29,13 +31,24 @@ const MAX_CATCH_UP = 3;
 const OVERRUN_WARN_MS = 10_000;
 /** Longest name string looked at; longer ones are rejected without normalising them. */
 const MAX_RAW_NAME = 100;
-/** Building the world gives the event loop a turn whenever it has run this long (ms): /healthz and signals answer during the load. */
+/** Building the world gives the event loop a turn whenever it has run this long (ms): /healthz and signals answer during the load (NN_ACTIVE=all). */
 const LOAD_SLICE_MS = 20;
+/**
+ * ms per tick for loading chunks nobody stands in yet (the want ring, a join or teleport target) and dropping those
+ * nobody is near: built a collision piece at a time (each ≤ 1 ms on world-s2), so a tick spends at most this plus one
+ * piece or one chunk's completion on it. The need ring of every player is loaded at once regardless (TiledWorld's Pace).
+ */
+export const LOAD_BUDGET_MS = 3;
+/**
+ * ms a join or dev teleport waits for the ground around its spot (NippesRoom.groundWaitMs). A tile that fails rejects the
+ * wait at once (retried later: 1, 3, then every 10 s); this only ends a read that never settles (a stalled disk or
+ * mount). Above the client's own tile timeout (20 s): a join slower than that is not worth waiting for.
+ */
+export const GROUND_WAIT_MS = 30_000;
 /** Messages per second before Colyseus drops a client: inputs come at 60 Hz, radio and pings rarely. */
 const MAX_MESSAGES_PER_S = 5 * TICK_HZ;
 
 const MODE = { walk: 0, drive: 1, down: 2, ride: 3, sit: 4 } as const;
-const ENGINE = { off: 0, starting: 1, running: 2 } as const;
 
 type Auth = { name: string; ipHash: string; variant: number };
 type Seat = {
@@ -63,10 +76,8 @@ const finite = (v: unknown): v is number => typeof v === 'number' && Number.isFi
 /** An untrusted character variant: an index into CHARACTER_VARIANTS, anything else is the first one. */
 const parseVariant = (v: unknown): number => (Number.isInteger(v) && (v as number) >= 0 && (v as number) < CHARACTER_VARIANTS.length ? (v as number) : 0);
 
-/** Copies a pose into a schema entry, touching only changed fields (unchanged fields cost nothing on the wire). */
-function setPose(e: Record<'x' | 'y' | 'z' | 'qx' | 'qy' | 'qz' | 'qw', number>, p: PropPose): void {
-  for (const k of ['x', 'y', 'z', 'qx', 'qy', 'qz', 'qw'] as const) if (e[k] !== p[k]) e[k] = p[k];
-}
+/** A join's or teleport's ground did not come within NippesRoom.groundWaitMs. */
+class GroundTimeout extends Error {}
 
 /**
  * The one room, 'nippes': the authoritative WorldSim at 60 Hz, one input queue per player, join checks
@@ -86,6 +97,12 @@ export abstract class NippesRoom extends Room<{ state: NippesState }> {
   private readonly stats = new TickStats();
   /** Sim events of the last SNAPSHOT_EVERY ticks, by tick % SNAPSHOT_EVERY: a client's snapshot gets all of them. */
   private readonly recentEvents: SimEvent[][] = Array.from({ length: SNAPSHOT_EVERY }, () => []);
+  /** Whether this wall-clock tick has run its paced loading (stepOnce: once per advance). */
+  private loaded = false;
+  /** Where a join or teleport waits for the ground (kept loaded with the players' surroundings until placed there). */
+  private readonly pending = new Set<{ x: number; z: number }>();
+  /** How long a join or teleport waits for its ground (GROUND_WAIT_MS; tests shorten it). */
+  groundWaitMs = GROUND_WAIT_MS;
 
   async onCreate(): Promise<void> {
     const { cfg, world } = this.deps;
@@ -95,10 +112,15 @@ export abstract class NippesRoom extends Room<{ state: NippesState }> {
     this.joins = new JoinLimiter(cfg.joinPerMin);
     this.setState(new NippesState());
     const t0 = performance.now();
-    // every tile now, none dropped later: the server simulates the whole city, as before the tiles
-    this.sim = await WorldSim.create(world, { active: 'all', sliceMs: LOAD_SLICE_MS });
+    // 'players': no tile now, the chunks come and go with the players (every tick, see stepOnce); 'all': every tile
+    // now, none dropped later (as before the server loaded by players)
+    this.sim = await WorldSim.create(world, { active: cfg.active, sliceMs: LOAD_SLICE_MS, startEmpty: true });
+    // (once per failure period: retries that fail again stay quiet; see TiledWorld.RETRY_MS)
+    this.sim.tiled.onFail = (key, err) => log('warn', 'tile failed', { key, error: String(err) });
+    this.sim.tiled.onRecover = (key) => log('info', 'tile loaded after failing', { key });
     log('info', 'world loaded', {
-      tiles: this.sim.tiled!.keys().length, loadMs: Math.round(performance.now() - t0), rssMb: Math.round(process.memoryUsage.rss() / 2 ** 20),
+      active: cfg.active, chunks: this.sim.tiled.dir.chunks.length, tiles: this.sim.tiled.keys().length,
+      loadMs: Math.round(performance.now() - t0), rssMb: Math.round(process.memoryUsage.rss() / 2 ** 20),
     });
 
     this.onMessageBytes('i', (client, bytes: Uint8Array) => {
@@ -163,16 +185,58 @@ export abstract class NippesRoom extends Room<{ state: NippesState }> {
   }
 
   async onJoin(client: Client, _options: unknown, auth: Auth): Promise<void> {
-    // the ground around the spawn first (a no-op while every tile is loaded); slot and figure after it, in one go.
-    // Join order unchanged holds for active 'all' only: with 'players' a real load can be pending here.
-    await this.sim.ensureAround([this.sim.spawn]);
+    // the ground around the spawn first (the ticks load it; at once while every tile is loaded); slot and figure after
+    // it, in one go. A client that went away meanwhile is removed again by Colyseus (onDrop after this resolves). Ground
+    // that does not come within groundWaitMs rejects the join (503).
+    const releases: (() => void)[] = [];
+    try {
+      releases.push(await this.holdGround(this.sim.spawn));
+      // and around the spot the figure will be put on (up to SPAWN_MAX_DIST from the spawn: its ring can need more)
+      let spot = this.sim.spawnSpot();
+      while (!this.sim.tiled.ready([spot])) {
+        releases.push(await this.holdGround(spot));
+        spot = this.sim.spawnSpot();
+      }
+      // (exactly the spot whose ring was awaited: placed there, not looked for again)
+      this.seatAt(client, auth, spot);
+    } catch (e) {
+      if (!(e instanceof GroundTimeout)) throw e;
+      log('warn', 'join rejected', { ipHash: auth.ipHash, reason: e.message });
+      // (the client shows its join error and tries again)
+      throw new ServerError(503, e.message);
+    } finally {
+      for (const r of releases) r();
+    }
+  }
+
+  /**
+   * Waits (through the ticks' loading) until the need ring around `p` is there; keeps it loaded until release() is called.
+   * Rejects (nothing kept) if a tile there fails, or with a GroundTimeout after groundWaitMs.
+   */
+  private async holdGround(p: { x: number; z: number }): Promise<() => void> {
+    const held = { x: p.x, z: p.z }, give = new AbortController(), ms = this.groundWaitMs;
+    const timer = setTimeout(() => give.abort(new GroundTimeout(`ground not loaded in time (${ms / 1000} s) at ${Math.round(p.x)}, ${Math.round(p.z)}`)), ms);
+    this.pending.add(held);
+    try {
+      await this.sim.readyAround([held], give.signal);
+    } catch (e) {
+      this.pending.delete(held);
+      throw e;
+    } finally {
+      clearTimeout(timer);
+    }
+    return () => this.pending.delete(held);
+  }
+
+  /** A slot, a figure at `spot` (WorldSim.spawnSpot, its ground loaded) and the seat for a client that joined. */
+  private seatAt(client: Client, auth: Auth, spot: { x: number; z: number }): void {
     const used = new Set([...this.seats.values()].map((s) => s.slot));
     let slot = 0;
     while (used.has(slot)) slot++;
     if (slot >= this.deps.cfg.maxPlayers) throw new ServerError(503, 'full');
     const name = dedupeName(auth.name, [...this.seats.values()].map((s) => s.name));
 
-    this.sim.addPlayer(slot);
+    this.sim.addPlayer(slot, spot);
     const lag = this.deps.cfg.fakeLag;
     const seat: Seat = {
       slot, name, ipHash: auth.ipHash, queue: new InputQueue(this.sim.player(slot).yaw), kicked: false, client,
@@ -190,19 +254,30 @@ export abstract class NippesRoom extends Room<{ state: NippesState }> {
   }
 
   /**
-   * devTeleport: the chunks around (x, z) first, then a fresh figure there. While every tile is loaded the ensure
-   * resolves at once, so the move lands before the next tick, as before (active 'all' only: with 'players' a real load
-   * can be pending). A seat gone or kicked meanwhile is not moved, nor one that asked for a later teleport; a spot
-   * without terrain (WorldSim.canPlace) is ignored, logged. Never rejects, and never leaves the seat without a figure.
+   * devTeleport: the chunks around (x, z) first (loaded by the ticks; at once while every tile is loaded), then a fresh
+   * figure there. A seat gone or kicked meanwhile is not moved, nor one that asked for a later teleport; a spot without
+   * terrain (WorldSim.canPlace, asked once the chunks are there) is ignored, logged. Never rejects, and never leaves the
+   * seat without a figure.
    */
   private async teleport(seat: Seat, x: number, z: number): Promise<void> {
     const n = ++seat.teleports;
+    let release: () => void;
     try {
-      await this.sim.ensureAround([{ x, z }]);
+      release = await this.holdGround({ x, z });
     } catch (e) {
+      // (a tile failed, or the ground did not come within groundWaitMs: the teleport is dropped)
       log('warn', 'teleport: tiles not loaded', { slot: seat.slot, error: String(e) });
       return;
     }
+    try {
+      this.moveTo(seat, n, x, z);
+    } finally {
+      release();
+    }
+  }
+
+  /** The teleport's move, once the ground at (x, z) is there (see teleport). */
+  private moveTo(seat: Seat, n: number, x: number, z: number): void {
     if (this.seats.get(seat.client.sessionId) !== seat || seat.kicked || seat.teleports !== n) return;
     // decided before the figure leaves (addPlayer there would throw, and the seat would be left without a player)
     if (!this.sim.canPlace(x, z)) {
@@ -294,13 +369,23 @@ export abstract class NippesRoom extends Room<{ state: NippesState }> {
 
   /**
    * /healthz: connected players, p95 tick time and dropped steps over the last 600 ticks, plus the totals since start
-   * (ticks run, steps dropped) and the process' resident memory.
+   * (ticks run, steps dropped), the process' resident memory and the loaded chunks.
    */
-  health(): Health & { ticks: number; droppedTotal: number; rssMb: number; version: string; worldHash: string } {
+  health(): Health & ReturnType<typeof memoryStats> & {
+    ticks: number; droppedTotal: number; rssMb: number; version: string; worldHash: string; chunks: number; needLoads: number; failing: number; held: number; stateCars: number; stateBikes: number; stateLamps: number;
+  } {
     return {
       version: SERVER_VERSION, worldHash: this.deps.worldHash,
       ...this.stats.health(this.seats.size), ticks: this.sim.tick, droppedTotal: this.droppedSteps,
       rssMb: Math.round(process.memoryUsage.rss() / 2 ** 20),
+      // loaded chunks; the chunks of a player's need ring that a tick had to load itself (0 while the want ring keeps
+      // ahead); chunks failing now (waiting for a retry); players held because their ring misses one
+      chunks: this.sim.tiled.keys().length, needLoads: this.sim.tiled.stats.needBuilds, failing: this.sim.tiled.failing(),
+      held: [...this.sim.players()].filter((id) => this.sim.isHeld(id)).length,
+      // the room state's object entries (displaced cars and bikes, lying lamps: what every client receives)
+      stateCars: this.state.cars.size, stateBikes: this.state.bikes.size, stateLamps: this.state.lamps.size,
+      // where the memory is: V8 heap, outside it, array buffers, Rapier's WebAssembly memory (only grows)
+      ...memoryStats(),
     };
   }
 
@@ -379,6 +464,7 @@ export abstract class NippesRoom extends Room<{ state: NippesState }> {
     this.lastTickMs = now;
     const step = this.stepper.step;
     const due = Number.isFinite(dt) && dt > 0 ? Math.floor((this.stepper.alpha * step + dt) / step + 1e-9) : 0;
+    this.loaded = false;
     const ran = this.stepper.advance(dt, () => this.stepOnce());
     const dropped = Math.max(0, due - ran);
     this.stats.drop(dropped);
@@ -397,6 +483,12 @@ export abstract class NippesRoom extends Room<{ state: NippesState }> {
     const inputs = new Map<PlayerId, PlayerInput>();
     for (const s of seats) inputs.set(s.slot, s.queue.next());
     const t0 = performance.now();
+    // the chunks around the players (their need rings now, the rest within the budget), joins' and teleports' targets:
+    // once per wall-clock tick, however many steps catch up in it (a late turn does not load three times)
+    if (!this.loaded) {
+      this.loaded = true;
+      this.sim.updateAround([...this.pending], LOAD_BUDGET_MS, true);
+    }
     const events = this.sim.step(inputs);
     const phase = this.sim.tick % SNAPSHOT_EVERY;
     this.recentEvents[phase] = events;
@@ -428,7 +520,10 @@ export abstract class NippesRoom extends Room<{ state: NippesState }> {
     return out;
   }
 
-  /** Mirrors players, moved or driven cars, moved or ridden bikes and lying lamps into the schema state. */
+  /**
+   * Mirrors players, moved or driven cars, moved or ridden bikes and lying lamps into the schema state (the objects:
+   * syncObjects, over the displaced and changed ones only).
+   */
   private syncState(): void {
     const { sim, state } = this;
     for (const seat of this.seats.values()) {
@@ -448,61 +543,7 @@ export abstract class NippesRoom extends Room<{ state: NippesState }> {
       }
     }
 
-    const cars = sim.cars;
-    // (the cars here: those of loaded chunks and the displaced ones; one that left goes from the state too)
-    for (const key of [...state.cars.keys()]) if (!cars.has(Number(key))) state.cars.delete(key);
-    for (const i of cars.ids()) {
-      const key = String(i);
-      const driver = cars.driverOf(i);
-      if (!cars.occupied(i) && !cars.isMoved(i)) {
-        if (state.cars.has(key)) state.cars.delete(key);
-        continue;
-      }
-      const v = cars.vehicle(i);
-      let e = state.cars.get(key);
-      const fresh = !e;
-      if (!e) state.cars.set(key, (e = new CarState()));
-      const ign = sim.ignition(i);
-      const d = driver ?? -1, engine = ENGINE[ign.state], lights = ign.lightLevel() > 0, radio = cars.radioOf(i) ?? '';
-      if (e.driver !== d) e.driver = d;
-      if (e.engine !== engine) e.engine = engine;
-      if (e.lights !== lights) e.lights = lights;
-      if (e.radio !== radio) e.radio = radio;
-      if (fresh || !v || v.chassis.isSleeping()) setPose(e, v ? v.pose() : cars.pose(i)!);
-    }
-
-    const bikes = sim.bikes, rolling = new Set(bikes.awake());
-    for (const key of [...state.bikes.keys()]) if (!bikes.has(Number(key))) state.bikes.delete(key);
-    for (const i of bikes.ids()) {
-      const key = String(i);
-      const rider = bikes.riderOf(i);
-      if (rider === null && !bikes.isMoved(i)) {
-        if (state.bikes.has(key)) state.bikes.delete(key);
-        continue;
-      }
-      let e = state.bikes.get(key);
-      const fresh = !e;
-      if (!e) state.bikes.set(key, (e = new BikeSlowState()));
-      const r = rider ?? -1;
-      if (e.rider !== r) e.rider = r;
-      if (fresh || (rider === null && !rolling.has(i))) {
-        const p = bikes.pose(i)!;
-        for (const k of ['x', 'y', 'z', 'heading'] as const) if (e[k] !== p[k]) e[k] = p[k];
-        const fall = fallOf(p);
-        if (e.fall !== fall) e.fall = fall;
-      }
-    }
-
-    const lying = new Set<string>();
-    for (const i of sim.lampsDown()) {
-      if (sim.lampState(i) !== 'lying') continue;
-      const key = String(i);
-      lying.add(key);
-      let e = state.lamps.get(key);
-      if (!e) state.lamps.set(key, (e = new LampState()));
-      setPose(e, sim.props.lampPose(i)!);
-    }
-    for (const key of [...state.lamps.keys()]) if (!lying.has(key)) state.lamps.delete(key);
+    syncObjects(sim, state);
   }
 }
 

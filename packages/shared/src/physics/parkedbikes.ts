@@ -1,9 +1,10 @@
 import type RAPIER from '@dimforge/rapier3d-compat';
-import type { TileObjects } from '../world/simtile';
+import { SortedIds, SpatialGrid } from '../world/grid';
+import type { TileObjects } from '../world/objtile';
 import { RiddenBike, bikeColliderRadius } from './bike';
 import { BIKE_SPECS, BIKE_TYPES, type BikeType } from './biketypes';
 import { TUNING } from './tuning';
-import { BIKE_GROUPS, CAR_GROUPS, PROP_GROUPS, staticWorldFilter, type PhysicsWorld } from './world';
+import { BIKE_GROUPS, CAR_GROUPS, PROP_GROUPS, removeBody, staticWorldFilter, type PhysicsWorld } from './world';
 
 /**
  * Ground under the wheels (y) and heading (forward = (sin h, cos h)). fall: lying on its left side (1, rider's left),
@@ -47,9 +48,13 @@ const yawOf = (q: { x: number; y: number; z: number; w: number }) => 2 * Math.at
 /** A bike counts as moved once it is this far (m) or this much turned (rad) from its manifest spot. */
 const MOVED_DIST = 0.05;
 const MOVED_ANGLE = (2 * Math.PI) / 180;
+/** Cell size (m) of the grid of bikes (as CarPool's, POOL_CELL). */
+const CELL = 32;
+/** The longest a parked bike's axis reaches from its centre (m): half the longest wheelbase plus the 0.3 m nearest() adds. */
+const MAX_HALF = Math.max(...Object.values(BIKE_SPECS).map((s) => s.wheelbase / 2 + 0.3));
 
 /** One bike: its last known pose, its home (manifest or tile), model, colour, rider; loaded: its chunk is loaded. */
-type Bike = { pose: BikePose; readonly home: BikePose; readonly type: BikeType; readonly color: number; rider: number | null; loaded: boolean };
+type Bike = { pose: BikePose; readonly home: BikePose; readonly type: BikeType; readonly color: number; rider: number | null; loaded: boolean; readonly seq: number };
 
 /**
  * Unridden bikes (approach B of the bike design): dynamic boxes that can only turn about the vertical axis, so the
@@ -87,17 +92,57 @@ export class ParkedBikes {
    * the fall arrives with the streamed or resting pose.
    */
   decideFalls = true;
+  /** The bikes here by stored pose. */
+  private readonly grid = new SpatialGrid<number>(CELL);
+  /** Body handle → bike, for isParkedBike. */
+  private readonly byHandle = new Map<number, number>();
+  /** Displaced bikes (ridden, followed, or moved or fallen: isMoved), as of the last flush. */
+  private readonly disp = new SortedIds();
+  /** Bikes whose displaced state may have changed since the last flush (pose, fall, rider or followed). */
+  private readonly dirty = new Set<number>();
+  /** Bikes flushed since the last takeChanged; kept only once takeChanged has been called (the client never does). */
+  private changed = new Set<number>();
+  private taking = false;
+  /** Bikes put into the pool so far. */
+  private puts = 0;
 
   /** An empty pool for a world of `count` bikes (ids 0 … count − 1), filled per chunk by addChunk. */
   constructor(private readonly pw: PhysicsWorld, count = 0) {
     this.count = count;
   }
 
+  /** Ids of the displaced bikes (ridden, followed, or moved or fallen: isMoved), ascending; see CarPool.displaced. */
+  displaced(): readonly number[] {
+    this.flush();
+    return this.disp.list;
+  }
+
+  /** As CarPool.takeChanged: the bikes whose displaced state, rider or pose may have changed since the last call. */
+  takeChanged(): number[] {
+    this.flush();
+    // (the first call: the displaced ones, all a mirror that starts empty must look at; changes are kept from now on)
+    const out = this.taking ? [...this.changed].sort((a, b) => a - b) : [...this.disp.list];
+    this.taking = true;
+    this.changed = new Set();
+    return out;
+  }
+
+  /** As CarPool.putCount. */
+  putCount(): number {
+    return this.puts;
+  }
+
+  /** As CarPool.putSince. */
+  putSince(id: number, mark: number): boolean {
+    const b = this.bikes.get(id);
+    return !!b && b.seq > mark;
+  }
+
   /** The bikes of a chunk's tile (final poses), as ids firstId …; a bike still here (displaced) keeps its state. */
   addChunk(firstId: number, bikes: TileObjects['bikes']): void {
     bikes.forEach((b, k) => {
       const had = this.bikes.get(firstId + k);
-      if (had) had.loaded = true;
+      if (had) had.loaded = true; // (displaced: its state is unchanged)
       else this.put(firstId + k, { x: b.x, y: b.y, z: b.z, heading: b.heading, fall: b.down ? 1 : 0 }, b.type, b.color);
     });
   }
@@ -164,12 +209,14 @@ export class ParkedBikes {
   /** Client prediction: someone else rides bike `id` (or nobody). Ignored for a bike not here. */
   setRider(id: number, who: number | null): void {
     const b = this.bikes.get(id);
-    if (b) b.rider = who;
+    if (!b) return;
+    b.rider = who;
+    this.dirty.add(id);
   }
 
-  /** Ids of the bikes someone rides, ascending. */
+  /** Ids of the bikes someone rides, ascending (all of them displaced). */
   riddenIds(): number[] {
-    return this.ids().filter((id) => this.bikes.get(id)!.rider !== null);
+    return this.displaced().filter((id) => this.bikes.get(id)!.rider !== null);
   }
 
   /** Ids with a physics body, ascending. */
@@ -187,11 +234,12 @@ export class ParkedBikes {
     this.updateProximity([{ x, z }]);
   }
 
-  /** updatePhysics for several foci (players): the distance to the nearest one counts. */
-  updateProximity(foci: readonly { x: number; z: number }[]): void {
+  /** updatePhysics for several foci (players): the distance to the nearest one counts, in 3-D for a focus with y. */
+  updateProximity(foci: readonly { x: number; z: number; y?: number }[]): void {
+    // in 3-D for a focus with a height (a helicopter 120 m up makes no bodies below it), else on the ground plane
     const dist = (p: BikePose): number => {
       let d = Infinity;
-      for (const f of foci) d = Math.min(d, Math.hypot(p.x - f.x, p.z - f.z));
+      for (const f of foci) d = Math.min(d, f.y === undefined ? Math.hypot(p.x - f.x, p.z - f.z) : Math.hypot(p.x - f.x, p.y - f.y, p.z - f.z));
       return d;
     };
     for (const [id, b] of [...this.bodies]) {
@@ -201,7 +249,10 @@ export class ParkedBikes {
         this.forgetIfHome(id);
       }
     }
-    for (const id of this.ids()) {
+    // (only bikes within parkedPhysicsNear of a focus can get a body: those from the grid, in id order)
+    const look = new Set<number>();
+    for (const f of foci) for (const id of this.grid.near(f.x, f.z, T.parkedPhysicsNear)) look.add(id);
+    for (const id of [...look].sort((a, b) => a - b)) {
       const b = this.bikes.get(id)!, p = b.pose;
       if (b.rider === null && !this.bodies.has(id) && dist(p) <= T.parkedPhysicsNear && this.hasGround(p.x, p.z)) this.create(id);
     }
@@ -267,6 +318,7 @@ export class ParkedBikes {
     const p = this.bikes.get(id)!.pose;
     if (fallOf(p) === fall) return;
     p.fall = fall;
+    this.dirty.add(id);
     const b = this.bodies.get(id);
     if (!b) return;
     this.pw.world.removeCollider(b.collider(0), false);
@@ -299,7 +351,8 @@ export class ParkedBikes {
 
   private nearest(p: { x: number; z: number }, maxDist: number, ridden: boolean): number | null {
     let best: number | null = null, bestD = maxDist;
-    for (const id of this.ids()) {
+    // (an axis point within maxDist has its centre within maxDist + MAX_HALF; the mm only guards rounding)
+    for (const id of this.grid.near(p.x, p.z, maxDist + MAX_HALF + 1e-3)) {
       const { pose: b, rider, type } = this.bikes.get(id)!;
       if ((rider !== null) !== ridden) continue;
       const half = BIKE_SPECS[type].wheelbase / 2 + 0.3;
@@ -326,6 +379,7 @@ export class ParkedBikes {
     this.followed.delete(id);
     bike.rider = who;
     p.fall = 0; // getting on picks a lying bike up
+    this.dirty.add(id);
     return new RiddenBike(this.pw, bike.type, { x: p.x, y, z: p.z, heading: p.heading });
   }
 
@@ -334,7 +388,7 @@ export class ParkedBikes {
     const s = bike.state();
     bike.dispose();
     const it = this.bikes.get(id)!;
-    it.pose = { x: s.x, y: s.y, z: s.z, heading: s.heading, fall: 0 };
+    this.store(id, { x: s.x, y: s.y, z: s.z, heading: s.heading, fall: 0 });
     it.rider = null;
     const b = this.create(id);
     const v = { x: Math.sin(s.heading) * s.speed, y: 0, z: Math.cos(s.heading) * s.speed };
@@ -351,7 +405,7 @@ export class ParkedBikes {
     const it = this.bikes.get(id);
     if (!it) return;
     this.setFall(id, fallOf(pose));
-    it.pose = { ...pose };
+    this.store(id, { ...pose });
     let b = this.bodies.get(id);
     if (!b) b = this.create(id);
     const t = { x: pose.x, y: pose.y + BOX_HALF_Y + 0.005, z: pose.z }, q = yawQuat(pose.heading);
@@ -371,11 +425,12 @@ export class ParkedBikes {
    */
   release(id: number, pose: BikePose): void {
     if (!this.followed.delete(id)) return;
+    this.dirty.add(id);
     const b = this.bodies.get(id)!;
     if (!this.hasGround(pose.x, pose.z)) {
       this.removeBody(id, b);
       this.setFall(id, fallOf(pose));
-      this.bikes.get(id)!.pose = { ...pose };
+      this.store(id, { ...pose });
       this.forgetIfHome(id);
       return;
     }
@@ -397,7 +452,7 @@ export class ParkedBikes {
   /** Bike `id` on `pose`, its body (if any) there at rest and asleep. */
   private rest(id: number, pose: BikePose): void {
     this.setFall(id, fallOf(pose));
-    this.bikes.get(id)!.pose = { ...pose };
+    this.store(id, { ...pose });
     this.lastVel.delete(id);
     this.shoved.delete(id);
     const b = this.bodies.get(id);
@@ -438,7 +493,7 @@ export class ParkedBikes {
   reset(id: number): void {
     const it = this.bikes.get(id);
     if (!it || it.rider !== null || this.followed.has(id)) return;
-    it.pose = { ...it.home };
+    this.store(id, { ...it.home });
     const b = this.bodies.get(id);
     if (b) this.removeBody(id, b);
     if (this.forgetIfHome(id)) return;
@@ -473,9 +528,7 @@ export class ParkedBikes {
 
   private isParkedBike(c: RAPIER.Collider): boolean {
     const b = c.parent();
-    if (!b) return false;
-    for (const body of this.bodies.values()) if (body.handle === b.handle) return true;
-    return false;
+    return !!b && this.byHandle.has(b.handle);
   }
 
   private surface(x: number, z: number, fromY: number): number | null {
@@ -483,7 +536,8 @@ export class ParkedBikes {
   }
 
   private removeBody(id: number, b: RAPIER.RigidBody): void {
-    this.pw.world.removeRigidBody(b);
+    this.byHandle.delete(b.handle);
+    removeBody(this.pw, b);
     this.bodies.delete(id);
     this.lastVel.delete(id);
     this.shoved.delete(id);
@@ -519,17 +573,38 @@ export class ParkedBikes {
     );
     world.createCollider(this.collider(id), b);
     this.bodies.set(id, b);
+    this.byHandle.set(b.handle, id);
     return b;
   }
 
   private read(id: number, b: RAPIER.RigidBody): void {
     const t = b.translation(), it = this.bikes.get(id)!;
-    it.pose = { x: t.x, y: t.y - BOX_HALF_Y, z: t.z, heading: yawOf(b.rotation()), fall: fallOf(it.pose) };
+    this.store(id, { x: t.x, y: t.y - BOX_HALF_Y, z: t.z, heading: yawOf(b.rotation()), fall: fallOf(it.pose) });
   }
 
+  /** (A new bike stands at home, free: not displaced, so nothing to flush.) */
   private put(id: number, home: BikePose, type: number, color: number): void {
-    this.bikes.set(id, { pose: { ...home }, home, type: BIKE_TYPES[type]!, color, rider: null, loaded: true });
+    this.bikes.set(id, { pose: { ...home }, home, type: BIKE_TYPES[type]!, color, rider: null, loaded: true, seq: ++this.puts });
+    this.grid.set(id, home.x, home.z);
     this.sorted = null;
+  }
+
+  /** Bike `id`'s stored pose becomes p (a new object). */
+  private store(id: number, p: BikePose): void {
+    this.bikes.get(id)!.pose = p;
+    this.grid.set(id, p.x, p.z);
+    this.dirty.add(id);
+  }
+
+  /** Brings the displaced set up to date for the bikes that may have changed. */
+  private flush(): void {
+    for (const id of this.dirty) {
+      const b = this.bikes.get(id);
+      if (b && (b.rider !== null || this.followed.has(id) || this.isMoved(id))) this.disp.add(id);
+      else this.disp.delete(id);
+      if (this.taking) this.changed.add(id);
+    }
+    this.dirty.clear();
   }
 
   /** Bike `id`, its chunk not loaded and nothing displacing it (ridden, followed, moved), is dropped with its body. */
@@ -539,6 +614,8 @@ export class ParkedBikes {
     const body = this.bodies.get(id);
     if (body) this.removeBody(id, body);
     this.bikes.delete(id);
+    this.grid.delete(id);
+    this.dirty.add(id);
     this.sorted = null;
     return true;
   }
@@ -556,31 +633,35 @@ export function surfaceBelow(pw: PhysicsWorld, x: number, z: number, fromY: numb
 
 /** Bike rack hoops as fixed street furniture (one collider per hoop), per loaded chunk (addChunk, removeChunk). */
 export class BikeRacks {
-  private readonly body: RAPIER.RigidBody;
-  /** Hoop colliders per chunk key. */
-  private readonly chunks = new Map<string, RAPIER.Collider[]>();
+  /**
+   * Per chunk key: the fixed body its hoops belong to (none for a chunk without racks). One body per chunk: in rapier
+   * 0.21 adding or removing a collider on a fixed body wakes every body resting on that body's other colliders, so a
+   * body shared by all chunks would wake every resting bike on each chunk load or unload anywhere.
+   */
+  private readonly chunks = new Map<string, RAPIER.RigidBody | null>();
 
-  constructor(private readonly pw: PhysicsWorld) {
-    this.body = pw.world.createRigidBody(pw.rapier.RigidBodyDesc.fixed());
-  }
+  constructor(private readonly pw: PhysicsWorld) {}
 
   /** The racks of chunk `key`'s tile (y: the ground under each). Throws if the chunk has them already. */
   addChunk(key: string, racks: TileObjects['racks']): void {
     if (this.chunks.has(key)) throw new Error(`bike racks: chunk ${key} is already loaded`);
-    this.chunks.set(key, racks.map((r) => this.hoop(r, r.y)));
+    const body = racks.length > 0 ? this.pw.world.createRigidBody(this.pw.rapier.RigidBodyDesc.fixed()) : null;
+    this.chunks.set(key, body); // before the hoops: if one throws, removeChunk still takes the body and those made
+    for (const r of racks) this.hoop(r, r.y, body!);
   }
 
-  /** Removes chunk `key`'s racks (no-op if it has none). */
+  /** Removes chunk `key`'s racks (no-op if it has none): its body, and its hoops with it. */
   removeChunk(key: string): void {
-    for (const c of this.chunks.get(key) ?? []) this.pw.world.removeCollider(c, false);
+    const body = this.chunks.get(key);
+    if (body) removeBody(this.pw, body);
     this.chunks.delete(key);
   }
 
-  private hoop(r: { x: number; z: number; heading: number; kind: number }, y: number): RAPIER.Collider {
+  private hoop(r: { x: number; z: number; heading: number; kind: number }, y: number, body: RAPIER.RigidBody): RAPIER.Collider {
     const [hx, hy, hz] = RACK_HALF[r.kind === 1 ? 1 : 0];
     return this.pw.world.createCollider(
       this.pw.rapier.ColliderDesc.cuboid(hx, hy, hz).setTranslation(r.x, y + hy, r.z).setRotation(yawQuat(r.heading)).setCollisionGroups(PROP_GROUPS),
-      this.body,
+      body,
     );
   }
 }

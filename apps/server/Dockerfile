@@ -6,7 +6,8 @@
 # WORLD_FILES=full (default): the image serves the whole world under /world/ itself.
 # WORLD_FILES=server: the image keeps only the files the server loads (isServerWorldFile in @nn/shared: index.json, the
 #   version 3 manifest, the sim tiles); browsers load
-#   the world from object storage (WORLD_URL, published with `npm run world:publish`). Much smaller image.
+#   the world from object storage (WORLD_URL; built into it with `npm run pipeline -- --bucket`, as the GitHub Action
+#   does, or an existing world published with `npm run world:publish`). Much smaller image.
 #   docker build -f apps/server/Dockerfile --build-arg WORLD_FILES=server -t nippes-nights .
 
 # ---- build: client bundle (with the world), pre-compressed ----

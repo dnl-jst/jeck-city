@@ -2,13 +2,15 @@ import { CHUNK_SIZE } from '../assets/manifest';
 
 /**
  * One chunk of the world (manifest version 3): chunk (ix, iz) covers x ∈ [ix·200, ix·200+200), z likewise.
- * glb: the rendered chunk (null when there is nothing to draw); sim: its sim tile (world/simtile.ts);
- * cars/bikes/lamps: how many parked cars, bikes and lamps the tile holds (they define the ids, see ChunkDirectory).
+ * glb: the rendered chunk (null when there is nothing to draw); sim: its sim tile (world/simtile.ts); obj: its objects
+ * file (world/objtile.ts: what the client draws from tile data, for a chunk it draws but does not simulate; null when
+ * the chunk has none of those objects); cars/bikes/lamps: how many parked cars, bikes and lamps the tile holds (they define the ids, see ChunkDirectory).
  */
 export type ChunkEntry = {
   key: string; ix: number; iz: number;
   glb: { file: string; bytes: number } | null;
   sim: { file: string; bytes: number };
+  obj: { file: string; bytes: number } | null;
   cars: number; bikes: number; lamps: number;
 };
 

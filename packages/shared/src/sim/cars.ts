@@ -1,9 +1,10 @@
 import { carTypeOf, type CarType } from '../physics/cartypes';
 import { CAR_SEATS } from '../physics/carseats';
 import { Vehicle, VEHICLE_REST_Y } from '../physics/vehicle';
-import type { PhysicsWorld } from '../physics/world';
+import { watchBodies, type PhysicsWorld } from '../physics/world';
 import type { StationId } from '../net/constants';
-import type { TileObjects } from '../world/simtile';
+import { SortedIds, SpatialGrid } from '../world/grid';
+import type { TileObjects } from '../world/objtile';
 import { headingOf, type CarPose } from './rules';
 
 /** A parked car gets a physics body within this distance (m) of any focus. */
@@ -14,6 +15,8 @@ export const CAR_PHYSICS_FAR = 200;
 /** A car counts as moved once it is this far (m) or this much rotated (rad) from its manifest spot. */
 const MOVED_DIST = 0.05;
 const MOVED_ANGLE = (2 * Math.PI) / 180;
+/** Cell size (m) of the pools' spatial grids: a 150 m query looks at 11 × 11 cells, a 3 m one at 1–4. */
+export const POOL_CELL = 32;
 
 /** Slot number of a player (0..MAX_PLAYERS − 1). */
 export type PlayerId = number;
@@ -26,6 +29,8 @@ export type PlayerId = number;
 type Car = {
   pose: CarPose; readonly home: CarPose; readonly type: CarType; readonly color: number;
   driver: PlayerId | null; readonly riders: (PlayerId | null)[]; radio: StationId | null; loaded: boolean;
+  /** Its number among the cars put into the pool so far (see putSince). */
+  readonly seq: number;
 };
 
 /**
@@ -45,17 +50,73 @@ export class CarPool {
   private readonly vehicles = new Map<number, Vehicle>();
   /** Cars placed kinematically on a streamed pose (client prediction, see follow). */
   private readonly followed = new Set<number>();
+  /** The cars here by stored pose (pose(i)). */
+  private readonly grid = new SpatialGrid<number>(POOL_CELL);
+  /** Chassis handle → car, for the bodies' watcher. */
+  private readonly byHandle = new Map<number, number>();
+  /** Displaced cars (occupied, followed or moved), as of the last flush. */
+  private readonly disp = new SortedIds();
+  /** Cars whose displaced state may have changed since the last flush (their pose, body, occupants or followed). */
+  private readonly dirty = new Set<number>();
+  /** Cars flushed since the last takeChanged; kept only once takeChanged has been called (the client never does). */
+  private changed = new Set<number>();
+  private taking = false;
+  /** Cars whose body was awake (or followed) at the last sync: one that fell asleep in a step moved in it. */
+  private lastAwake = new Set<number>();
+  /** Cars put into the pool so far. */
+  private puts = 0;
 
   /** An empty pool for a world of `count` cars (ids 0 … count − 1), filled per chunk by addChunk. */
   constructor(private readonly pw: PhysicsWorld, count = 0) {
     this.count = count;
+    // a chassis moved, woken or retyped from outside (a test, a replay's restore): its moved state is asked again
+    watchBodies(pw.world, { touched: (h) => { const i = this.byHandle.get(h); if (i !== undefined) this.dirty.add(i); } });
+  }
+
+  /**
+   * Ids of the displaced cars (occupied, followed, or moved from home: isMoved), ascending; kept as they change, not
+   * found by a pass. The array changes in place: copy it to go over it while changing cars.
+   */
+  displaced(): readonly number[] {
+    this.flush();
+    return this.disp.list;
+  }
+
+  /**
+   * Ids, ascending, of the cars whose displaced state, occupants or pose may have changed since the last call (also
+   * cars that left the pool): what a mirror of the displaced cars (the room's slow state) must look at again besides
+   * the ones it holds. One consumer per pool.
+   */
+  takeChanged(): number[] {
+    this.flush();
+    // (the first call: the displaced ones, all a mirror that starts empty must look at; changes are kept from now on)
+    const out = this.taking ? [...this.changed].sort((a, b) => a - b) : [...this.disp.list];
+    this.taking = true;
+    this.changed = new Set();
+    return out;
+  }
+
+  /** Ids of the cars here whose stored pose is within r of (x, z), ascending. */
+  near(x: number, z: number, r: number): number[] {
+    return this.grid.near(x, z, r);
+  }
+
+  /** How many cars have been put into the pool so far (a mark for putSince). */
+  putCount(): number {
+    return this.puts;
+  }
+
+  /** Whether car i (here) was put into the pool after putCount() returned `mark` (its chunk loaded, or adopted, since). */
+  putSince(i: number, mark: number): boolean {
+    const c = this.cars.get(i);
+    return !!c && c.seq > mark;
   }
 
   /** The cars of a chunk's tile (final poses), as ids firstId …; a car still here (displaced) keeps its state. */
   addChunk(firstId: number, parked: TileObjects['parked']): void {
     parked.forEach((c, k) => {
       const had = this.cars.get(firstId + k);
-      if (had) had.loaded = true;
+      if (had) had.loaded = true; // (displaced: its state is unchanged)
       else this.put(firstId + k, { x: c.x, y: c.y, z: c.z, qx: c.qx, qy: c.qy, qz: c.qz, qw: c.qw }, c.type, c.color);
     });
   }
@@ -90,9 +151,8 @@ export class CarPool {
       if (this.occupied(id) || this.followed.has(id)) continue;
       const p = v.pose();
       if (!gone(p.x, p.z)) continue;
-      this.cars.get(id)!.pose = p;
-      v.dispose();
-      this.vehicles.delete(id);
+      this.store(id, p);
+      this.dropVehicle(id);
       this.forgetIfHome(id);
     }
   }
@@ -129,7 +189,9 @@ export class CarPool {
   /** Client prediction: someone else drives car i (or nobody). Ignored for a car not here. */
   setDriver(i: number, d: PlayerId | null): void {
     const c = this.cars.get(i);
-    if (c) c.driver = d;
+    if (!c) return;
+    c.driver = d;
+    this.dirty.add(i);
   }
 
   /** Who sits on each seat of car i besides the driver (index = seat; seat 0 stays null); empty if it is not here. */
@@ -162,13 +224,17 @@ export class CarPool {
   /** Player `id` sits down on passenger seat `seat` (≥ 1) of car i: the car is left as it is. */
   sit(i: number, seat: number, id: PlayerId): void {
     const c = this.cars.get(i);
-    if (c) c.riders[seat] = id;
+    if (!c) return;
+    c.riders[seat] = id;
+    this.dirty.add(i);
   }
 
   /** The passenger on `seat` of car i gets out. */
   stand(i: number, seat: number): void {
     const c = this.cars.get(i);
-    if (c) c.riders[seat] = null;
+    if (!c) return;
+    c.riders[seat] = null;
+    this.dirty.add(i);
   }
 
   /** The physics car of car i, or null while it has none. */
@@ -178,19 +244,22 @@ export class CarPool {
 
   /**
    * Creates physics cars within CAR_PHYSICS_NEAR of any focus (where there is ground) and disposes driverless ones
-   * beyond CAR_PHYSICS_FAR of all foci (keeping their pose). Goes over the cars here, in id order.
+   * beyond CAR_PHYSICS_FAR of all foci (keeping their pose). Goes, in id order, over the cars within CAR_PHYSICS_NEAR of
+   * a focus (the grid) and those with a body: the only ones a pass over every car would change, in the same order.
+   * The distance is 3-D for a focus with a height (a helicopter 120 m up makes no bodies below it), else horizontal.
    */
-  updateProximity(foci: readonly { x: number; z: number }[]): void {
-    for (const i of this.ids()) {
+  updateProximity(foci: readonly { x: number; z: number; y?: number }[]): void {
+    const look = new Set(this.vehicles.keys());
+    for (const f of foci) for (const i of this.grid.near(f.x, f.z, CAR_PHYSICS_NEAR)) look.add(i);
+    for (const i of [...look].sort((a, b) => a - b)) {
       const s = this.cars.get(i)!.pose;
       let d = Infinity;
-      for (const f of foci) d = Math.min(d, Math.hypot(s.x - f.x, s.z - f.z));
+      for (const f of foci) d = Math.min(d, f.y === undefined ? Math.hypot(s.x - f.x, s.z - f.z) : Math.hypot(s.x - f.x, s.y - f.y, s.z - f.z));
       const v = this.vehicles.get(i);
-      if (!v && d <= CAR_PHYSICS_NEAR && this.hasGround(s.x, s.z)) this.vehicles.set(i, this.spawn(i));
+      if (!v && d <= CAR_PHYSICS_NEAR && this.hasGround(s.x, s.z)) this.addVehicle(i, this.spawn(i));
       else if (v && d > CAR_PHYSICS_FAR && !this.occupied(i) && !this.followed.has(i)) {
-        this.cars.get(i)!.pose = v.pose();
-        v.dispose();
-        this.vehicles.delete(i);
+        this.store(i, v.pose());
+        this.dropVehicle(i);
         this.forgetIfHome(i);
       }
     }
@@ -207,7 +276,14 @@ export class CarPool {
 
   /** Copies the poses of awake (pushed, driven or followed) physics cars into their state. */
   sync(): void {
-    for (const [i, v] of this.vehicles) if (!v.chassis.isSleeping() || this.followed.has(i)) this.cars.get(i)!.pose = v.pose();
+    const awake = new Set<number>();
+    for (const [i, v] of this.vehicles) {
+      if (!v.chassis.isSleeping() || this.followed.has(i)) {
+        this.store(i, v.pose());
+        awake.add(i);
+      } else if (this.lastAwake.has(i)) this.dirty.add(i); // fell asleep in this step: its body moved in it
+    }
+    this.lastAwake = awake;
   }
 
   /**
@@ -220,13 +296,14 @@ export class CarPool {
     if (!c) return;
     let v = this.vehicles.get(i);
     if (!v) {
-      c.pose = { ...pose };
-      this.vehicles.set(i, (v = this.spawn(i)));
+      this.store(i, { ...pose });
+      this.addVehicle(i, (v = this.spawn(i)));
     }
     const b = v.chassis;
     const t = { x: pose.x, y: pose.y, z: pose.z }, q = { x: pose.qx, y: pose.qy, z: pose.qz, w: pose.qw };
     if (!this.followed.has(i)) {
       this.followed.add(i);
+      this.dirty.add(i);
       b.setBodyType(this.pw.rapier.RigidBodyType.KinematicPositionBased, true);
       b.setTranslation(t, true);
       b.setRotation(q, true);
@@ -242,10 +319,10 @@ export class CarPool {
    */
   release(i: number, pose: CarPose): void {
     if (!this.followed.delete(i)) return;
+    this.dirty.add(i);
     if (!this.hasGround(pose.x, pose.z)) {
-      this.vehicles.get(i)!.dispose();
-      this.vehicles.delete(i);
-      this.cars.get(i)!.pose = { ...pose };
+      this.dropVehicle(i);
+      this.store(i, { ...pose });
       this.forgetIfHome(i);
       return;
     }
@@ -256,7 +333,7 @@ export class CarPool {
     b.setLinvel({ x: 0, y: 0, z: 0 }, false);
     b.setAngvel({ x: 0, y: 0, z: 0 }, false);
     b.sleep();
-    this.cars.get(i)!.pose = { ...pose };
+    this.store(i, { ...pose });
   }
 
   /**
@@ -276,7 +353,7 @@ export class CarPool {
       b.setAngvel({ x: 0, y: 0, z: 0 }, false);
       b.sleep();
     }
-    c.pose = { ...pose };
+    this.store(i, { ...pose });
     this.forgetIfHome(i);
   }
 
@@ -291,10 +368,9 @@ export class CarPool {
     return this.followed;
   }
 
-  /** The cars here, for nearestEnterableCar. */
-  candidates(): { id: number; x: number; z: number; full: boolean }[] {
-    // (full: no seat left)
-    return this.ids().map((id) => {
+  /** The cars within r of `at` (stored poses), ascending, for nearestEnterableCar (full: no seat left). */
+  candidates(at: { x: number; z: number }, r: number): { id: number; x: number; z: number; full: boolean }[] {
+    return this.grid.near(at.x, at.z, r).map((id) => {
       const s = this.cars.get(id)!.pose;
       return { id, x: s.x, z: s.z, full: this.taken(id).every((t) => t) };
     });
@@ -305,13 +381,14 @@ export class CarPool {
     const c = this.cars.get(i);
     if (!c) throw new Error(`car pool: no car ${i} here`);
     let v = this.vehicles.get(i);
-    if (!v) this.vehicles.set(i, (v = this.spawn(i)));
+    if (!v) this.addVehicle(i, (v = this.spawn(i)));
     if (this.followed.has(i)) {
       // a streamed stand-in becomes the own (dynamic) car where it stands
       this.followed.delete(i);
       v.chassis.setBodyType(this.pw.rapier.RigidBodyType.Dynamic, true);
     }
     c.driver = id;
+    this.dirty.add(i);
     v.setOccupied(true);
     return v;
   }
@@ -322,7 +399,7 @@ export class CarPool {
     if (!c || c.driver === null) return;
     const v = this.vehicles.get(i)!;
     v.setOccupied(false);
-    c.pose = v.pose();
+    this.store(i, v.pose());
     c.driver = null;
     c.radio = null;
   }
@@ -346,14 +423,11 @@ export class CarPool {
   reset(i: number): void {
     const c = this.cars.get(i);
     if (!c || this.occupied(i) || this.followed.has(i)) return;
-    c.pose = { ...c.home };
+    this.store(i, { ...c.home });
     const v = this.vehicles.get(i);
-    if (v) {
-      v.dispose();
-      this.vehicles.delete(i);
-    }
+    if (v) this.dropVehicle(i);
     if (this.forgetIfHome(i)) return;
-    if (v) this.vehicles.set(i, this.spawn(i));
+    if (v) this.addVehicle(i, this.spawn(i));
   }
 
   /** Indices of the physics cars whose chassis is awake. */
@@ -375,19 +449,55 @@ export class CarPool {
     return this.vehicles.size;
   }
 
+  /** (A new car stands at home, free: not displaced, so nothing to flush.) */
   private put(id: number, home: CarPose, type: number | undefined, color: number): void {
     const t = carTypeOf(type);
-    this.cars.set(id, { pose: { ...home }, home, type: t, color, driver: null, riders: CAR_SEATS[t].seats.map(() => null), radio: null, loaded: true });
+    this.cars.set(id, { pose: { ...home }, home, type: t, color, driver: null, riders: CAR_SEATS[t].seats.map(() => null), radio: null, loaded: true, seq: ++this.puts });
+    this.grid.set(id, home.x, home.z);
     this.sorted = null;
+  }
+
+  /** Car i's stored pose becomes p (a new object). */
+  private store(i: number, p: CarPose): void {
+    this.cars.get(i)!.pose = p;
+    this.grid.set(i, p.x, p.z);
+    this.dirty.add(i);
+  }
+
+  private addVehicle(i: number, v: Vehicle): void {
+    this.vehicles.set(i, v);
+    this.byHandle.set(v.chassis.handle, i);
+    this.dirty.add(i);
+  }
+
+  /** Disposes car i's physics car. */
+  private dropVehicle(i: number): void {
+    const v = this.vehicles.get(i)!;
+    this.byHandle.delete(v.chassis.handle);
+    v.dispose();
+    this.vehicles.delete(i);
+    this.lastAwake.delete(i);
+    this.dirty.add(i);
+  }
+
+  /** Brings the displaced set up to date for the cars that may have changed. */
+  private flush(): void {
+    for (const i of this.dirty) {
+      if (this.cars.has(i) && (this.occupied(i) || this.followed.has(i) || this.isMoved(i))) this.disp.add(i);
+      else this.disp.delete(i);
+      if (this.taking) this.changed.add(i);
+    }
+    this.dirty.clear();
   }
 
   /** Car i, its chunk not loaded and nothing displacing it (occupied, followed, moved), is dropped with its body. */
   private forgetIfHome(i: number): boolean {
     const c = this.cars.get(i);
     if (!c || c.loaded || this.occupied(i) || this.followed.has(i) || this.isMoved(i)) return false;
-    this.vehicles.get(i)?.dispose();
-    this.vehicles.delete(i);
+    if (this.vehicles.has(i)) this.dropVehicle(i);
     this.cars.delete(i);
+    this.grid.delete(i);
+    this.dirty.add(i);
     this.sorted = null;
     return true;
   }

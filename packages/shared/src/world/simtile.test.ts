@@ -2,7 +2,8 @@ import { expect, test } from 'vitest';
 import { decodeTerrain, encodeTerrain, type TerrainGrid } from '../assets/terrain';
 import { BIKE_TYPES } from '../physics/biketypes';
 import { CAR_TYPES } from '../physics/cartypes';
-import { decodeSimTile, encodeSimTile, quantizeTileObjects, SIM_TILE_VERSION, simTileFile, TERRAIN_RING, type SimTile, type TileObjects } from './simtile';
+import { quantizeTileObjects, type TileObjects } from './objtile';
+import { decodeSimTile, encodeSimTile, SIM_TILE_VERSION, simTileFile, TERRAIN_RING, type SimTile } from './simtile';
 
 /** Deterministic PRNG (mulberry32). */
 function rng(seed: number): () => number {
@@ -55,14 +56,14 @@ const full = (): { tile: SimTile; base: number } => {
 };
 
 test('constants and file names', () => {
-  expect(SIM_TILE_VERSION).toBe(1);
+  expect(SIM_TILE_VERSION).toBe(2);
   expect(TERRAIN_RING).toBe(8);
   expect(simTileFile(3, -2)).toBe('sim_3_-2.bin');
 });
 
 test('round trip of a tile with all sections', () => {
-  const { tile, base } = full();
-  const back = decodeSimTile(encodeSimTile(tile, base));
+  const { tile } = full();
+  const back = decodeSimTile(encodeSimTile(tile));
   expect(back).toEqual(tile);
   expect(back.terrain.heights).toEqual(tile.terrain.heights);
   expect(back.vertices).toEqual(tile.vertices);
@@ -73,13 +74,13 @@ test('round trip of a tile with all sections', () => {
 
 test('round trip of a tile with empty sections (and no terrain cells)', () => {
   const tile: SimTile = { ix: 0, iz: 0, terrain: { x0: 0, z0: 0, cols: 0, rows: 0, datum: 0, heights: new Float32Array(0) }, pieces: [], vertices: new Float32Array(0), objects: empty() };
-  expect(decodeSimTile(encodeSimTile(tile, 0))).toEqual(tile);
+  expect(decodeSimTile(encodeSimTile(tile))).toEqual(tile);
 });
 
 test('clipped terrain at the world edge keeps x0, z0, cols, rows and datum', () => {
   const { tile, base } = full();
   tile.terrain = terrainFromCm(105, 30, base, (i) => i, 1000, 412);
-  const back = decodeSimTile(encodeSimTile(tile, base)).terrain;
+  const back = decodeSimTile(encodeSimTile(tile)).terrain;
   expect([back.x0, back.z0, back.cols, back.rows, back.datum]).toEqual([1000, 412, 105, 30, 47.3]);
   expect(back.heights).toEqual(tile.terrain.heights);
 });
@@ -100,7 +101,7 @@ test('decoded terrain is bit-identical to decodeTerrain of the same cells', () =
     const sub = new Float32Array(217 * 217);
     for (let rr = 0; rr < 217; rr++) for (let c = 0; c < 217; c++) sub[rr * 217 + c] = world.heights[rr * cols + c]!;
     const tile: SimTile = { ix: 0, iz: 0, terrain: { x0: -8, z0: -8, cols: 217, rows: 217, datum: 47.3, heights: sub }, pieces: [], vertices: new Float32Array(0), objects: empty() };
-    const back = decodeSimTile(encodeSimTile(tile, base)).terrain.heights;
+    const back = decodeSimTile(encodeSimTile(tile)).terrain.heights;
     expect(new Uint32Array(back.buffer)).toEqual(new Uint32Array(sub.buffer));
   }
 });
@@ -110,19 +111,62 @@ test('a terrain file (encodeTerrain) of the same grid decodes like the tile', ()
   const g = terrainFromCm(17, 9, base, (i) => (i * 7919) % 65536, -8, -8);
   const tb = encodeTerrain(g); // floors its own base to the minimum: same base when the minimum cell is 0 cm
   const tile: SimTile = { ix: 0, iz: 0, terrain: g, pieces: [], vertices: new Float32Array(0), objects: empty() };
-  expect(decodeSimTile(encodeSimTile(tile, base)).terrain.heights).toEqual(decodeTerrain(tb).heights);
+  expect(decodeSimTile(encodeSimTile(tile)).terrain.heights).toEqual(decodeTerrain(tb).heights);
 });
 
-test('encode rejects heights below base or over 655.35 m above it', () => {
+test('encode rejects a tile whose heights span more than 655.35 m, naming the tile', () => {
   const { tile } = full();
-  expect(() => encodeSimTile(tile, 50)).toThrow(/sim_1_-1\.bin/);
-  expect(() => encodeSimTile(tile, -700)).toThrow(/655\.35/);
+  tile.terrain = terrainFromCm(2, 1, 10, (i) => i * 65536, 0, 0);
+  expect(() => encodeSimTile(tile)).toThrow(/sim_1_-1\.bin: .*655\.35/);
+  tile.terrain = terrainFromCm(2, 1, 10, (i) => i * 65535, 0, 0);
+  expect(decodeSimTile(encodeSimTile(tile)).terrain.heights).toEqual(tile.terrain.heights);
+});
+
+/** The terrain section of an encoded tile: its stored base (int32 centimetres) and the uint16 values. */
+function terrainSection(buf: ArrayBuffer): { baseCm: number; cm: number[] } {
+  const v = new DataView(buf);
+  for (let i = 0; i < v.getUint32(16, true); i++) {
+    if (v.getUint32(20 + 12 * i, true) !== 1) continue;
+    const o = v.getUint32(24 + 12 * i, true);
+    const cols = v.getUint32(o + 28, true), rows = v.getUint32(o + 32, true);
+    return { baseCm: v.getInt32(o + 24, true), cm: Array.from({ length: cols * rows }, (_, k) => v.getUint16(o + 36 + 2 * k, true)) };
+  }
+  throw new Error('no terrain section');
+}
+
+test('a tile stores its own base (its lowest cell in whole centimetres): the same cells give the same bytes in any world', () => {
+  // the same 3 × 2 cells, as two terrain files with different world minima (different global bases) decode them
+  const cells = [4137, 4140, 4200, 4137, 5000, 4555];
+  const grid = (worldBase: number): TerrainGrid => terrainFromCm(3, 2, worldBase / 100, (i) => cells[i]! - worldBase, 0, 0);
+  const tile = (t: TerrainGrid): SimTile => ({ ix: 0, iz: 0, terrain: t, pieces: [], vertices: new Float32Array(0), objects: empty() });
+  const a = encodeSimTile(tile(grid(4137))), b = encodeSimTile(tile(grid(-1250))), c = encodeSimTile(tile(grid(3000)));
+  expect(new Uint8Array(b)).toEqual(new Uint8Array(a));
+  expect(new Uint8Array(c)).toEqual(new Uint8Array(a));
+  expect(terrainSection(a)).toEqual({ baseCm: 4137, cm: cells.map((n) => n - 4137) });
+  // below zero
+  const low = terrainSection(encodeSimTile(tile(terrainFromCm(2, 1, 0, (i) => [-1250, -3][i]!, 0, 0))));
+  expect(low).toEqual({ baseCm: -1250, cm: [0, 1247] });
+});
+
+test('decoded heights are Float32(n / 100) of the absolute centimetres n: the same bits as Float32(base + cm / 100) with any base', () => {
+  const r = rng(11);
+  let compared = 0;
+  for (const worldBaseCm of [-31234, -1250, 0, 1, 3701, 4137, 12345, 30099, 65000]) {
+    const worldBase = Math.floor(worldBaseCm) / 100; // (as the terrain file computes it: floor(min·100)/100)
+    const cm = Array.from({ length: 4000 }, () => Math.floor(r() * 65536));
+    const terrain = terrainFromCm(cm.length, 1, worldBase, (i) => cm[i]!, 0, 0);
+    const back = decodeSimTile(encodeSimTile({ ix: 0, iz: 0, terrain, pieces: [], vertices: new Float32Array(0), objects: empty() })).terrain.heights;
+    expect(new Uint32Array(back.buffer)).toEqual(new Uint32Array(terrain.heights.buffer));
+    back.forEach((h, i) => expect(h).toBe(Math.fround((worldBaseCm + cm[i]!) / 100)));
+    compared += cm.length;
+  }
+  expect(compared).toBe(36000);
 });
 
 test('encode rejects piece indices outside the vertices', () => {
-  const { tile, base } = full();
+  const { tile } = full();
   tile.pieces[0]!.idx[0] = 4;
-  expect(() => encodeSimTile(tile, base)).toThrow(/index/);
+  expect(() => encodeSimTile(tile)).toThrow(/index/);
 });
 
 /** Re-packs an encoded tile with one more section (id 99) inserted in front of the others. */
@@ -148,13 +192,13 @@ function withExtraSection(buf: ArrayBuffer): ArrayBuffer {
 }
 
 test('an unknown section is skipped', () => {
-  const { tile, base } = full();
-  expect(decodeSimTile(withExtraSection(encodeSimTile(tile, base)))).toEqual(tile);
+  const { tile } = full();
+  expect(decodeSimTile(withExtraSection(encodeSimTile(tile)))).toEqual(tile);
 });
 
 test('truncated and wrong-magic buffers throw with the file name in the message', () => {
-  const { tile, base } = full();
-  const buf = encodeSimTile(tile, base);
+  const { tile } = full();
+  const buf = encodeSimTile(tile);
   for (const len of [0, 3, 19, 40, buf.byteLength - 1]) {
     expect(() => decodeSimTile(buf.slice(0, len), 'sim_1_-1.bin')).toThrow(/sim_1_-1\.bin/);
   }
@@ -166,6 +210,9 @@ test('truncated and wrong-magic buffers throw with the file name in the message'
   const newer = buf.slice(0);
   new DataView(newer).setUint32(4, SIM_TILE_VERSION + 1, true);
   expect(() => decodeSimTile(newer)).toThrow(/version/);
+  const older = buf.slice(0);
+  new DataView(older).setUint32(4, 1, true); // (stage 2: the world's base in every tile)
+  expect(() => decodeSimTile(older, 'sim_1_-1.bin')).toThrow(/sim_1_-1\.bin: sim tile format version 1; this build reads version 2 only/);
 });
 
 test('quantizeTileObjects is what the codec stores (idempotent, exact round trip)', () => {
@@ -175,7 +222,7 @@ test('quantizeTileObjects is what the codec stores (idempotent, exact round trip
   expect(quantizeTileObjects(q)).toEqual(q);
   expect(q.bikes[0]!.heading).toBe(Math.fround(0.1));
   const tile: SimTile = { ix: 0, iz: 0, terrain: { x0: 0, z0: 0, cols: 0, rows: 0, datum: 0, heights: new Float32Array(0) }, pieces: [], vertices: new Float32Array(0), objects: raw };
-  expect(decodeSimTile(encodeSimTile(tile, 0)).objects).toEqual(q);
+  expect(decodeSimTile(encodeSimTile(tile)).objects).toEqual(q);
 });
 
 test('quantizeTileObjects never gives −0 (what the codec decodes is +0)', () => {
@@ -184,13 +231,13 @@ test('quantizeTileObjects never gives −0 (what the codec decodes is +0)', () =
   expect(Object.is(q.lamps[0]!.x, 0) && Object.is(q.lamps[0]!.y, 0) && Object.is(q.lamps[0]!.z, 0)).toBe(true);
   expect(Object.is(q.tramStops[0]!.x, 0)).toBe(true);
   const tile: SimTile = { ix: 0, iz: 0, terrain: { x0: 0, z0: 0, cols: 0, rows: 0, datum: 0, heights: new Float32Array(0) }, pieces: [], vertices: new Float32Array(0), objects: raw };
-  expect(decodeSimTile(encodeSimTile(tile, 0)).objects).toEqual(q);
+  expect(decodeSimTile(encodeSimTile(tile)).objects).toEqual(q);
 });
 
 test('object enums out of range (car type, bike type, rack kind) are refused on decode, naming the tile and the field', () => {
   const at = (objects: Partial<TileObjects>): ArrayBuffer => encodeSimTile({
     ix: 2, iz: -3, terrain: { x0: 0, z0: 0, cols: 0, rows: 0, datum: 0, heights: new Float32Array(0) }, pieces: [], vertices: new Float32Array(0), objects: { ...empty(), ...objects },
-  }, 0);
+  });
   const car = { x: 1, y: 0, z: 1, qx: 0, qy: 0, qz: 0, qw: 1, heading: 0, color: 1 };
   const bike = { x: 1, y: 0, z: 1, heading: 0, color: 1, down: false };
   expect(() => decodeSimTile(at({ parked: [{ ...car, type: CAR_TYPES.length }] }))).toThrow(/sim_2_-3\.bin: car type 5 out of range/);
@@ -204,6 +251,7 @@ test('object enums out of range (car type, bike type, rack kind) are refused on 
 test('an encode error keeps its cause', () => {
   const { tile } = full();
   let err: unknown = null;
-  try { encodeSimTile(tile, 50); } catch (e) { err = e; }
+  tile.pieces[0]!.idx[0] = 4;
+  try { encodeSimTile(tile); } catch (e) { err = e; }
   expect((err as Error).cause).toBeInstanceOf(Error);
 });

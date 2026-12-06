@@ -26,7 +26,8 @@ export function categoryOf(url: string, nameOf?: NameOf): DownloadCategory {
   const file = nameOf?.(url) ?? path.slice(path.lastIndexOf('/') + 1);
   if (path.includes('/audio/')) return 'sound';
   if (/^sim_-?\d+_-?\d+\.bin$/.test(file)) return 'physics';
-  if (file.startsWith('chunk_') || file.startsWith('model_')) return 'city';
+  // (the objects files: lamps, trees and signs drawn beyond the simulated chunks)
+  if (file.startsWith('chunk_') || file.startsWith('model_') || /^obj_-?\d+_-?\d+\.bin$/.test(file)) return 'city';
   if (/^(car|bike|rack|character)_/.test(file)) return 'models';
   if (file === MANIFEST_FILE || file === 'index.json' || file === 'roadgraph.json') return 'map';
   // the map overview and the map tiles

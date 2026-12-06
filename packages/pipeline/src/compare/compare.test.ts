@@ -2,7 +2,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { encodeSimTile, type SimTile, type TerrainGrid } from '@nn/shared';
+import { encodeObjTile, encodeSimTile, type SimTile, type TerrainGrid } from '@nn/shared';
 import { writeWorldIndex } from '../worldindex.js';
 import { compareWorlds } from './compare.js';
 
@@ -103,12 +103,28 @@ describe('compareWorlds', () => {
       pieces: [{ x0: 200, z0: -400, size: 100, idx: Uint32Array.from([0, 1, 2]) }], vertices: Float32Array.from([200, 1, -400, 201, 1, -400, 200, 1 + lift, -399]),
       objects: { lamps: [], trees: [], parked: [], racks: [], shops: [], tramStops: [], bikes: Array.from({ length: bikes }, (_, i) => ({ x: 200 + i, y: 1, z: -400, heading: 0, type: 0, color: 1, down: false })) },
     });
-    const sa = new Uint8Array(encodeSimTile(tile(4, 2, 0), 1)), sb = new Uint8Array(encodeSimTile(tile(4.05, 3, 0.5), 1));
+    const sa = new Uint8Array(encodeSimTile(tile(4, 2, 0))), sb = new Uint8Array(encodeSimTile(tile(4.05, 3, 0.5)));
     await worlds({ 'sim_1_-2.bin': sa, 'manifest.json': JSON.stringify({ version: 3, chunks: [1] }) }, { 'sim_1_-2.bin': sb, 'manifest.json': JSON.stringify({ version: 3, chunks: [2] }) });
     const r = await compareWorlds(a, b);
     expect(r.diffs).toEqual([
       { name: 'manifest.json', kind: 'different', detail: 'top-level keys differ: chunks' },
       { name: 'sim_1_-2.bin', kind: 'different', detail: 'terrain: 1 heights differ, max 5 cm; collision: same counts (1 triangles, 3 vertices, 1 pieces), contents differ; bikes: A 2, B 3' },
+    ]);
+  });
+
+  it('explains an objects file difference by object kind; a stage 2 tile is named as such', async () => {
+    const lamp = (x: number) => ({ x, y: 1, z: -400 });
+    const objs = (lamps: number[], trees: number) => ({ lamps: lamps.map(lamp), trees: Array.from({ length: trees }, (_, i) => lamp(i)), parked: [], bikes: [], racks: [], shops: [], tramStops: [] });
+    const oldTile = new Uint8Array(encodeSimTile({ ix: 0, iz: 0, terrain: grid([1, 2, 3, 4]), pieces: [], vertices: new Float32Array(0), objects: objs([], 0) }));
+    new DataView(oldTile.buffer).setUint32(4, 1, true);
+    await worlds(
+      { 'obj_1_-2.bin': new Uint8Array(encodeObjTile(1, -2, objs([200, 201], 1))), 'sim_0_0.bin': oldTile },
+      { 'obj_1_-2.bin': new Uint8Array(encodeObjTile(1, -2, objs([200, 202], 3))), 'sim_0_0.bin': new Uint8Array(encodeSimTile({ ix: 0, iz: 0, terrain: grid([1, 2, 3, 5]), pieces: [], vertices: new Float32Array(0), objects: objs([], 0) })) },
+    );
+    const r = await compareWorlds(a, b);
+    expect(r.diffs).toEqual([
+      { name: 'obj_1_-2.bin', kind: 'different', detail: 'lamps: 2, contents differ; trees: A 1, B 3' },
+      { name: 'sim_0_0.bin', kind: 'different', detail: '(could not compare the contents: sim_0_0.bin: sim tile format version 1; this build reads version 2 only (rebuild the world))' },
     ]);
   });
 });

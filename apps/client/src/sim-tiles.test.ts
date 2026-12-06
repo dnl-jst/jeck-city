@@ -1,7 +1,7 @@
 import { describe, expect, test, vi } from 'vitest';
 import { ACTIVE_DISTANCES, chunkDistance, ChunkDirectory, decodeSimTile, WorldSim, type SimTile } from '@nn/shared';
 import {
-  Adopter, answerDecode, ClientTileSource, TileBackoff, decodeHere, failedKeys, groundNotice, groundOf, HOLD_MARGIN, loadTiledSim, undergroundAt, retryDelayMs, tileTransfers, TileStreamer, workerDecoder,
+  Adopter, answerDecode, ClientObjectSource, ClientTileSource, TileBackoff, decodeHere, failedKeys, groundNotice, groundOf, HOLD_MARGIN, loadTiledSim, undergroundAt, retryDelayMs, tileTransfers, TileStreamer, workerDecoder,
   type DecodeReply, type DecodeRequest, type WorkerLike,
 } from './sim-tiles';
 import { tileFiles } from './tile-world.test-util';
@@ -90,6 +90,47 @@ describe('ClientTileSource', () => {
     const w = tileFiles(), dir = new ChunkDirectory(w.manifest.chunks);
     const src = new ClientTileSource(async () => copy(w.files.get('sim_2_0.bin')!), dir, decodeHere);
     await expect(src.load('1_0')).rejects.toThrow(/1_0: sim_1_0.bin holds chunk 2_0/);
+  });
+});
+
+describe('ClientObjectSource', () => {
+  const none = { lamps: [], trees: [], parked: [], bikes: [], racks: [], shops: [], tramStops: [] };
+
+  test('downloads a chunk\'s objects file (decoded here); one request at a time, the sim tiles\' backoff; no request for a chunk without one', async () => {
+    const w = tileFiles(), dir = new ChunkDirectory(w.manifest.chunks), reads: string[] = [];
+    let now = 0, fail = true;
+    const read = async (file: string): Promise<ArrayBuffer> => {
+      reads.push(file);
+      if (fail) throw new Error('503');
+      return copy(w.files.get(file)!);
+    };
+    const src = new ClientObjectSource(read, dir, () => now);
+    const r = await Promise.allSettled([src.load('7_0'), src.load('7_0')]);
+    expect(r.map((x) => x.status)).toEqual(['rejected', 'rejected']);
+    expect(String((r[0] as PromiseRejectedResult).reason)).toMatch(/objects file 7_0: 503/);
+    expect(reads).toEqual(['obj_7_0.bin']);
+    expect(src.failing().get('7_0')).toEqual({ count: 1, retryAt: 5_000 });
+    await expect(src.load('7_0')).rejects.toBeInstanceOf(TileBackoff);
+    expect(reads).toHaveLength(1);
+    now = 5_000;
+    fail = false;
+    const o = await src.load('7_0');
+    expect([o.lamps.map((l) => l.x), o.parked]).toEqual([[1400], []]); // (the drawn objects only: car 2 stands there too)
+    expect(reads).toEqual(['obj_7_0.bin', 'obj_7_0.bin']);
+    // 1_0 holds nothing the client draws: no objects file, nothing asked
+    expect(dir.entry('1_0')!.obj).toBeNull();
+    expect(await src.load('1_0')).toEqual(none);
+    expect(reads).toHaveLength(2);
+    await expect(src.load('40_0')).rejects.toThrow(/40_0.*not in the chunk directory/);
+  });
+
+  test('a download that does not answer within the timeout fails (aborted); a file of another chunk is refused', async () => {
+    const w = tileFiles(), dir = new ChunkDirectory(w.manifest.chunks), signals: AbortSignal[] = [];
+    const hang = new ClientObjectSource((_f, signal) => { signals.push(signal); return new Promise(() => {}); }, dir, () => 0, 30);
+    await expect(hang.load('7_0')).rejects.toThrow(/objects file 7_0: no answer within 0.03 s/);
+    expect(signals[0]!.aborted).toBe(true);
+    const wrong = new ClientObjectSource(async () => copy(w.files.get('obj_0_0.bin')!), dir);
+    await expect(wrong.load('7_0')).rejects.toThrow(/7_0: obj_7_0.bin holds chunk 0_0/);
   });
 });
 

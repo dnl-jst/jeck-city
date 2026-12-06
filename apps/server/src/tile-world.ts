@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { ChunkDirectory, fileSource, parseManifestV3, MANIFEST_FILE, WORLD_INDEX_FILE, type TiledWorldSource, type WorldIndex } from '@nn/shared';
@@ -28,12 +28,14 @@ const staleMessage = (files: readonly string[], worldDir: string): string =>
  */
 export async function openTileWorld(worldDir: string, index: WorldIndex): Promise<TiledWorldSource> {
   if (!existsSync(join(worldDir, MANIFEST_FILE))) throw new Error(noTilesMessage(worldDir));
-  const read = async (file: string): Promise<ArrayBuffer> => {
-    const b = await readFile(join(worldDir, file));
+  const checked = (file: string, b: Buffer): ArrayBuffer => {
     const stale = staleWorldFiles(index, { [file]: fileHash(b) });
     if (stale.length > 0) throw new Error(staleMessage(stale, worldDir));
     return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength) as ArrayBuffer;
   };
+  const read = async (file: string): Promise<ArrayBuffer> => checked(file, await readFile(join(worldDir, file)));
+  // (inside a tick, for a player's need ring that the want ring did not bring in time)
+  const readNow = (file: string): ArrayBuffer => checked(file, readFileSync(join(worldDir, file)));
   const manifest = parseManifestV3(JSON.parse(new TextDecoder().decode(await read(MANIFEST_FILE))));
   const dir = new ChunkDirectory(manifest.chunks);
   const files = manifest.chunks.map((e) => e.sim.file);
@@ -44,5 +46,5 @@ export async function openTileWorld(worldDir: string, index: WorldIndex): Promis
   if (missing.length > 0) {
     throw new Error(`${missing.length} von ${files.length} Kacheln aus ${MANIFEST_FILE} fehlen in ${worldDir} (${list(missing)}): 'npm run pipeline' ausführen`);
   }
-  return { manifest, source: fileSource(read, dir) };
+  return { manifest, source: fileSource(read, dir, readNow) };
 }

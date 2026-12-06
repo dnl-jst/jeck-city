@@ -4,8 +4,11 @@ import {
   decodeSnapshot, encodeInputs, MAX_INPUTS_PER_PACKET, PROTOCOL_VERSION, TICK_HZ, type PlayerInput, type Snapshot,
 } from '@nn/shared';
 
-/** walk: on foot to a new target every 3–8 s; drive: gets into a car and keeps it moving; ride: the same on a bike. */
-export type BotRole = 'walk' | 'drive' | 'ride';
+/**
+ * walk: on foot to a new target every 3–8 s; drive: gets into a car and keeps it moving; ride: the same on a bike;
+ * heli: gets into a helicopter, climbs and flies straight lines, turning back at the boundary.
+ */
+export type BotRole = 'walk' | 'drive' | 'ride' | 'heli';
 type XZ = { x: number; z: number };
 /** A parked car or bike to board: position and heading (forward = (sin h, cos h)). */
 export type VehicleSpot = XZ & { heading: number };
@@ -26,6 +29,8 @@ export type BotOptions = {
   start: XZ;
   /** Cars (drive) or bikes (ride) to try, in order; a vehicle bot is teleported next to one and presses E. */
   vehicles: VehicleSpot[];
+  /** heli: the world's boundary polygon; a course that would leave it within HELI_LOOK_M is turned back inwards. */
+  bounds?: XZ[];
   /** Wall clock in ms (default performance.now). */
   now?: () => number;
 };
@@ -39,6 +44,23 @@ const HOME_RADIUS = 300;
 /** A vehicle bot that is not aboard after this many seconds is teleported to the next vehicle. */
 const BOARD_TIMEOUT_S = 6;
 const MODE = { walk: 0, drive: 1, down: 2, ride: 3 } as const;
+/** heli: metres above the boarding height it climbs to and holds; below HELI_CLIMB_FIRST_M it climbs without moving on. */
+const HELI_CRUISE_M = 120;
+const HELI_CLIMB_FIRST_M = 60;
+/** heli: counts as airborne this many metres above the boarding height. */
+const HELI_AIRBORNE_M = 20;
+/** heli: how far ahead along its course (m) it looks for the boundary. */
+const HELI_LOOK_M = 300;
+
+/** Whether p lies inside the polygon (even-odd rule). */
+export function insidePolygon(p: XZ, poly: readonly XZ[]): boolean {
+  let inside = false;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const a = poly[i]!, b = poly[j]!;
+    if (a.z > p.z !== b.z > p.z && p.x < ((b.x - a.x) * (p.z - a.z)) / (b.z - a.z) + a.x) inside = !inside;
+  }
+  return inside;
+}
 
 /** mulberry32: a small seeded PRNG, uniform in [0, 1). */
 export function prng(seed: number): () => number {
@@ -59,6 +81,15 @@ export function prng(seed: number): () => number {
 export class Bot {
   /** Last own mode from a snapshot (0 walk, 1 drive, 2 down, 3 ride); null before the first. */
   mode: number | null = null;
+  /** heli: the heading it flies (forward = (sin, cos)), set once aboard; changed only at the boundary. */
+  course: number | null = null;
+  /** heli: was airborne at some point / is now (HELI_AIRBORNE_M above where it boarded). */
+  flew = false;
+  airborne = false;
+  /** heli: metres flown while airborne, and how often the boundary turned its course. */
+  airDistance = 0;
+  turns = 0;
+  private lastAir: XZ | null = null;
   private readonly rng: () => number;
   private readonly now: () => number;
   private timer: ReturnType<typeof setInterval> | null = null;
@@ -68,6 +99,9 @@ export class Bot {
   private seq = 1;
   private pos: XZ;
   private speed = 0;
+  private y = 0;
+  private heading = 0;
+  private boardY: number | null = null;
   // walking
   private target: XZ;
   private nextTargetAt = 0;
@@ -151,8 +185,11 @@ export class Bot {
   private onSnapshot(s: Snapshot): void {
     this.mode = s.own.mode;
     if (s.own.car) {
-      this.pos = { x: s.own.car.x, z: s.own.car.z };
-      this.speed = Math.hypot(s.own.car.vx, s.own.car.vz);
+      const c = s.own.car;
+      this.pos = { x: c.x, z: c.z };
+      this.speed = Math.hypot(c.vx, c.vz);
+      this.y = c.y;
+      this.heading = Math.atan2(2 * (c.qx * c.qz + c.qw * c.qy), 1 - 2 * (c.qx * c.qx + c.qy * c.qy));
     } else if (s.own.bike) {
       this.pos = { x: s.own.bike.x, z: s.own.bike.z };
       this.speed = Math.abs(s.own.bike.speed);
@@ -167,8 +204,15 @@ export class Bot {
     const t = this.ticks++ / TICK_HZ;
     if (this.o.role === 'walk') return this.walk(t);
     // (right after a teleport the last snapshot still shows the old state)
-    const aboard = this.mode === (this.o.role === 'drive' ? MODE.drive : MODE.ride) && t - this.teleportedAt > 0.5;
-    return aboard ? this.move(t) : this.board(t);
+    const aboard = this.mode === (this.o.role === 'ride' ? MODE.ride : MODE.drive) && t - this.teleportedAt > 0.5;
+    if (!aboard) {
+      // (a pilot who lost the seat measures its height from where it boards next)
+      this.airborne = false;
+      this.boardY = null;
+      this.lastAir = null;
+      return this.board(t);
+    }
+    return this.o.role === 'heli' ? this.fly(t) : this.move(t);
   }
 
   private walk(t: number): PlayerInput {
@@ -195,7 +239,7 @@ export class Bot {
       this.vehicleIx++;
       const v = spots[this.vehicleIx % spots.length]!;
       // beside it, alternating sides per attempt: about 1.3 m from a car's flank, 1 m from a bike
-      const side = (Math.floor(this.vehicleIx / spots.length) % 2 === 0 ? 1 : -1) * (this.o.role === 'drive' ? 2.2 : 1);
+      const side = (Math.floor(this.vehicleIx / spots.length) % 2 === 0 ? 1 : -1) * (this.o.role === 'ride' ? 1 : 2.2);
       this.room.send('devTeleport', { x: v.x + side * Math.cos(v.heading), z: v.z - side * Math.sin(v.heading) });
       this.teleportedAt = t;
       this.boardDeadline = t + BOARD_TIMEOUT_S;
@@ -205,6 +249,41 @@ export class Bot {
     if (t >= this.nextUseAt) {
       input.use = true;
       this.nextUseAt = t + 1;
+    }
+    return input;
+  }
+
+  /**
+   * In a helicopter: Space (brake) climbs to HELI_CRUISE_M above the boarding height, straight up for the first
+   * HELI_CLIMB_FIRST_M; then full throttle along `course`, steered there (the heading turns at −right × yaw rate), a new
+   * course towards the boundary's middle (± 45°) when the course would leave the boundary within HELI_LOOK_M.
+   */
+  private fly(t: number): PlayerInput {
+    this.boardDeadline = t + BOARD_TIMEOUT_S;
+    this.nextUseAt = t + 0.5;
+    this.boardY ??= this.y;
+    const height = this.y - this.boardY;
+    this.airborne = height > HELI_AIRBORNE_M;
+    if (this.airborne) {
+      this.flew = true;
+      if (this.lastAir) this.airDistance += Math.hypot(this.pos.x - this.lastAir.x, this.pos.z - this.lastAir.z);
+      this.lastAir = { ...this.pos };
+    } else this.lastAir = null;
+    this.course ??= this.rng() * 2 * Math.PI;
+    const b = this.o.bounds;
+    if (b && b.length >= 3) {
+      const ahead = { x: this.pos.x + HELI_LOOK_M * Math.sin(this.course), z: this.pos.z + HELI_LOOK_M * Math.cos(this.course) };
+      if (!insidePolygon(ahead, b)) {
+        const mx = b.reduce((a, p) => a + p.x, 0) / b.length, mz = b.reduce((a, p) => a + p.z, 0) / b.length;
+        this.course = Math.atan2(mx - this.pos.x, mz - this.pos.z) + (this.rng() - 0.5) * (Math.PI / 2);
+        this.turns++;
+      }
+    }
+    const input: PlayerInput = { forward: 0, right: 0, run: false, jump: false, brake: height < HELI_CRUISE_M, use: false, yaw: 0 };
+    if (height >= HELI_CLIMB_FIRST_M) {
+      const err = Math.atan2(Math.sin(this.course - this.heading), Math.cos(this.course - this.heading));
+      input.forward = 1;
+      input.right = -Math.max(-1, Math.min(1, 2 * err));
     }
     return input;
   }

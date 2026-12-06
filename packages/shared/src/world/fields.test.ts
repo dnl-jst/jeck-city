@@ -112,6 +112,27 @@ describe('TerrainFields', () => {
     pw.world.free();
   });
 
+  test('a field collider that throws while a chunk is added: nothing of the chunk stays (no body), and it can be added again', async () => {
+    const pw = await createPhysicsWorld();
+    const fields = new TerrainFields(pw);
+    const tile = tilesOf(synthTerrain())[0]!;
+    const count = () => {
+      let b = 0;
+      pw.world.forEachRigidBody(() => b++);
+      return { b, c: colliders(pw) };
+    };
+    const before = count();
+    const create = pw.world.createCollider.bind(pw.world);
+    pw.world.createCollider = (() => { throw new Error('field failed'); }) as typeof pw.world.createCollider;
+    expect(() => fields.add(tile.ix, tile.iz, tile.terrain)).toThrow(/field failed/);
+    pw.world.createCollider = create;
+    expect(count()).toEqual(before);
+    expect(fields.has(tile.ix, tile.iz)).toBe(false);
+    fields.add(tile.ix, tile.iz, tile.terrain);
+    expect(fields.has(tile.ix, tile.iz)).toBe(true);
+    pw.world.free();
+  });
+
   test('every field is a terrain field for the stairwell exemption: an opening straddling a chunk line drops people, bikes and cars', async () => {
     // flat ground at 0 over x −400..400, z −200..400; the opening is 8 × 8 m around (0, 50), across the chunk line x = 0
     const t = grid(-400, -200, 801, 601, () => 0);

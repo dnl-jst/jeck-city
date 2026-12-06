@@ -1,4 +1,4 @@
-import { encodeSimTile, MANIFEST_FILE, type WorldManifestV3 } from '@nn/shared';
+import { drawnObjects, encodeObjTile, encodeSimTile, MANIFEST_FILE, objTileFile, type WorldManifestV3 } from '@nn/shared';
 import { fixturePlan, fixtureWorld, type FixturePlan, type WorldIds } from '../../../packages/shared/src/sim/fixture.test-util';
 
 /**
@@ -22,16 +22,16 @@ export function stripPlan(): FixturePlan {
   return a;
 }
 
-/** A tile world as the client downloads it: the version 3 manifest and every sim tile, encoded, by file name. */
+/** A tile world as the client downloads it: the version 3 manifest, every sim tile and objects file, encoded, by file name. */
 export function tileFiles(a: FixturePlan = stripPlan()): { manifest: WorldManifestV3; files: Map<string, ArrayBuffer>; ids: WorldIds } {
   const w = fixtureWorld(a);
-  let base = 0;
-  for (const t of w.tiles) for (const h of t.terrain.heights) base = Math.min(base, h);
   const files = new Map<string, ArrayBuffer>();
   const chunks = w.manifest.chunks.map((e, i) => {
-    const b = encodeSimTile(w.tiles[i]!, base);
+    const t = w.tiles[i]!, b = encodeSimTile(t), drawn = drawnObjects(t.objects);
     files.set(e.sim.file, b);
-    return { ...e, sim: { file: e.sim.file, bytes: b.byteLength } };
+    const o = drawn && encodeObjTile(t.ix, t.iz, drawn);
+    if (o) files.set(objTileFile(t.ix, t.iz), o);
+    return { ...e, sim: { file: e.sim.file, bytes: b.byteLength }, obj: o ? { file: objTileFile(t.ix, t.iz), bytes: o.byteLength } : null };
   });
   const manifest = { ...w.manifest, chunks };
   files.set(MANIFEST_FILE, new TextEncoder().encode(JSON.stringify(manifest)).buffer as ArrayBuffer);

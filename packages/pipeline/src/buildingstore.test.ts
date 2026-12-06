@@ -127,6 +127,23 @@ test('a changed raw tile or terrain rebuilds the cache instead of using it', asy
   expect(store.records.map((r) => r.id)).toEqual(['FIXTURE_GABLE', 'FIXTURE_U', 'FIXTURE_GABLE2']);
 });
 
+test('inputKey: equal for an unchanged store, different per building, changed with the terrain or a raw tile the building depends on', async () => {
+  const keys = (s: BuildingStore) => s.records.map((_, i) => s.inputKey(i));
+  const first = keys(await build());
+  expect(new Set(first).size).toBe(first.length);
+  expect(keys(await build())).toEqual(first);
+  const t = terrain();
+  t.heights[0] = 4.7;
+  expect(keys(await build({ terrain: t })).filter((k, i) => k === first[i])).toEqual([]);
+  // tile B changes: the building of tile A keeps its key, those of B and C do not
+  writeFileSync(join(raw, 'b.gml'), tileOf(uHouse, gable));
+  const changed = await build();
+  expect(changed.records.map((r, i) => changed.inputKey(i) === first[i])).toEqual([true, false, false]);
+  // the same store without a record: the others keep their keys
+  const fewer = changed.without((r) => r.id === 'FIXTURE_U');
+  expect(fewer.records.map((_, i) => fewer.inputKey(i))).toEqual([changed.inputKey(0), changed.inputKey(2)]);
+});
+
 test('a cache file that no longer matches its key is refused when meshes are loaded', async () => {
   const store = await build();
   const other = await BuildingStore.build({ tiles: TILES, rawDir: raw, cacheDir: cache, datum: 35, terrain: fileOf({ ...terrain(), datum: 36 }), boundary });

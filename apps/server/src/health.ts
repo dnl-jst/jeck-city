@@ -1,7 +1,8 @@
 /** Number of ticks /healthz looks back over (10 s at 60 Hz). */
 export const HEALTH_WINDOW = 600;
 
-export type Health = { players: number; tickP95Ms: number; dropped: number };
+/** tickMaxMs: the longest tick in the window. */
+export type Health = { players: number; tickP95Ms: number; tickMaxMs: number; dropped: number };
 
 /** Sliding window over the last HEALTH_WINDOW ticks: how long each took and how many steps were dropped. */
 export class TickStats {
@@ -31,6 +32,12 @@ export class TickStats {
     return Math.round(sorted[Math.min(this.n - 1, Math.ceil(this.n * 0.95) - 1)]! * 100) / 100;
   }
 
+  maxMs(): number {
+    let m = 0;
+    for (let i = 0; i < this.n; i++) m = Math.max(m, this.ms[i]!);
+    return Math.round(m * 100) / 100;
+  }
+
   droppedTotal(): number {
     let t = 0;
     for (let i = 0; i < this.n; i++) t += this.dropped[i]!;
@@ -38,6 +45,6 @@ export class TickStats {
   }
 
   health(players: number): Health {
-    return { players, tickP95Ms: this.p95Ms(), dropped: this.droppedTotal() };
+    return { players, tickP95Ms: this.p95Ms(), tickMaxMs: this.maxMs(), dropped: this.droppedTotal() };
   }
 }

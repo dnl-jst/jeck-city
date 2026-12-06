@@ -13,7 +13,7 @@ function rng(seed: number): () => number {
 }
 
 const entry = (ix: number, iz: number, cars: number, bikes: number, lamps: number): ChunkEntry => ({
-  key: `${ix}_${iz}`, ix, iz, glb: { file: `chunk_${ix}_${iz}.glb`, bytes: 10 }, sim: { file: `sim_${ix}_${iz}.bin`, bytes: 20 }, cars, bikes, lamps,
+  key: `${ix}_${iz}`, ix, iz, glb: { file: `chunk_${ix}_${iz}.glb`, bytes: 10 }, sim: { file: `sim_${ix}_${iz}.bin`, bytes: 20 }, obj: null, cars, bikes, lamps,
 });
 
 /** A ragged set of chunks in pipeline order (iz, then ix), with random counts, many of them zero. */

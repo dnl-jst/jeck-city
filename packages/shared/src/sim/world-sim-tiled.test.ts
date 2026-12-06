@@ -3,7 +3,7 @@ import { decodeSnapshot, encodeSnapshot, NEUTRAL_INPUT, type PlayerInput, type S
 import { Interest } from '../net/interest';
 import { memorySource } from '../world/source';
 import { ChunkDirectory } from '../world/directory';
-import type { TileObjects } from '../world/simtile';
+import type { TileObjects } from '../world/objtile';
 import { fixturePlan, fixtureWorld, type FixturePlan, type WorldIds } from './fixture.test-util';
 import { ownStateOf, type OwnState } from './replay';
 import { headingOf, type CarPose } from './rules';

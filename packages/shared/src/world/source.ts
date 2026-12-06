@@ -1,4 +1,4 @@
-import type { ChunkDirectory } from './directory';
+import type { ChunkDirectory, ChunkEntry } from './directory';
 import { decodeSimTile, type SimTile } from './simtile';
 
 /**
@@ -28,6 +28,12 @@ export interface TileSource {
    * counts it as a failed load (the client); optional.
    */
   unusable?(key: string, err: unknown): void;
+  /**
+   * Chunk `key`'s tile at once, read and decoded in this call (the server's disk: a player's surroundings that a tick
+   * needs now, see TiledWorld's Pace); throws a ChunkUnavailable for the key. Optional: without it such a chunk waits
+   * for load.
+   */
+  loadNow?(key: string): SimTile;
 }
 
 /** Tiles held in memory (tests, and tiles decoded elsewhere). */
@@ -43,20 +49,38 @@ export function memorySource(tiles: Iterable<SimTile>): TileSource {
   };
 }
 
-/** Tiles read as files through `read` (fetch in the browser, fs on the server) and decoded; the file name comes from `dir`. */
-export function fileSource(read: (file: string) => Promise<ArrayBuffer>, dir: ChunkDirectory): TileSource {
-  return {
+/**
+ * Tiles read as files through `read` (fetch in the browser, fs on the server) and decoded; the file name comes from
+ * `dir`. readNow: the same read, synchronous (the server's disk), which gives the source loadNow.
+ */
+export function fileSource(read: (file: string) => Promise<ArrayBuffer>, dir: ChunkDirectory, readNow?: (file: string) => ArrayBuffer): TileSource {
+  const entry = (key: string) => {
+    const e = dir.entry(key);
+    if (!e) throw new ChunkUnavailable(key, `sim tile ${key}: not in the chunk directory`);
+    return e;
+  };
+  const decode = (key: string, e: ChunkEntry, buf: () => ArrayBuffer): SimTile => {
+    let t: SimTile;
+    try {
+      t = decodeSimTile(buf(), e.sim.file);
+    } catch (err) {
+      throw chunkUnavailable(key, err);
+    }
+    if (t.ix !== e.ix || t.iz !== e.iz) throw new ChunkUnavailable(key, `sim tile ${key}: ${e.sim.file} holds chunk ${t.ix}_${t.iz}`);
+    return t;
+  };
+  const src: TileSource = {
     load: async (key) => {
-      const e = dir.entry(key);
-      if (!e) throw new ChunkUnavailable(key, `sim tile ${key}: not in the chunk directory`);
-      let t: SimTile;
+      const e = entry(key);
+      let b: ArrayBuffer;
       try {
-        t = decodeSimTile(await read(e.sim.file), e.sim.file);
+        b = await read(e.sim.file);
       } catch (err) {
         throw chunkUnavailable(key, err);
       }
-      if (t.ix !== e.ix || t.iz !== e.iz) throw new ChunkUnavailable(key, `sim tile ${key}: ${e.sim.file} holds chunk ${t.ix}_${t.iz}`);
-      return t;
+      return decode(key, e, () => b);
     },
   };
+  if (readNow) src.loadNow = (key) => { const e = entry(key); return decode(key, e, () => readNow(e.sim.file)); };
+  return src;
 }

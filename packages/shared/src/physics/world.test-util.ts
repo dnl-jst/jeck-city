@@ -50,3 +50,15 @@ export async function testWorld(c: CollisionAsset = NO_CITY, terrain?: TerrainGr
   world.step(); // (scene queries see the colliders)
   return pw;
 }
+
+/**
+ * Counts rapier.js's scans of every collider wrapper (ColliderSet.unmapRemovedColliders, which a plain removeRigidBody
+ * ends with; removeBody skips it). n: scans since the call.
+ */
+export function countColliderScans(pw: PhysicsWorld): { readonly n: number } {
+  const cs = pw.world.colliders as unknown as { unmapRemovedColliders(): void };
+  const scan = cs.unmapRemovedColliders.bind(cs);
+  const c = { n: 0 };
+  cs.unmapRemovedColliders = () => { c.n++; scan(); };
+  return c;
+}

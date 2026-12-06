@@ -1,11 +1,11 @@
 import { describe, expect, test } from 'vitest';
 import { VEHICLE_REST_Y } from '../physics/vehicle';
 import { createPhysicsWorld } from '../physics/world';
-import type { TileObjects } from '../world/simtile';
+import type { TileObjects } from '../world/objtile';
 import { CAR_PHYSICS_FAR, CAR_PHYSICS_NEAR, CarPool } from './cars';
 import { TiledWorld } from '../world/tiled-world';
 import { fixturePlan, fixtureWorld } from './fixture.test-util';
-import { testWorld } from '../physics/world.test-util';
+import { countColliderScans, testWorld } from '../physics/world.test-util';
 
 /** The fixture with one more car far away, as tiles (a TiledWorld filling the pool); id: index in the plan → id. */
 async function pool() {
@@ -28,7 +28,7 @@ const step = (pw: { step(): void }, cars: CarPool, n: number) => {
 
 describe('car pool (fixture tiles)', () => {
   test('proximity: physics cars within 150 m of any focus, released beyond 200 m of all', async () => {
-    const { cars, id } = await pool();
+    const { pw, cars, id } = await pool();
     expect([CAR_PHYSICS_NEAR, CAR_PHYSICS_FAR]).toEqual([150, 200]);
     expect(cars.physicsCount()).toBe(0);
     cars.updateProximity([{ x: -100, z: -100 }]);
@@ -42,16 +42,36 @@ describe('car pool (fixture tiles)', () => {
     cars.updateProximity([{ x: 200, z: 200 }]);
     expect(cars.physicsCount()).toBe(1);
     expect(cars.vehicle(id(4))).not.toBeNull();
-    // no foci: everything without a driver goes
+    // no foci: everything without a driver goes (removeBody: no scan of every collider wrapper)
+    const scans = countColliderScans(pw);
     cars.updateProximity([]);
     expect(cars.physicsCount()).toBe(0);
+    expect(scans.n).toBe(0);
+  });
+
+  test('changes are kept for takeChanged only once it has been called (a pool nobody takes from, the client, collects none)', async () => {
+    const { pw, cars, id } = await pool();
+    const kept = () => (cars as unknown as { changed: Set<number> }).changed.size;
+    cars.updateProximity([{ x: 0, z: 0 }]);
+    cars.setDriver(id(0), 7);
+    cars.setDriver(id(1), 8);
+    cars.setDriver(id(1), null);
+    step(pw, cars, 5);
+    expect(cars.displaced()).toEqual([id(0)]);
+    expect(kept()).toBe(0);
+    // the first call: every displaced car (a mirror starting empty has nothing else to look at)
+    expect(cars.takeChanged()).toEqual([id(0)]);
+    cars.setDriver(id(0), null);
+    cars.setDriver(id(2), 9);
+    expect(cars.takeChanged()).toEqual([id(0), id(2)].sort((a, b) => a - b));
+    expect(cars.takeChanged()).toEqual([]);
   });
 
   test('enter/exit: driver, radio cleared, driven car kept with no focus; pose remembered after release', async () => {
     const { pw, cars, id } = await pool();
     const v = cars.enter(id(0), 7);
     expect(cars.driverOf(id(0))).toBe(7);
-    expect(cars.candidates().find((c) => c.id === id(0))!.full).toBe(false); // only the driver's seat is taken
+    expect(cars.candidates(cars.pose(id(0))!, 1).find((c) => c.id === id(0))!.full).toBe(false); // only the driver's seat is taken
     expect(cars.occupied(id(0))).toBe(true);
     cars.setRadio(id(0), 'radiokoeln');
     cars.updateProximity([]);

@@ -5,6 +5,7 @@ import { endianness } from 'node:os';
 import { join } from 'node:path';
 import { buildBuildingMesh, type BuildingMesh } from './buildings.js';
 import { parseCityGml, type CityBuilding } from './citygml.js';
+import { dependencyHash } from './build/chunkinputs.js';
 import { CODE_ROOTS, codeHash } from './codehash.js';
 import { footprintOf, type Footprint } from './footprint.js';
 import type { Pt } from './osm.js';
@@ -29,7 +30,6 @@ export function recordOf(m: BuildingMesh, tile: number): BuildingRecord {
 /** Bump when the cache file layout changes. */
 const FORMAT = 2;
 const MAGIC = 0x4342_4e4e; // 'NNBC' little-endian
-const PACKAGE_LOCK = new URL('../../../package-lock.json', import.meta.url);
 
 const sha = (...parts: (string | Uint8Array)[]) => {
   const h = createHash('sha256');
@@ -38,9 +38,13 @@ const sha = (...parts: (string | Uint8Array)[]) => {
 };
 const f64bytes = (v: number[]) => new Uint8Array(Float64Array.from(v).buffer);
 
-/** The key of everything a tile's meshes depend on besides the tile itself (and the tiles before it). */
+/**
+ * The key of everything a tile's meshes depend on besides the tile itself (and the tiles before it). The dependencies
+ * as the lock pins them, not the lock's bytes: a release (the root package's version) keeps the cache, and so the
+ * chunks' input hashes (see BuildingStore.inputKey).
+ */
 async function baseKey(terrain: TerrainFile, datum: number, boundary: Pt[]): Promise<string> {
-  return sha(`format ${FORMAT} ${endianness()} node ${process.version}`, await codeHash(CODE_ROOTS), await readFile(PACKAGE_LOCK),
+  return sha(`format ${FORMAT} ${endianness()} node ${process.version}`, await codeHash(CODE_ROOTS), await dependencyHash(),
     f64bytes([terrain.x0, terrain.z0, terrain.cols, terrain.rows, terrain.datum, datum]), `terrain ${terrain.contentHash()}`,
     f64bytes(boundary.flatMap((p) => [p.x, p.z])));
 }
@@ -163,6 +167,11 @@ class TileCache {
     return this.held.size;
   }
 
+  /** The key tile `tile`'s cache file was built under (its meshes are a function of it). */
+  key(tile: number): string {
+    return this.keys[tile]!;
+  }
+
   /** The tile's meshes from its cache file, checked against the key the store was built with. */
   async read(tile: number): Promise<BuildingMesh[]> {
     const changed = `building cache ${this.files[tile]} changed since the store was built (another run?)`;
@@ -283,6 +292,16 @@ export class BuildingStore {
     const r = this.records[i];
     if (!r) throw new Error(`BuildingStore: no record ${i}`);
     return (await this.cache.get(r.tile))[this.slots[i]!]!;
+  }
+
+  /**
+   * A key of record i's mesh without loading it: its tile's cache key (raw tile, the tiles before it, terrain, datum,
+   * boundary, code: the cache file is a function of it) and its slot in that file.
+   */
+  inputKey(i: number): string {
+    const r = this.records[i];
+    if (!r) throw new Error(`BuildingStore: no record ${i}`);
+    return `${this.cache.key(r.tile)}/${this.slots[i]!}`;
   }
 
   /** All full meshes in record order, one tile at a time (tiles are not added to the held ones). */

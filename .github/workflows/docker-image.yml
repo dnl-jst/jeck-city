@@ -1,5 +1,5 @@
 # Builds the production image (game server + built client + world, one port; with the repository variable WORLD_URL
-# the world is published to object storage first and the image carries only the server's world files) and pushes it to GitHub Container Registry: ghcr.io/<owner>/nippes-nights. Deploy
+# the world is built straight into object storage and the image carries only the server's world files) and pushes it to GitHub Container Registry: ghcr.io/<owner>/nippes-nights. Deploy
 # it behind a TLS reverse proxy (see deploy/Caddyfile.example, README "Mehrspieler betreiben").
 #
 # Runs automatically only for tags `v*`; main (and any other branch) is built by starting the workflow manually
@@ -52,13 +52,62 @@ jobs:
           key: raw-${{ hashFiles('data/raw.lock.json') }}
           restore-keys: raw-
 
+      # The building cache (data/cache/buildings, one file per LoD2 tile, ≈ 160 MB): without it a fresh runner parses
+      # every CityGML tile again (minutes) and, since each building's input key comes from its tile's cache key, the
+      # chunks are found unchanged only once that is redone. Each file carries the key it was built under (format, Node,
+      # byte order, the code of the pipeline and @nn/shared, the locked dependencies, terrain, datum, boundary, the raw
+      # tile and those before it: packages/pipeline/src/buildingstore.ts) and is rebuilt when it does not match, so a
+      # stale cache is harmless. The key below covers the files those inputs come from; the fallback to an earlier key
+      # keeps the cache across a release (the root version in package-lock.json is not part of the files' keys).
+      - id: buildings
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            data/cache/buildings
+            !data/cache/buildings/*.part
+          key: buildings-${{ hashFiles('data/raw.lock.json', 'package-lock.json', 'packages/pipeline/src/**', 'packages/shared/src/**') }}
+          restore-keys: buildings-
+
       # scripts/pipeline-peak.mjs measures with GNU time (`/usr/bin/time -v`); installed only if the runner lacks it
       - name: GNU time for the memory check
         run: test -x /usr/bin/time || { sudo apt-get update && sudo apt-get install -y time; }
 
-      # Prints run time and peak RSS; fails when the peak RSS exceeds the pipeline's 4 GB budget.
+      # Image variant. With the repository variable WORLD_URL set, the world is built into object storage and the
+      # image carries only the files the server loads (WORLD_FILES=server); browsers load the world from the bucket.
+      # Without it the image carries the whole world (WORLD_FILES=full) and nothing is published. WORLD_URL may only
+      # be set once the bucket has its CORS rule (deploy/object-storage-cors.json): without it browsers cannot load
+      # the world from there.
+      - id: variant
+        run: echo "world_files=${{ vars.WORLD_URL != '' && 'server' || 'full' }}" >> "$GITHUB_OUTPUT"
+
+      # WORLD_URL variant: the code is checked BEFORE the world is built, since that build uploads into the bucket and
+      # lists the world there: a run whose typecheck or tests fail never uploads a world. (The tests that read the
+      # built world skip here: there is none yet on this runner; they run after the build, below.)
+      - name: Typecheck (before the world goes into the bucket)
+        if: steps.variant.outputs.world_files == 'server'
+        run: npm run typecheck
+      - name: Tests (before the world goes into the bucket)
+        if: steps.variant.outputs.world_files == 'server'
+        run: npm test
+
+      # Both print run time and peak RSS and fail when the peak RSS exceeds the pipeline's 4 GB budget.
       - name: Build the world (apps/client/public/world)
+        if: steps.variant.outputs.world_files == 'full'
         run: node scripts/pipeline-peak.mjs --max 4096 --
+
+      # Straight into the bucket (`--bucket`): every finished file is uploaded under its content hash during the run
+      # (objects already there are not uploaded again), the build notes live in the bucket (builds/), so chunks the
+      # bucket already holds are not built again on this fresh runner; worlds/<hash>.json is written last. Only the
+      # server's files (index.json, manifest.json, sim_*.bin) stay in apps/client/public/world for the image.
+      - name: Build the world into object storage (the server's files into apps/client/public/world)
+        if: steps.variant.outputs.world_files == 'server'
+        run: node scripts/pipeline-peak.mjs --max 4096 -- --bucket
+        env:
+          S3_ENDPOINT: ${{ secrets.S3_ENDPOINT }}
+          S3_REGION: ${{ secrets.S3_REGION }}
+          S3_BUCKET: ${{ secrets.S3_BUCKET }}
+          S3_ACCESS_KEY_ID: ${{ secrets.S3_ACCESS_KEY_ID }}
+          S3_SECRET_ACCESS_KEY: ${{ secrets.S3_SECRET_ACCESS_KEY }}
 
       # saved right away, so a later failing step (tests, image) does not throw the downloads away; also when the
       # build itself failed (every file in data/raw is checked against the lock before use), so the next run does not
@@ -68,28 +117,24 @@ jobs:
         with:
           path: data/raw
           key: raw-${{ hashFiles('data/raw.lock.json') }}
+      # (likewise the building cache: every file in it is checked against its key before use)
+      - if: ${{ !cancelled() && steps.buildings.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            data/cache/buildings
+            !data/cache/buildings/*.part
+          key: buildings-${{ hashFiles('data/raw.lock.json', 'package-lock.json', 'packages/pipeline/src/**', 'packages/shared/src/**') }}
 
-      - run: npm run typecheck
-      - run: npm test
-
-      # Image variant. With the repository variable WORLD_URL set, the world is published to object storage and the
-      # image carries only the files the server loads (WORLD_FILES=server); browsers load the world from the bucket.
-      # Without it the image carries the whole world (WORLD_FILES=full) and nothing is published. WORLD_URL may only
-      # be set once the bucket has its CORS rule (deploy/object-storage-cors.json): without it browsers cannot load
-      # the world from there.
-      - id: variant
-        run: echo "world_files=${{ vars.WORLD_URL != '' && 'server' || 'full' }}" >> "$GITHUB_OUTPUT"
-
-      # Upload the world (content-addressed objects, never overwritten; worlds/<hash>.json last).
-      - name: Publish the world to object storage
+      - if: steps.variant.outputs.world_files == 'full'
+        run: npm run typecheck
+      - if: steps.variant.outputs.world_files == 'full'
+        run: npm test
+      # WORLD_URL variant: the tests once more, now with the built world (manifest and sim tiles, all they read), so the
+      # world-reading ones run too. A world failing them is listed in the bucket, but no image naming it is pushed.
+      - name: Tests with the built world
         if: steps.variant.outputs.world_files == 'server'
-        run: npm run world:publish
-        env:
-          S3_ENDPOINT: ${{ secrets.S3_ENDPOINT }}
-          S3_REGION: ${{ secrets.S3_REGION }}
-          S3_BUCKET: ${{ secrets.S3_BUCKET }}
-          S3_ACCESS_KEY_ID: ${{ secrets.S3_ACCESS_KEY_ID }}
-          S3_SECRET_ACCESS_KEY: ${{ secrets.S3_SECRET_ACCESS_KEY }}
+        run: npm test
 
       # Full image only: compressing the >1 GB world takes most of the image build. The pipeline is deterministic, so
       # between runs nearly every world file is unchanged: the compressed variants are kept in .precompress-cache (by

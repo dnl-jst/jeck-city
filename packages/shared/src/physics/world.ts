@@ -163,6 +163,31 @@ export async function createPhysicsWorld(): Promise<PhysicsWorld> {
 export type Area = { x0: number; z0: number; x1: number; z1: number };
 
 /**
+ * Removes rigid body `body` with its colliders and joints (fixed: a chunk's ground, see TiledWorld, TerrainFields,
+ * StreetProps, BikeRacks; dynamic or kinematic: a car, a parked bike, a lying lamp), without the scan rapier.js 0.21's
+ * RigidBodySet.remove ends with. That remove unmaps the body's own colliders and joints one by one, removes it, and then
+ * walks every collider wrapper of the world for colliders removed otherwise (unmapRemovedColliders): only a soft body's
+ * cluster proxy takes colliders along that are not its own. With no soft body in the world (this game has none) the
+ * walk finds nothing, whatever the body's type; with the trains' ~23 000 colliders it took ~1 ms per body. With soft
+ * bodies, a plain removal.
+ */
+export function removeBody(pw: PhysicsWorld, body: RAPIER.RigidBody): void {
+  if (pw.world.softBodies.len() > 0) {
+    pw.world.removeRigidBody(body);
+    return;
+  }
+  const cs = pw.world.colliders as unknown as { unmapRemovedColliders(): void };
+  const own = Object.hasOwn(cs, 'unmapRemovedColliders'), was = cs.unmapRemovedColliders;
+  cs.unmapRemovedColliders = () => {};
+  try {
+    pw.world.removeRigidBody(body);
+  } finally {
+    if (own) cs.unmapRemovedColliders = was;
+    else delete (cs as { unmapRemovedColliders?: unknown }).unmapRemovedColliders;
+  }
+}
+
+/**
  * rapier.js 0.21 ends every World.step with mapNewSoftBodies(): it walks every rigid-body and collider handle through
  * wasm→JS callbacks and filters both wrapper maps, to wrap the pieces soft-body tearing creates inside a step. With the
  * city's ~14k street props that bookkeeping cost ~4 ms per step, while the physics itself took ~0.03 ms. This world
@@ -174,6 +199,62 @@ function skipSoftBodyRemap(world: RAPIER.World): void {
   world.mapNewSoftBodies = () => {
     if (world.softBodies.len() > 0) remap();
   };
+}
+
+/** Hears of rigid bodies changed from outside a step: see watchBodies. */
+export type BodyWatcher = { touched(handle: number): void; removed?(handle: number): void };
+
+const WATCHERS = new WeakMap<RAPIER.World, Set<BodyWatcher>>();
+/** RawRigidBodySet methods that can move, wake, put to sleep or retype a body (all take its handle first). */
+const TOUCHING = /^rb(Set|Apply|AddForce|AddTorque|WakeUp|Sleep|Reset|Lock|Enable)/;
+/**
+ * The RawRigidBodySet methods watchBodies relies on (rapier.js 0.21's names): the ones RigidBody's setters for pose,
+ * velocity, type, kinematic targets, enabling, waking and sleeping call, and creation and removal. A rapier.js that
+ * renamed any of them would silently stop the watch: watchBodies throws instead.
+ */
+export const WATCHED_RAW_METHODS: readonly string[] = [
+  'rbSetTranslation', 'rbSetRotation', 'rbSetLinvel', 'rbSetAngvel', 'rbSetBodyType', 'rbSetNextKinematicTranslation',
+  'rbSetNextKinematicRotation', 'rbSetEnabled', 'rbWakeUp', 'rbSleep', 'createRigidBody', 'remove',
+];
+
+/**
+ * Tells `w` about every rigid body of `world` that is created (touched, with its new handle), removed, or changed by
+ * a call between steps that can move it, wake it, put it to sleep or change its type (touched): what a pass over the
+ * active set alone cannot see (Rapier puts a woken or new body into its active set only during the next step). Works
+ * on the world's one RawRigidBodySet, through which every RigidBody method calls into wasm (instance overrides, as
+ * skipSoftBodyRemap). Returns the unsubscribe.
+ */
+export function watchBodies(world: RAPIER.World, w: BodyWatcher): () => void {
+  let all = WATCHERS.get(world);
+  if (!all) {
+    const set = (all = new Set());
+    WATCHERS.set(world, set);
+    type Fn = (h: number, ...a: unknown[]) => unknown;
+    const raw = world.bodies.raw as unknown as Record<string, Fn>;
+    const missing = WATCHED_RAW_METHODS.filter((n) => typeof raw[n] !== 'function');
+    if (missing.length > 0) throw new Error(`watchBodies: rapier.js's RawRigidBodySet has no ${missing.join(', ')} (renamed in this rapier version?)`);
+    for (const name of Object.getOwnPropertyNames(Object.getPrototypeOf(raw))) {
+      if (!TOUCHING.test(name) || typeof raw[name] !== 'function') continue;
+      const f = raw[name].bind(raw);
+      raw[name] = (h, ...a) => {
+        for (const x of set) x.touched(h);
+        return f(h, ...a);
+      };
+    }
+    const create = (raw.createRigidBody as (...a: unknown[]) => number).bind(raw);
+    raw.createRigidBody = (...a: unknown[]) => {
+      const h = create(...a);
+      for (const x of set) x.touched(h);
+      return h;
+    };
+    const remove = raw.remove!.bind(raw);
+    raw.remove = (h, ...a) => {
+      for (const x of set) x.removed?.(h);
+      return remove(h, ...a);
+    };
+  }
+  all.add(w);
+  return () => all.delete(w);
 }
 
 /**

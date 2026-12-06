@@ -49,7 +49,7 @@ function world(): { dir: ChunkDirectory; objects: (key: string) => TileObjects; 
   const chunks: ChunkEntry[] = [];
   for (let iz = 0; iz < 25; iz++) {
     for (let ix = 0; ix < 40; ix++) {
-      chunks.push({ key: `${ix}_${iz}`, ix, iz, glb: null, sim: { file: `sim_${ix}_${iz}.bin`, bytes: 1 }, cars: 0, bikes: 0, lamps: 30 });
+      chunks.push({ key: `${ix}_${iz}`, ix, iz, glb: null, sim: { file: `sim_${ix}_${iz}.bin`, bytes: 1 }, obj: null, cars: 0, bikes: 0, lamps: 30 });
     }
   }
   const dir = new ChunkDirectory(chunks);

@@ -6,7 +6,7 @@ import { StreetProps, treeScale } from './props';
 import { TUNING } from './tuning';
 import { Vehicle } from './vehicle';
 import { staticWorldFilter, type PhysicsWorld } from './world';
-import { testWorld } from './world.test-util';
+import { countColliderScans, testWorld } from './world.test-util';
 
 /** Flat ground ±300 m at y = 0, boundary square ±250. */
 function flat(): CollisionAsset {
@@ -134,10 +134,14 @@ describe('lamp reset and follow', () => {
 
   test('standUp restores a knocked lamp', async () => {
     const { pw, props, car } = await knocked();
+    const disposed = countColliderScans(pw);
     car.dispose();
+    expect(disposed.n).toBe(0); // (Vehicle.dispose: removeBody)
     for (let t = 0; t < 5 * 60 && !props.isResting(0); t++) pw.step();
     expect(props.isResting(0)).toBe(true);
+    const scans = countColliderScans(pw);
     props.standUp(0);
+    expect(scans.n).toBe(0); // (removeBody: no scan of every collider wrapper)
     expect(props.isStanding(0)).toBe(true);
     expect(props.isResting(0)).toBe(false);
     const p = props.lampPose(0)!;
@@ -226,7 +230,9 @@ describe('tiled: lamps and trees come and go with their chunk', () => {
     for (let t = 0; t < 5 * 60 && !props.isResting(20); t++) pw.step();
     const lying = props.lampPose(20)!;
     expect(props.downIds()).toEqual([20]);
+    const scans = countColliderScans(pw);
     props.removeChunk('0_0');
+    expect(scans.n).toBe(0); // (the lying lamp's body and the chunk's: removeBody)
     expect(colliders(pw)).toBe(n0);
     // knocked over, its chunk gone: it lies where it was, resting, without a body
     expect([props.isStanding(20), props.isResting(20), props.lampPose(20)]).toEqual([false, true, lying]);

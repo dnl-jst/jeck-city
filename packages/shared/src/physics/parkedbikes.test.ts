@@ -1,12 +1,12 @@
 import { describe, expect, test } from 'vitest';
 import type { CollisionAsset } from '../assets/collision';
 import { heightAt, type TerrainGrid } from '../assets/terrain';
-import type { TileObjects } from '../world/simtile';
+import type { TileObjects } from '../world/objtile';
 import { RiddenBike } from './bike';
 import { BikeRacks, dismountSpot, ParkedBikes, surfaceBelow } from './parkedbikes';
 import { Vehicle } from './vehicle';
 import { type PhysicsWorld } from './world';
-import { testWorld } from './world.test-util';
+import { countColliderScans, testWorld } from './world.test-util';
 
 const KMH = 1 / 3.6;
 
@@ -128,7 +128,9 @@ describe('parked bikes', () => {
     const bikes = parked(pw, [bike(0, 0), bike(70, 0), bike(200, 0)]);
     bikes.updatePhysics(0, 0);
     expect(bikes.activeIds()).toEqual([0]);
+    const scans = countColliderScans(pw);
     bikes.updatePhysics(200, 0);
+    expect(scans.n).toBe(0); // (bike 0's body dropped by removeBody: no scan of every collider wrapper)
     expect(bikes.activeIds()).toEqual([2]);
     expect(bikes.pose(0)!.x).toBeCloseTo(0, 2);
   });
@@ -379,6 +381,24 @@ describe('tiled: bikes and racks come and go with their chunk', () => {
     expect(bikes.ids().map((i) => bikes.pose(i))).toEqual([{ x: 0, y: 0, z: 0, heading: 0, fall: 0 }, { x: 3, y: 0, z: 0, heading: 0.5, fall: 1 }]);
   });
 
+  test('changes are kept for takeChanged only once it has been called (a pool nobody takes from, the client, collects none)', async () => {
+    const pw = await testWorld(flat());
+    const bikes = new ParkedBikes(pw, 20);
+    bikes.addChunk(10, tile());
+    const kept = () => (bikes as unknown as { changed: Set<number> }).changed.size;
+    bikes.setRider(10, 7);
+    bikes.setRider(11, 8);
+    bikes.setRider(11, null);
+    expect(bikes.displaced()).toEqual([10]);
+    expect(kept()).toBe(0);
+    // the first call: every displaced bike (a mirror starting empty has nothing else to look at)
+    expect(bikes.takeChanged()).toEqual([10]);
+    bikes.setRider(10, null);
+    bikes.setRider(11, 9);
+    expect(bikes.takeChanged()).toEqual([10, 11]);
+    expect(bikes.takeChanged()).toEqual([]);
+  });
+
   test('a streamed stand-in released over ground not loaded keeps no body there until the ground comes', async () => {
     const pw = await testWorld(flat());
     const bikes = new ParkedBikes(pw, 20);
@@ -434,5 +454,27 @@ describe('tiled: bikes and racks come and go with their chunk', () => {
     n = 0;
     pw.world.forEachCollider(() => n++);
     expect(n).toBe(n0);
+  });
+
+  test('a hoop that throws while a chunk is added: removeChunk still takes the chunk’s body and hoops', async () => {
+    const pw = await testWorld(flat());
+    const racks = new BikeRacks(pw);
+    const count = () => {
+      let b = 0, c = 0;
+      pw.world.forEachRigidBody(() => b++);
+      pw.world.forEachCollider(() => c++);
+      return { b, c };
+    };
+    const before = count();
+    const create = pw.world.createCollider.bind(pw.world);
+    let calls = 0;
+    pw.world.createCollider = ((desc, parent) => {
+      if (++calls === 2) throw new Error('hoop failed');
+      return create(desc, parent);
+    }) as typeof pw.world.createCollider;
+    expect(() => racks.addChunk('0_0', [{ x: 1, y: 0.12, z: 1, heading: 0, kind: 0 }, { x: 2, y: 0.12, z: 1, heading: 0, kind: 1 }])).toThrow(/hoop failed/);
+    pw.world.createCollider = create;
+    racks.removeChunk('0_0');
+    expect(count()).toEqual(before);
   });
 });

@@ -9,7 +9,7 @@ import {
 import { WorldFiles } from './world-files';
 
 const entry = (ix: number, iz: number): ChunkEntry => ({
-  key: `${ix}_${iz}`, ix, iz, glb: { file: `chunk_${ix}_${iz}.glb`, bytes: 1 }, sim: { file: `sim_${ix}_${iz}.bin`, bytes: 1 }, cars: 0, bikes: 0, lamps: 0,
+  key: `${ix}_${iz}`, ix, iz, glb: { file: `chunk_${ix}_${iz}.glb`, bytes: 1 }, sim: { file: `sim_${ix}_${iz}.bin`, bytes: 1 }, obj: null, cars: 0, bikes: 0, lamps: 0,
 });
 /** Version 3 manifest with a grid of chunks ix, iz ∈ [-5, 4] (min corners -1000 … 800). */
 function gridManifest(): WorldManifestV3 {

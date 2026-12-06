@@ -40,12 +40,19 @@ export type Config = {
   worldUrl: string | null;
   /** Seconds between the restart notice to the players and the shutdown; RESTART_NOTICE_S, 60 in production, 0 in dev. */
   restartNoticeS: number;
+  /**
+   * Which chunks the server holds: 'players' (default) those around the connected players, loaded as they move;
+   * 'all' every chunk from the start, as before (comparisons, and a way back); NN_ACTIVE.
+   */
+  active: 'players' | 'all';
 };
 
 type Env = Record<string, string | undefined>;
 
 /** Highest MAX_PLAYERS accepted from the environment (the default is MAX_PLAYERS = 60, sized for 2 vCPU). */
 export const PLAYER_LIMIT = 100;
+/** Highest NN_MAX_PLAYERS (dev only: load tests with more bots than a production server takes); slots travel as u8. */
+export const DEV_PLAYER_LIMIT = 250;
 
 const repoPath = (p: string): string => fileURLToPath(new URL(`../../../${p}`, import.meta.url));
 
@@ -108,6 +115,13 @@ function parseWorldUrl(raw: string | undefined): string | null {
   return `${url.replace(/\/+$/, '')}/`;
 }
 
+/** NN_ACTIVE = players (default) | all. */
+function parseActive(raw: string | undefined): 'players' | 'all' {
+  if (!raw || raw === 'players') return 'players';
+  if (raw === 'all') return 'all';
+  throw new Error(`NN_ACTIVE must be players or all, got "${raw}"`);
+}
+
 /** Server configuration from environment variables; `overrides` (tests) win over the environment. */
 export function loadConfig(env: Env = process.env, overrides: Partial<Config> = {}): Config {
   const logLevel = (env.LOG_LEVEL || 'info') as LogLevel;
@@ -115,7 +129,10 @@ export function loadConfig(env: Env = process.env, overrides: Partial<Config> = 
   const dev = env.NODE_ENV !== 'production';
   return {
     port: intEnv(env, 'PORT', 2567, 0, 65535),
-    maxPlayers: intEnv(env, 'MAX_PLAYERS', MAX_PLAYERS, 1, PLAYER_LIMIT),
+    // NN_MAX_PLAYERS (dev only) wins over MAX_PLAYERS and may go beyond PLAYER_LIMIT
+    maxPlayers: dev && env.NN_MAX_PLAYERS
+      ? intEnv(env, 'NN_MAX_PLAYERS', MAX_PLAYERS, 1, DEV_PLAYER_LIMIT)
+      : intEnv(env, 'MAX_PLAYERS', MAX_PLAYERS, 1, PLAYER_LIMIT),
     publicUrl: env.PUBLIC_URL ? env.PUBLIC_URL.trim().replace(/^[a-z][a-z0-9+.-]*:\/\//i, '').replace(/\/+$/, '') || null : null,
     logLevel,
     dev,
@@ -127,6 +144,7 @@ export function loadConfig(env: Env = process.env, overrides: Partial<Config> = 
     weather: parseWeather(env.NN_WEATHER, dev),
     worldUrl: parseWorldUrl(env.WORLD_URL),
     restartNoticeS: intEnv(env, 'RESTART_NOTICE_S', dev ? 0 : 60, 0, 600),
+    active: parseActive(env.NN_ACTIVE),
     ...overrides,
   };
 }

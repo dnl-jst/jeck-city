@@ -12,7 +12,7 @@ import { describe, expect, it } from 'vitest';
 const ROOT = join(import.meta.dirname, '../../..');
 const SELF = 'packages/shared/src/no-old-format.test.ts';
 
-/** The old world files, by exact name (map_*.json and the sim tiles are the new format). */
+/** The old world files, by exact name (map_*.json, the sim tiles and the objects files are the new format). */
 const FILES = /(?<![\w.-])(?:transit-collision\.bin|collision\.bin|terrain\.bin|map\.json|manifest3\.json)(?![\w.])|--transit-only\b/g;
 /** Names of the removed types, functions and fixtures. */
 const NAMES = /\b(?:WorldAssets|loadWorldAssets|withTransitCollision|parseAnyManifest|parseManifest|WorldManifest|CityTiles|fixtureAssets|realAssets|tilesFromAssets|haveRealAssets|TILE_MANIFEST_FILE|transitOnly|CITY_NEED|CITY_WANT|CITY_DROP)\b/g;
@@ -97,7 +97,7 @@ describe('the format before the tiles is gone', () => {
     expect(rules('a.ts', "const m = 'manifest3.json'; parseManifest(x); let a: WorldAssets; f(TILE_MANIFEST_FILE);")).toEqual(
       ['files:manifest3.json', 'names:parseManifest', 'names:WorldAssets', 'names:TILE_MANIFEST_FILE']);
     expect(rules('a.ts', "// was collision.bin and WorldManifest\n/* terrain.bin, CityTiles */ const x = 1;")).toEqual([]);
-    expect(rules('a.ts', "parseManifestV3(j); let m: WorldManifestV3; read('map_0_0.json'); read('map_overview.json'); read('manifest.json');")).toEqual([]);
+    expect(rules('a.ts', "parseManifestV3(j); let m: WorldManifestV3; read('map_0_0.json'); read('map_overview.json'); read('manifest.json'); read('obj_0_0.bin');")).toEqual([]);
     expect(rules('a.test.ts', "expect(fetched).not.toContain('collision.bin'); fixtureAssets();")).toEqual(['names:fixtureAssets']);
     expect(rules('Dockerfile', '# no terrain.bin any more\nRUN test -f "$w/manifest3.json"')).toEqual(['files:manifest3.json']);
     expect(rules('package.json', '"transit": "node main.ts --transit-only"')).toEqual(['files:--transit-only']);

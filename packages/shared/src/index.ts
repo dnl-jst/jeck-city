@@ -6,6 +6,7 @@ export * from './assets/terrain';
 export * from './assets/world-index';
 export * from './world/directory';
 export * from './world/prepare';
+export * from './world/objtile';
 export * from './world/simtile';
 export * from './world/fields';
 export * from './world/source';
